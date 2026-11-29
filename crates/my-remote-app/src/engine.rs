@@ -1398,7 +1398,7 @@ where
         if tokio::time::Instant::now() >= deadline {
             return Err(last_err.unwrap_or_else(|| {
                 anyhow!(
-                    "连接 {} 超时（请确认对端已打开 my_Remote 并开启「允许被控」）",
+                    "连接 {} 超时（请确认对端已打开 Lucidesk 澄屏并开启「允许被控」）",
                     target_addr
                 )
             }));
@@ -1413,7 +1413,7 @@ where
             _ = tokio::time::sleep_until(deadline) => {
                 return Err(last_err.unwrap_or_else(|| {
                     anyhow!(
-                        "连接 {} 超时（请确认对端已打开 my_Remote 并开启「允许被控」）",
+                        "连接 {} 超时（请确认对端已打开 Lucidesk 澄屏并开启「允许被控」）",
                         target_addr
                     )
                 }));

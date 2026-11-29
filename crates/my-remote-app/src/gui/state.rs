@@ -11,6 +11,55 @@ pub enum NavTab {
     Settings,
 }
 
+/// 界面主题偏好：深色 / 浅色 / 跟随系统
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+/// 纯界面偏好（与网络/被控配置解耦，单独存放在 config.json 同目录的 ui_prefs.json）
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct UiPrefs {
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+}
+
+impl UiPrefs {
+    fn path() -> std::path::PathBuf {
+        AppConfig::config_path().with_file_name("ui_prefs.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+/// 自绘标题栏触发的窗口操作（由事件循环在本帧末尾执行）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCmd {
+    Drag,
+    Minimize,
+    ToggleMaximize,
+    Close,
+    Resize(winit::window::ResizeDirection),
+}
+
 pub struct SettingsDraft {
     pub network_name: String,
     pub network_secret: String,
@@ -183,6 +232,12 @@ pub struct UiLocalState {
     pub request_relaunch_admin: bool,
     pub request_toggle_fullscreen: bool,
     pub request_exit_fullscreen: bool,
+    /// 主题偏好与当前系统是否为深色（跟随系统时使用）
+    pub theme_mode: ThemeMode,
+    pub system_dark: bool,
+    /// 自绘标题栏：本帧请求的窗口操作、窗口是否最大化
+    pub window_cmd: Option<WindowCmd>,
+    pub window_maximized: bool,
 }
 
 impl UiLocalState {
@@ -211,6 +266,26 @@ impl UiLocalState {
             request_relaunch_admin: false,
             request_toggle_fullscreen: false,
             request_exit_fullscreen: false,
+            theme_mode: UiPrefs::load().theme_mode,
+            system_dark: true,
+            window_cmd: None,
+            window_maximized: false,
+        }
+    }
+
+    /// 当前实际生效的主题
+    pub fn effective_light(&self) -> bool {
+        match self.theme_mode {
+            ThemeMode::Dark => false,
+            ThemeMode::Light => true,
+            ThemeMode::System => !self.system_dark,
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            UiPrefs { theme_mode: mode }.save();
         }
     }
 }

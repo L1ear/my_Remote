@@ -18,7 +18,7 @@ fn render_scrim(ctx: &egui::Context, id_salt: &str) {
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(6, 9, 15, 202));
+                .rect_filled(screen, 0.0, scrim());
         });
 }
 
@@ -30,9 +30,13 @@ fn infer_pipeline_step(stage: &str) -> usize {
     {
         2
     } else if stage.contains("打洞")
+        || stage.contains("唤醒")
+        || stage.contains("P2P 直连")
+        || stage.contains("重连")
         || stage.contains("重试")
         || stage.contains("等待对端")
         || stage.contains("加密连接")
+        || stage.contains("加密会话")
     {
         1
     } else {
@@ -57,8 +61,8 @@ pub fn render_connecting_modal(
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             let mut prep = Frame::none()
-                .fill(SURFACE)
-                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .fill(SURFACE())
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG()))
                 .rounding(Rounding::same(16.0))
                 .shadow(modal_shadow())
                 .inner_margin(Margin::symmetric(26.0, 24.0))
@@ -71,29 +75,29 @@ pub fn render_connecting_modal(
                 // 顶部动态进度环 + 中心闪电矢量图标
                 let (ring_r, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
                 ui.painter()
-                    .circle_filled(ring_r.center(), 27.0, alpha(ACCENT, 20));
-                widgets::progress_ring(ui, ring_r.center(), 24.0, ACCENT_HI);
+                    .circle_filled(ring_r.center(), 27.0, alpha(ACCENT(), 20));
+                widgets::progress_ring(ui, ring_r.center(), 24.0, ACCENT_HI());
                 icons::paint(
                     ui.painter(),
                     Rect::from_center_size(ring_r.center(), Vec2::splat(18.0)),
                     Icon::Bolt,
-                    ACCENT_HI,
+                    ACCENT_HI(),
                 );
 
                 ui.add_space(14.0);
 
                 // 目标设备标题
-                widgets::text(ui, &format!("正在连接 {target_name}"), bold(17.5), TEXT);
+                widgets::text(ui, &format!("正在连接 {target_name}"), bold(17.5), TEXT());
                 ui.add_space(6.0);
 
                 // 目标 IP 胶囊
                 Frame::none()
-                    .fill(INSET)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+                    .fill(INSET())
+                    .stroke(Stroke::new(1.0_f32, BORDER_SOFT()))
                     .rounding(Rounding::same(7.0))
                     .inner_margin(Margin::symmetric(10.0, 3.0))
                     .show(ui, |ui| {
-                        widgets::text(ui, target_ip, mono(12.0), TEXT_2);
+                        widgets::text(ui, target_ip, mono(12.0), TEXT_2());
                     });
 
                 ui.add_space(20.0);
@@ -105,14 +109,14 @@ pub fn render_connecting_modal(
 
                 // 当前阶段详情条
                 Frame::none()
-                    .fill(INSET)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+                    .fill(INSET())
+                    .stroke(Stroke::new(1.0_f32, BORDER_SOFT()))
                     .rounding(Rounding::same(9.0))
                     .inner_margin(Margin::symmetric(12.0, 8.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.vertical_centered(|ui| {
-                            widgets::para(ui, stage, font(12.5), TEXT_2);
+                            widgets::para(ui, stage, font(12.5), TEXT_2());
                         });
                     });
 
@@ -137,7 +141,7 @@ pub fn render_connecting_modal(
                     Pos2::new(outer.left() + 20.0, outer.top() + 1.0),
                     Pos2::new(outer.right() - 20.0, outer.top() + 1.0),
                 ],
-                Stroke::new(1.0_f32, alpha(Color32::WHITE, 26)),
+                Stroke::new(1.0_f32, sheen(26)),
             );
         });
 }
@@ -160,7 +164,7 @@ fn paint_connection_pipeline(ui: &mut Ui, active_step: usize) {
     for i in 0..2 {
         let a = Pos2::new(xs[i] + 13.0, cy);
         let b = Pos2::new(xs[i + 1] - 13.0, cy);
-        let col = if active_step > i { GREEN } else { BORDER };
+        let col = if active_step > i { GREEN() } else { BORDER() };
         p.line_segment([a, b], Stroke::new(2.0_f32, col));
         if active_step == i {
             // 流动进度高光
@@ -169,7 +173,7 @@ fn paint_connection_pipeline(ui: &mut Ui, active_step: usize) {
             let sx = egui::lerp(a.x..=(b.x - seg_len).max(a.x), phase);
             p.line_segment(
                 [Pos2::new(sx, cy), Pos2::new((sx + seg_len).min(b.x), cy)],
-                Stroke::new(2.0_f32, ACCENT_HI),
+                Stroke::new(2.0_f32, ACCENT_HI()),
             );
         }
     }
@@ -178,13 +182,13 @@ fn paint_connection_pipeline(ui: &mut Ui, active_step: usize) {
     for (i, label) in steps.iter().enumerate() {
         let center = Pos2::new(xs[i], cy);
         if i < active_step {
-            p.circle_filled(center, 11.0, alpha(GREEN, 38));
-            p.circle_stroke(center, 11.0, Stroke::new(1.4_f32, GREEN));
+            p.circle_filled(center, 11.0, alpha(GREEN(), 38));
+            p.circle_stroke(center, 11.0, Stroke::new(1.4_f32, GREEN()));
             icons::paint(
                 p,
                 Rect::from_center_size(center, Vec2::splat(11.0)),
                 Icon::Check,
-                GREEN,
+                GREEN(),
             );
             widgets::paint_text(
                 p,
@@ -192,37 +196,37 @@ fn paint_connection_pipeline(ui: &mut Ui, active_step: usize) {
                 Align2::CENTER_CENTER,
                 label,
                 font(12.0),
-                GREEN,
+                GREEN(),
             );
         } else if i == active_step {
             let t = (ui.input(|inp| inp.time) % 1.6 / 1.6) as f32;
             p.circle_stroke(
                 center,
                 11.0 + t * 8.0,
-                Stroke::new(1.2_f32, alpha(ACCENT_HI, ((1.0 - t) * 150.0) as u8)),
+                Stroke::new(1.2_f32, alpha(ACCENT_HI(), ((1.0 - t) * 150.0) as u8)),
             );
-            p.circle_filled(center, 11.0, alpha(ACCENT, 48));
-            p.circle_stroke(center, 11.0, Stroke::new(1.6_f32, ACCENT_HI));
-            p.circle_filled(center, 4.0, ACCENT_HI);
+            p.circle_filled(center, 11.0, alpha(ACCENT(), 48));
+            p.circle_stroke(center, 11.0, Stroke::new(1.6_f32, ACCENT_HI()));
+            p.circle_filled(center, 4.0, ACCENT_HI());
             widgets::paint_text(
                 p,
                 Pos2::new(xs[i], cy + 25.0),
                 Align2::CENTER_CENTER,
                 label,
                 bold(12.0),
-                TEXT,
+                TEXT(),
             );
         } else {
-            p.circle_filled(center, 10.5, INSET);
-            p.circle_stroke(center, 10.5, Stroke::new(1.2_f32, BORDER_STRONG));
-            p.circle_filled(center, 3.0, TEXT_3);
+            p.circle_filled(center, 10.5, INSET());
+            p.circle_stroke(center, 10.5, Stroke::new(1.2_f32, BORDER_STRONG()));
+            p.circle_filled(center, 3.0, TEXT_3());
             widgets::paint_text(
                 p,
                 Pos2::new(xs[i], cy + 25.0),
                 Align2::CENTER_CENTER,
                 label,
                 font(12.0),
-                TEXT_3,
+                TEXT_3(),
             );
         }
     }
@@ -246,8 +250,8 @@ pub fn render_password_modal(
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             let mut prep = Frame::none()
-                .fill(SURFACE)
-                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .fill(SURFACE())
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG()))
                 .rounding(Rounding::same(16.0))
                 .shadow(modal_shadow())
                 .inner_margin(Margin::same(24.0))
@@ -264,30 +268,30 @@ pub fn render_password_modal(
                     ui.painter().rect(
                         emblem,
                         Rounding::same(11.0),
-                        alpha(AMBER, 28),
-                        Stroke::new(1.0_f32, alpha(AMBER, 82)),
+                        alpha(AMBER(), 28),
+                        Stroke::new(1.0_f32, alpha(AMBER(), 82)),
                     );
                     icons::paint(
                         ui.painter(),
                         Rect::from_center_size(emblem.center(), Vec2::splat(19.0)),
                         Icon::Lock,
-                        AMBER,
+                        AMBER(),
                     );
 
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            widgets::text(ui, "输入访问密码", bold(16.5), TEXT);
+                            widgets::text(ui, "输入访问密码", bold(16.5), TEXT());
                             if view_only {
-                                widgets::badge(ui, Lead::Icon(Icon::Eye), "只读", AMBER);
+                                widgets::badge(ui, Lead::Icon(Icon::Eye), "只读", AMBER());
                             }
                         });
                         widgets::text(
                             ui,
                             &format!("{target_name}  ·  {target_ip}"),
                             mono(12.0),
-                            TEXT_2,
+                            TEXT_2(),
                         );
                     });
                 });
@@ -297,7 +301,7 @@ pub fn render_password_modal(
                     ui,
                     "目标主机已开启固定访问密码二次校验，请输入 6~8 位访问密码后继续连接。",
                     font(12.5),
-                    TEXT_2,
+                    TEXT_2(),
                 );
                 ui.add_space(12.0);
 
@@ -328,16 +332,16 @@ pub fn render_password_modal(
                 if let Some(err) = error {
                     ui.add_space(10.0);
                     Frame::none()
-                        .fill(Color32::from_rgb(44, 18, 24))
-                        .stroke(Stroke::new(1.0_f32, alpha(RED, 120)))
+                        .fill(tint_bg(RED()))
+                        .stroke(Stroke::new(1.0_f32, alpha(RED(), 120)))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(10.0, 7.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 7.0;
-                                widgets::icon_at(ui, Icon::Alert, 14.0, RED);
-                                widgets::para(ui, err, font(12.0), Color32::from_rgb(254, 202, 202));
+                                widgets::icon_at(ui, Icon::Alert, 14.0, RED());
+                                widgets::para(ui, err, font(12.0), if is_light() { RED_DEEP() } else { Color32::from_rgb(254, 202, 202) });
                             });
                         });
                 }
@@ -387,7 +391,7 @@ pub fn render_password_modal(
                     Pos2::new(outer.left() + 20.0, outer.top() + 1.0),
                     Pos2::new(outer.right() - 20.0, outer.top() + 1.0),
                 ],
-                Stroke::new(1.0_f32, alpha(Color32::WHITE, 26)),
+                Stroke::new(1.0_f32, sheen(26)),
             );
         });
 }

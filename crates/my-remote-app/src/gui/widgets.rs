@@ -70,7 +70,7 @@ pub fn tip(resp: Response, title: &str, shortcut: Option<&str>) -> Response {
     resp.on_hover_ui(|ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            text(ui, title, font(12.5), TEXT);
+            text(ui, title, font(12.5), TEXT());
             if let Some(k) = shortcut {
                 kbd(ui, k);
             }
@@ -82,24 +82,24 @@ pub fn tip(resp: Response, title: &str, shortcut: Option<&str>) -> Response {
 pub fn kbd(ui: &mut Ui, k: &str) {
     let g = ui
         .painter()
-        .layout_no_wrap(k.to_string(), mono(11.0), TEXT_2);
+        .layout_no_wrap(k.to_string(), mono(11.0), TEXT_2());
     let size = vec2(g.size().x + 12.0, 18.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
     p.rect(
         rect,
         Rounding::same(5.0),
-        RAISED,
-        Stroke::new(1.0_f32, BORDER_STRONG),
+        RAISED(),
+        Stroke::new(1.0_f32, BORDER_STRONG()),
     );
     p.line_segment(
         [
             rect.left_bottom() + vec2(3.0, -0.5),
             rect.right_bottom() + vec2(-3.0, -0.5),
         ],
-        Stroke::new(1.0_f32, Color32::from_black_alpha(120)),
+        Stroke::new(1.0_f32, Color32::from_black_alpha(shadow_alpha(120))),
     );
-    p.galley(rect.center() - g.size() * 0.5, g, TEXT_2);
+    p.galley(rect.center() - g.size() * 0.5, g, TEXT_2());
 }
 
 // ───────────────────────────── 按钮 ─────────────────────────────
@@ -237,45 +237,45 @@ impl<'a> Btn<'a> {
             Rounding::same(R_CTRL)
         };
 
-        let tint = self.tint.unwrap_or(ACCENT);
+        let tint = self.tint.unwrap_or(ACCENT());
         let (mut fill, mut stroke, mut fg) = match self.tone {
             Tone::Primary => (
                 if pressed {
-                    ACCENT_LO
+                    ACCENT_LO()
                 } else {
-                    mix(ACCENT, ACCENT_HI, ht * 0.45)
+                    mix(ACCENT(), ACCENT_HI(), ht * 0.45)
                 },
-                Stroke::new(1.0_f32, alpha(ACCENT_HI, (60.0 + 60.0 * ht) as u8)),
+                Stroke::new(1.0_f32, alpha(ACCENT_HI(), (60.0 + 60.0 * ht) as u8)),
                 Color32::WHITE,
             ),
             Tone::Secondary => (
                 if pressed {
-                    Color32::from_rgb(22, 30, 44)
+                    if is_light() { BORDER() } else { Color32::from_rgb(22, 30, 44) }
                 } else {
-                    mix(RAISED, Color32::from_rgb(35, 47, 69), ht)
+                    mix(RAISED(), if is_light() { BORDER_SOFT() } else { Color32::from_rgb(35, 47, 69) }, ht)
                 },
-                Stroke::new(1.0_f32, mix(BORDER, BORDER_STRONG, ht)),
-                TEXT,
+                Stroke::new(1.0_f32, mix(BORDER(), BORDER_STRONG(), ht)),
+                TEXT(),
             ),
             Tone::Ghost => (
-                alpha(Color32::WHITE, (ht * 14.0 + if pressed { 8.0 } else { 0.0 }) as u8),
+                hl((ht * 14.0 + if pressed { 8.0 } else { 0.0 }) as u8),
                 Stroke::NONE,
-                mix(TEXT_2, TEXT, ht),
+                mix(TEXT_2(), TEXT(), ht),
             ),
             Tone::Danger => (
                 if pressed {
                     Color32::from_rgb(185, 28, 28)
                 } else {
-                    mix(RED_DEEP, RED, ht)
+                    mix(RED_DEEP(), RED(), ht)
                 },
-                Stroke::new(1.0_f32, alpha(RED, (90.0 + 80.0 * ht) as u8)),
+                Stroke::new(1.0_f32, alpha(RED(), (90.0 + 80.0 * ht) as u8)),
                 Color32::WHITE,
             ),
             Tone::Warning => (
                 if pressed {
                     Color32::from_rgb(217, 119, 6)
                 } else {
-                    mix(AMBER, Color32::from_rgb(251, 191, 36), ht * 0.6)
+                    mix(AMBER(), Color32::from_rgb(251, 191, 36), ht * 0.6)
                 },
                 Stroke::new(1.0_f32, alpha(Color32::from_rgb(252, 211, 77), 120)),
                 Color32::from_rgb(28, 18, 2),
@@ -284,7 +284,7 @@ impl<'a> Btn<'a> {
         if self.selected {
             fill = mix(alpha(tint, 40), alpha(tint, 58), ht);
             stroke = Stroke::new(1.0_f32, alpha(tint, 130));
-            fg = mix(tint, Color32::WHITE, 0.25);
+            fg = lift(tint, 0.25);
         }
         if !self.enabled {
             fill = fill.gamma_multiply(0.45);
@@ -295,7 +295,7 @@ impl<'a> Btn<'a> {
         let p = ui.painter();
         // 主按钮 / 危险按钮悬停辉光
         if self.enabled && matches!(self.tone, Tone::Primary | Tone::Danger) && ht > 0.01 {
-            let glow_c = if self.tone == Tone::Primary { ACCENT } else { RED };
+            let glow_c = if self.tone == Tone::Primary { ACCENT() } else { RED() };
             let sh = Shadow {
                 offset: vec2(0.0, 4.0),
                 blur: 16.0,
@@ -361,16 +361,16 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, side: f32, color: Color32, active: b
         p.rect(
             rect,
             rounding,
-            alpha(ACCENT, 46),
-            Stroke::new(1.0_f32, alpha(ACCENT, 120)),
+            alpha(ACCENT(), 46),
+            Stroke::new(1.0_f32, alpha(ACCENT(), 120)),
         );
     } else if ht > 0.01 {
-        p.rect_filled(rect, rounding, alpha(Color32::WHITE, (ht * 16.0) as u8));
+        p.rect_filled(rect, rounding, hl((ht * 16.0) as u8));
     }
     let ic_col = if active {
-        ACCENT_HI
+        ACCENT_HI()
     } else {
-        mix(color, TEXT, ht * 0.7)
+        mix(color, TEXT(), ht * 0.7)
     };
     let isz = (side * 0.56).round();
     icons::paint(
@@ -392,9 +392,9 @@ pub fn copy_button(ui: &mut Ui, id_salt: impl Hash, value: &str, side: f32) -> R
     let last: f64 = ui.ctx().data(|d| d.get_temp(id).unwrap_or(-10.0));
     let fresh = now - last < 1.4;
     let resp = if fresh {
-        icon_button(ui, Icon::Check, side, GREEN, false)
+        icon_button(ui, Icon::Check, side, GREEN(), false)
     } else {
-        icon_button(ui, Icon::Copy, side, TEXT_3, false)
+        icon_button(ui, Icon::Copy, side, TEXT_3(), false)
     };
     if resp.clicked() {
         ui.ctx().output_mut(|o| o.copied_text = value.to_string());
@@ -412,18 +412,18 @@ fn paint_toggle(ui: &Ui, rect: Rect, id: egui::Id, on: bool, hovered: bool) {
     let p = ui.painter();
     let r = rect.height() * 0.5;
     let off_track = if hovered {
-        Color32::from_rgb(52, 64, 88)
+        if is_light() { Color32::from_rgb(186, 198, 214) } else { Color32::from_rgb(52, 64, 88) }
     } else {
-        Color32::from_rgb(42, 52, 72)
+        if is_light() { Color32::from_rgb(203, 213, 225) } else { Color32::from_rgb(42, 52, 72) }
     };
-    let on_track = if hovered { ACCENT_HI } else { ACCENT };
+    let on_track = if hovered { ACCENT_HI() } else { ACCENT() };
     let track = mix(off_track, on_track, t);
     if t > 0.01 {
         let sh = Shadow {
             offset: Vec2::ZERO,
             blur: 10.0,
             spread: 0.0,
-            color: alpha(ACCENT, (60.0 * t) as u8),
+            color: alpha(ACCENT(), (60.0 * t) as u8),
         };
         p.add(Shape::mesh(sh.tessellate(rect, Rounding::same(r))));
     }
@@ -461,10 +461,10 @@ pub fn toggle_row(
             p.rect_filled(
                 rect.expand2(vec2(6.0, 1.0)),
                 Rounding::same(8.0),
-                alpha(Color32::WHITE, 8),
+                hl(8),
             );
         }
-        let ic_col = if *on { ACCENT_HI } else { TEXT_3 };
+        let ic_col = if *on { ACCENT_HI() } else { TEXT_3() };
         icons::paint(
             p,
             Rect::from_center_size(Pos2::new(rect.left() + 8.0, rect.center().y), Vec2::splat(15.0)),
@@ -477,15 +477,15 @@ pub fn toggle_row(
             vec2(38.0, 22.0),
         );
         let max_w = toggle_rect.left() - tx - 8.0;
-        let tg = galley_truncated(p, title, font(13.0), TEXT, max_w);
+        let tg = galley_truncated(p, title, font(13.0), TEXT(), max_w);
         if let Some(sub) = subtitle {
-            let sg = galley_truncated(p, sub, font(11.0), TEXT_3, max_w);
+            let sg = galley_truncated(p, sub, font(11.0), TEXT_3(), max_w);
             let total = tg.size().y + sg.size().y;
             let top = rect.center().y - total * 0.5;
-            p.galley(Pos2::new(tx, top), tg.clone(), TEXT);
-            p.galley(Pos2::new(tx, top + tg.size().y), sg, TEXT_3);
+            p.galley(Pos2::new(tx, top), tg.clone(), TEXT());
+            p.galley(Pos2::new(tx, top + tg.size().y), sg, TEXT_3());
         } else {
-            p.galley(Pos2::new(tx, rect.center().y - tg.size().y * 0.5), tg, TEXT);
+            p.galley(Pos2::new(tx, rect.center().y - tg.size().y * 0.5), tg, TEXT());
         }
         paint_toggle(ui, toggle_rect, resp.id.with("knob"), *on, hovered);
     }
@@ -538,7 +538,7 @@ pub fn segmented<T: PartialEq + Copy>(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let outer_r = Rounding::same(R_CTRL + 1.0);
-        p.rect(rect, outer_r, INSET, Stroke::new(1.0_f32, BORDER_SOFT));
+        p.rect(rect, outer_r, INSET(), Stroke::new(1.0_f32, BORDER_SOFT()));
         let thumb = Rect::from_min_size(
             Pos2::new(rect.left() + pad + seg_w * pos, rect.top() + pad),
             vec2(seg_w, rect.height() - pad * 2.0),
@@ -547,21 +547,21 @@ pub fn segmented<T: PartialEq + Copy>(
             offset: vec2(0.0, 2.0),
             blur: 8.0,
             spread: 0.0,
-            color: Color32::from_black_alpha(90),
+            color: Color32::from_black_alpha(shadow_alpha(90)),
         };
         p.add(Shape::mesh(sh.tessellate(thumb, Rounding::same(R_CTRL - 1.0))));
         p.rect(
             thumb,
             Rounding::same(R_CTRL - 1.0),
-            Color32::from_rgb(34, 46, 68),
-            Stroke::new(1.0_f32, BORDER_STRONG),
+            if is_light() { SURFACE() } else { Color32::from_rgb(34, 46, 68) },
+            Stroke::new(1.0_f32, BORDER_STRONG()),
         );
         p.line_segment(
             [
                 thumb.left_top() + vec2(6.0, 1.0),
                 thumb.right_top() + vec2(-6.0, 1.0),
             ],
-            Stroke::new(1.0_f32, alpha(Color32::WHITE, 22)),
+            Stroke::new(1.0_f32, sheen(22)),
         );
         for (i, (_, ic, label)) in options.iter().enumerate() {
             let seg = Rect::from_min_size(
@@ -569,8 +569,8 @@ pub fn segmented<T: PartialEq + Copy>(
                 vec2(seg_w, rect.height() - pad * 2.0),
             );
             let active_t = (1.0 - (pos - i as f32).abs()).clamp(0.0, 1.0);
-            let base = if hovers[i] { TEXT } else { TEXT_2 };
-            let col = mix(base, TEXT, active_t);
+            let base = if hovers[i] { TEXT() } else { TEXT_2() };
+            let col = mix(base, TEXT(), active_t);
             let fid = if active_t > 0.5 {
                 bold(12.5)
             } else {
@@ -587,7 +587,7 @@ pub fn segmented<T: PartialEq + Copy>(
             let cw = g.size().x + if ic.is_some() { isz + 6.0 } else { 0.0 };
             let mut x = seg.center().x - cw * 0.5;
             if let Some(icon) = ic {
-                let ic_col = mix(base, ACCENT_HI, active_t);
+                let ic_col = mix(base, ACCENT_HI(), active_t);
                 icons::paint(
                     p,
                     Rect::from_center_size(Pos2::new(x + isz * 0.5, seg.center().y), Vec2::splat(isz)),
@@ -671,17 +671,17 @@ pub fn badge(ui: &mut Ui, lead: Lead, s: &str, color: Color32) -> Response {
 
 /// 中性细标签（如 NAT 类型）
 pub fn tag(ui: &mut Ui, s: &str) -> Response {
-    let g = ui.painter().layout_no_wrap(s.to_string(), font(11.0), TEXT_3);
+    let g = ui.painter().layout_no_wrap(s.to_string(), font(11.0), TEXT_3());
     let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 20.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         p.rect(
             rect,
             Rounding::same(6.0),
-            alpha(Color32::WHITE, 6),
-            Stroke::new(1.0_f32, BORDER_SOFT),
+            hl(6),
+            Stroke::new(1.0_f32, BORDER_SOFT()),
         );
-        p.galley(rect.center() - g.size() * 0.5, g, TEXT_3);
+        p.galley(rect.center() - g.size() * 0.5, g, TEXT_3());
     }
     resp
 }
@@ -725,8 +725,8 @@ pub fn progress_ring(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
 
 pub fn card() -> Frame {
     Frame::none()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .fill(SURFACE())
+        .stroke(Stroke::new(1.0_f32, BORDER()))
         .rounding(Rounding::same(R_CARD))
         .inner_margin(Margin::same(18.0))
 }
@@ -740,7 +740,7 @@ pub fn divider(ui: &mut Ui, pad_y: f32) {
             Pos2::new(rect.left(), rect.center().y),
             Pos2::new(rect.right(), rect.center().y),
         ],
-        Stroke::new(1.0_f32, BORDER_SOFT),
+        Stroke::new(1.0_f32, BORDER_SOFT()),
     );
 }
 
@@ -760,12 +760,12 @@ pub fn section_header(ui: &mut Ui, icon: Icon, color: Color32, title: &str, subt
             p,
             Rect::from_center_size(rect.center(), Vec2::splat(17.0)),
             icon,
-            mix(color, Color32::WHITE, 0.2),
+            lift(color, 0.2),
         );
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            text(ui, title, bold(15.0), TEXT);
-            para(ui, subtitle, font(12.0), TEXT_3);
+            text(ui, title, bold(15.0), TEXT());
+            para(ui, subtitle, font(12.0), TEXT_3());
         });
     });
 }
@@ -810,7 +810,7 @@ pub fn text_field(
     {
         let p = ui.painter();
         let rounding = Rounding::same(R_CTRL);
-        let accent = if opts.invalid { RED } else { ACCENT };
+        let accent = if opts.invalid { RED() } else { ACCENT() };
         if ft > 0.01 {
             p.rect_stroke(
                 rect.expand(2.0),
@@ -819,16 +819,16 @@ pub fn text_field(
             );
         }
         let base_border = if opts.invalid {
-            alpha(RED, 150)
+            alpha(RED(), 150)
         } else if hovered {
-            BORDER_STRONG
+            BORDER_STRONG()
         } else {
-            BORDER
+            BORDER()
         };
         p.rect(
             rect,
             rounding,
-            mix(INSET, Color32::from_rgb(14, 19, 30), ft),
+            mix(INSET(), if is_light() { SURFACE() } else { Color32::from_rgb(14, 19, 30) }, ft),
             Stroke::new(1.0_f32, mix(base_border, accent, ft)),
         );
     }
@@ -848,14 +848,14 @@ pub fn text_field(
     let mut child = ui.child_ui(inner, layout);
     child.spacing_mut().item_spacing.x = 8.0;
     if let Some(ic) = opts.icon {
-        let col = mix(TEXT_3, ACCENT_HI, ft);
+        let col = mix(TEXT_3(), ACCENT_HI(), ft);
         icon_at(&mut child, ic, 15.0, col);
     }
     let reveal_w = if opts.reveal.is_some() { 30.0 } else { 0.0 };
     let edit_w = child.available_width() - reveal_w;
     let show_plain = opts.reveal.as_ref().map(|r| **r).unwrap_or(false);
     let fid = if opts.mono { mono(fsize) } else { font(fsize) };
-    let hint_rt = egui::RichText::new(hint).color(TEXT_3).font(fid.clone());
+    let hint_rt = egui::RichText::new(hint).color(TEXT_3()).font(fid.clone());
     let edit = if multiline {
         egui::TextEdit::multiline(value)
             .desired_rows(opts.rows)
@@ -868,13 +868,13 @@ pub fn text_field(
             .frame(false)
             .margin(Margin::same(0.0))
             .font(fid)
-            .text_color(TEXT)
+            .text_color(TEXT())
             .hint_text(hint_rt)
             .password(opts.password && !show_plain),
     );
     if let Some(reveal) = opts.reveal {
         let ic = if *reveal { Icon::EyeOff } else { Icon::Eye };
-        let r = icon_button(&mut child, ic, 26.0, TEXT_3, false);
+        let r = icon_button(&mut child, ic, 26.0, TEXT_3(), false);
         if r.clicked() {
             *reveal = !*reveal;
         }
@@ -890,7 +890,7 @@ pub fn submitted(ui: &Ui, resp: &Response) -> bool {
 
 /// 小号大写分组标题
 pub fn overline(ui: &mut Ui, s: &str) {
-    text(ui, s, bold(11.0), TEXT_3);
+    text(ui, s, bold(11.0), TEXT_3());
 }
 
 /// 将任意 Align2 锚点文本绘制到 painter（便捷封装）

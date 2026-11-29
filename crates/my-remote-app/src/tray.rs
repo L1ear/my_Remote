@@ -140,7 +140,7 @@ mod imp {
             hIcon: icon,
             ..Default::default()
         };
-        let tip: Vec<u16> = "my_Remote · 跨平台 4:4:4 P2P 远程桌面".encode_utf16().collect();
+        let tip: Vec<u16> = "Lucidesk 澄屏 · 跨平台 4:4:4 P2P 远程桌面".encode_utf16().collect();
         let max_len = nid.szTip.len().saturating_sub(1);
         let copy_len = tip.len().min(max_len);
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -166,7 +166,7 @@ mod imp {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, w!("打开 my_Remote"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, w!("打开 Lucidesk 澄屏"));
         let incoming_flags = if ALLOW_INCOMING_STATE.load(Ordering::Relaxed) {
             MF_STRING | MF_CHECKED
         } else {

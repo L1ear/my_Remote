@@ -10,9 +10,9 @@ fn main() {
         if icon_path.exists() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon_with_id(&icon_path.to_string_lossy(), "1");
-            res.set("ProductName", "my_Remote");
-            res.set("FileDescription", "my_Remote Cross-Platform 4:4:4 P2P Remote Desktop");
-            res.set("LegalCopyright", "Copyright (c) my_Remote Contributors");
+            res.set("ProductName", "Lucidesk");
+            res.set("FileDescription", "Lucidesk 澄屏 - Cross-Platform 4:4:4 P2P Remote Desktop");
+            res.set("LegalCopyright", "Copyright (c) Lucidesk Contributors");
             if let Err(e) = res.compile() {
                 println!("cargo:warning=failed to embed Windows icon/version resource: {e}");
             }

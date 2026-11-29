@@ -97,13 +97,13 @@ pub fn render_remote_hud(
         .fixed_pos(computed_pos)
         .show(ctx, |ui| {
             let radius = if ui_state.hud.expanded { 20.0 } else { 15.0 };
-            let glass_fill = Color32::from_rgba_unmultiplied(11, 15, 24, 232);
-            let glass_stroke = Color32::from_rgba_unmultiplied(146, 178, 228, 62);
+            let glass_fill = glass(232);
+            let glass_stroke = glass_stroke();
             let shadow = Shadow {
                 offset: vec2(0.0, 8.0),
                 blur: 24.0,
                 spread: 0.0,
-                color: Color32::from_black_alpha((125.0 * opacity) as u8),
+                color: Color32::from_black_alpha(shadow_alpha((125.0 * opacity) as u8)),
             };
 
             let margin = if ui_state.hud.expanded {
@@ -169,21 +169,21 @@ pub fn render_remote_hud(
                         ColorMode::BuildToLossless444 => (
                             "极速4:4:4",
                             true,
-                            CYAN,
+                            CYAN(),
                             ColorMode::Yuv444,
                             "当前：60fps 硬件 H.264 + 停稳 150ms 4:4:4 锐化（点击切纯无损 4:4:4）",
                         ),
                         ColorMode::Yuv444 => (
                             "纯无损",
                             true,
-                            ACCENT_HI,
+                            ACCENT_HI(),
                             ColorMode::Yuv420,
                             "当前：全程 100% 像素级无损 4:4:4（点击切极速视频 4:2:0）",
                         ),
                         ColorMode::Yuv420 => (
                             "极速视频",
                             false,
-                            GREEN,
+                            GREEN(),
                             ColorMode::BuildToLossless444,
                             "当前：纯 60fps 硬件 H.264 极速低码率（点击切回 60fps+4:4:4 混合锐化）",
                         ),
@@ -201,7 +201,7 @@ pub fn render_remote_hud(
                         Icon::Monitor,
                         Some(&disp_lbl),
                         ui_state.hud.show_display,
-                        ACCENT_HI,
+                        ACCENT_HI(),
                     );
                     if r_disp.clicked() {
                         ui_state.hud.show_display = !ui_state.hud.show_display;
@@ -223,7 +223,7 @@ pub fn render_remote_hud(
                     if can_pan {
                         let pan_lbl = if ui_state.pan_mode { "平移中" } else { "平移" };
                         let r_pan =
-                            hud_chip_btn(ui, Icon::Pan, Some(pan_lbl), ui_state.pan_mode, AMBER);
+                            hud_chip_btn(ui, Icon::Pan, Some(pan_lbl), ui_state.pan_mode, AMBER());
                         if r_pan.clicked() {
                             ui_state.pan_mode = !ui_state.pan_mode;
                             engine.send_input(InputEvent::ReleaseAll);
@@ -241,7 +241,7 @@ pub fn render_remote_hud(
                     } else {
                         (Icon::Fullscreen, "全屏")
                     };
-                    let r_fs = hud_chip_btn(ui, fs_ic, Some(fs_lbl), is_fullscreen, ACCENT_HI);
+                    let r_fs = hud_chip_btn(ui, fs_ic, Some(fs_lbl), is_fullscreen, ACCENT_HI());
                     if r_fs.clicked() {
                         ui_state.request_toggle_fullscreen = true;
                     }
@@ -257,9 +257,9 @@ pub fn render_remote_hud(
 
                     // 5. 控制 / 只读切换
                     let (vo_ic, vo_lbl, vo_active, vo_col) = if info.view_only {
-                        (Icon::Eye, "只读", true, AMBER)
+                        (Icon::Eye, "只读", true, AMBER())
                     } else {
-                        (Icon::Mouse, "控制", false, GREEN)
+                        (Icon::Mouse, "控制", false, GREEN())
                     };
                     let r_vo = hud_chip_btn(ui, vo_ic, Some(vo_lbl), vo_active, vo_col);
                     if r_vo.clicked() {
@@ -291,7 +291,7 @@ pub fn render_remote_hud(
                             Icon::Keyboard,
                             Some(hk_lbl),
                             ui_state.capture_hotkeys,
-                            if ui_state.capture_hotkeys { CYAN } else { TEXT_2 },
+                            if ui_state.capture_hotkeys { CYAN() } else { TEXT_2() },
                         );
                         if r_hk.clicked() {
                             ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
@@ -316,7 +316,7 @@ pub fn render_remote_hud(
                         if flashed { Icon::Check } else { Icon::Keyboard },
                         Some(if flashed { "已释键" } else { "释键" }),
                         flashed,
-                        if flashed { GREEN } else { TEXT_2 },
+                        if flashed { GREEN() } else { TEXT_2() },
                     );
                     if r_rel.clicked() {
                         engine.send_input(InputEvent::ReleaseAll);
@@ -327,7 +327,7 @@ pub fn render_remote_hud(
 
                     // 6.5 发送 Windows 原生 Ctrl+Alt+Del (SAS，用于锁屏/登录页解锁)
                     if info.host_os == PlatformOs::Windows && !info.view_only {
-                        let r_cad = hud_chip_btn(ui, Icon::Key, Some("CAD"), false, AMBER);
+                        let r_cad = hud_chip_btn(ui, Icon::Key, Some("CAD"), false, AMBER());
                         if r_cad.clicked() {
                             engine.send(EngineCommand::SendSecureAttentionSequence);
                         }
@@ -339,7 +339,7 @@ pub fn render_remote_hud(
                     }
 
                     // 7. 固定亮度 / 自动淡出
-                    let r_pin = hud_chip_btn(ui, Icon::Pin, None, ui_state.hud.pinned, ACCENT_HI);
+                    let r_pin = hud_chip_btn(ui, Icon::Pin, None, ui_state.hud.pinned, ACCENT_HI());
                     if r_pin.clicked() {
                         ui_state.hud.pinned = !ui_state.hud.pinned;
                     }
@@ -354,7 +354,7 @@ pub fn render_remote_hud(
                     );
 
                     // 8. 收起为超薄胶囊
-                    let r_min = hud_chip_btn(ui, Icon::ChevronUp, None, false, TEXT_2);
+                    let r_min = hud_chip_btn(ui, Icon::ChevronUp, None, false, TEXT_2());
                     if r_min.clicked() {
                         ui_state.hud.expanded = false;
                         ui_state.hud.show_stats = false;
@@ -390,7 +390,7 @@ pub fn render_remote_hud(
             ui.painter().rect_filled(
                 sheen,
                 Rounding::same(1.0),
-                alpha(Color32::WHITE, (28.0 * opacity) as u8),
+                super::theme::sheen((28.0 * opacity) as u8),
             );
         });
 
@@ -565,11 +565,11 @@ fn paint_drag_grip(ui: &mut Ui, dragging: bool) -> Response {
     let hovered = resp.hovered();
     if ui.is_rect_visible(rect) {
         let col = if dragging {
-            ACCENT_HI
+            ACCENT_HI()
         } else if hovered {
-            TEXT_2
+            TEXT_2()
         } else {
-            TEXT_3
+            TEXT_3()
         };
         icons::paint(
             ui.painter(),
@@ -603,7 +603,7 @@ fn render_collapsed_pill(
     );
     let g = ui
         .painter()
-        .layout_no_wrap(label_str, font(12.0), TEXT);
+        .layout_no_wrap(label_str, font(12.0), TEXT());
     let w = 14.0 + g.size().x + 22.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     let hovered = resp.hovered();
@@ -611,7 +611,7 @@ fn render_collapsed_pill(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if hovered {
-            p.rect_filled(rect, Rounding::same(12.0), alpha(Color32::WHITE, 14));
+            p.rect_filled(rect, Rounding::same(12.0), hl(14));
         }
         widgets::glow_dot(ui, Pos2::new(rect.left() + 7.0, rect.center().y), 3.2, link_col, false);
 
@@ -620,7 +620,7 @@ fn render_collapsed_pill(
         p.galley(
             Pos2::new(x0, rect.center().y - g.size().y * 0.5),
             g,
-            if hovered { Color32::WHITE } else { TEXT },
+            if hovered { TEXT_STRONG() } else { TEXT() },
         );
 
         // 右侧展开箭头
@@ -628,7 +628,7 @@ fn render_collapsed_pill(
             p,
             Rect::from_center_size(Pos2::new(rect.right() - 10.0, rect.center().y), Vec2::splat(12.0)),
             Icon::ChevronDown,
-            if hovered { rtt_col } else { TEXT_2 },
+            if hovered { rtt_col } else { TEXT_2() },
         );
     }
     if hovered {
@@ -650,11 +650,11 @@ fn render_telemetry_cluster(
     stats_open: bool,
 ) -> Response {
     let p = ui.painter();
-    let host_g = widgets::galley_truncated(p, &info.host_name, bold(12.5), TEXT, 112.0);
+    let host_g = widgets::galley_truncated(p, &info.host_name, bold(12.5), TEXT(), 112.0);
     let rtt_txt = format!("{} {:.1}ms", link_short, info.rtt_ms);
     let rtt_g = p.layout_no_wrap(rtt_txt, mono(11.5), rtt_col);
     let fps_txt = format!("{:.0} FPS", info.fps);
-    let fps_g = p.layout_no_wrap(fps_txt, mono(11.5), TEXT_2);
+    let fps_g = p.layout_no_wrap(fps_txt, mono(11.5), TEXT_2());
 
     let total_w = 10.0 // left pad
         + 10.0 // dot
@@ -679,12 +679,12 @@ fn render_telemetry_cluster(
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let bg = if stats_open {
-            alpha(ACCENT, 36)
+            alpha(ACCENT(), 36)
         } else {
-            alpha(Color32::WHITE, (ht * 14.0) as u8)
+            hl((ht * 14.0) as u8)
         };
         let stroke = if stats_open {
-            Stroke::new(1.0_f32, alpha(ACCENT_HI, 110))
+            Stroke::new(1.0_f32, alpha(ACCENT_HI(), 110))
         } else {
             Stroke::NONE
         };
@@ -696,7 +696,7 @@ fn render_telemetry_cluster(
         widgets::glow_dot(ui, Pos2::new(x + 4.0, cy), 3.3, link_col, false);
         x += 16.0;
 
-        p.galley(Pos2::new(x, cy - host_g.size().y * 0.5), host_g.clone(), TEXT);
+        p.galley(Pos2::new(x, cy - host_g.size().y * 0.5), host_g.clone(), TEXT());
         x += host_g.size().x + 10.0;
 
         icons::signal_bars(
@@ -711,7 +711,7 @@ fn render_telemetry_cluster(
         p.galley(Pos2::new(x, cy - rtt_g.size().y * 0.5), rtt_g.clone(), rtt_col);
         x += rtt_g.size().x + 8.0;
 
-        p.galley(Pos2::new(x, cy - fps_g.size().y * 0.5), fps_g.clone(), TEXT_2);
+        p.galley(Pos2::new(x, cy - fps_g.size().y * 0.5), fps_g.clone(), TEXT_2());
         x += fps_g.size().x + 6.0;
 
         icons::paint(
@@ -722,7 +722,7 @@ fn render_telemetry_cluster(
             } else {
                 Icon::ChevronDown
             },
-            if stats_open { ACCENT_HI } else { TEXT_3 },
+            if stats_open { ACCENT_HI() } else { TEXT_3() },
         );
     }
 
@@ -764,15 +764,15 @@ fn hud_chip_btn(
             (
                 alpha(tint, (38.0 + 18.0 * ht) as u8),
                 Stroke::new(1.0_f32, alpha(tint, 125)),
-                mix(tint, Color32::WHITE, 0.2),
-                mix(tint, Color32::WHITE, 0.35),
+                lift(tint, 0.2),
+                lift(tint, 0.35),
             )
         } else {
             (
-                alpha(Color32::WHITE, (ht * 16.0) as u8),
+                hl((ht * 16.0) as u8),
                 Stroke::NONE,
-                mix(tint, Color32::WHITE, ht * 0.45),
-                mix(TEXT_2, TEXT, ht),
+                lift(tint, ht * 0.45),
+                mix(TEXT_2(), TEXT(), ht),
             )
         };
         p.rect(rect, rounding, fill, stroke);
@@ -814,7 +814,7 @@ fn hud_v_divider(ui: &mut Ui) {
             Pos2::new(rect.center().x, rect.top() + 3.0),
             Pos2::new(rect.center().x, rect.bottom() - 3.0),
         ],
-        Stroke::new(1.0_f32, alpha(Color32::WHITE, 26)),
+        Stroke::new(1.0_f32, hl(26)),
     );
 }
 
@@ -851,8 +851,8 @@ fn render_stats_popover(
         .fixed_pos(pos2(px, py))
         .show(ctx, |ui| {
             let mut prep = Frame::none()
-                .fill(Color32::from_rgba_unmultiplied(13, 18, 29, 245))
-                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .fill(glass(245))
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG()))
                 .rounding(Rounding::same(14.0))
                 .shadow(soft_shadow())
                 .inner_margin(Margin::same(14.0))
@@ -865,14 +865,14 @@ fn render_stats_popover(
                 // 页头：实时串流监控 + 链路状态徽章 + 关闭
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::icon_button(ui, Icon::Close, 22.0, TEXT_3, false).clicked() {
+                        if widgets::icon_button(ui, Icon::Close, 22.0, TEXT_3(), false).clicked() {
                             ui_state.hud.show_stats = false;
                         }
                         widgets::badge(ui, Lead::Bars(rtt_bars), link_full, link_col);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            widgets::icon_at(ui, Icon::Pulse, 14.0, ACCENT_HI);
-                            widgets::text(ui, "实时串流监控", bold(13.0), TEXT);
+                            widgets::icon_at(ui, Icon::Pulse, 14.0, ACCENT_HI());
+                            widgets::text(ui, "实时串流监控", bold(13.0), TEXT());
                         });
                     });
                 });
@@ -885,8 +885,8 @@ fn render_stats_popover(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     stat_tile(ui, tile_w, "往返延迟", &format!("{:.1} ms", info.rtt_ms), rtt_col);
-                    stat_tile(ui, tile_w, "渲染帧率", &format!("{:.0} FPS", info.fps), TEXT);
-                    stat_tile(ui, tile_w, "实时码率", &format!("{:.2} Mbps", info.mbps), CYAN);
+                    stat_tile(ui, tile_w, "渲染帧率", &format!("{:.0} FPS", info.fps), TEXT());
+                    stat_tile(ui, tile_w, "实时码率", &format!("{:.2} Mbps", info.mbps), CYAN());
                 });
 
                 let scale_str = ui_state.scale_mode.short_label();
@@ -900,9 +900,9 @@ fn render_stats_popover(
                 };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    stat_tile(ui, tile_w, "远端分辨率", &res_str, TEXT);
-                    stat_tile(ui, tile_w, "编解码管线", &info.codec_label, ACCENT_HI);
-                    stat_tile(ui, tile_w, "本地缩放", &scale_str, TEXT_2);
+                    stat_tile(ui, tile_w, "远端分辨率", &res_str, TEXT());
+                    stat_tile(ui, tile_w, "编解码管线", &info.codec_label, ACCENT_HI());
+                    stat_tile(ui, tile_w, "本地缩放", &scale_str, TEXT_2());
                 });
 
                 widgets::divider(ui, 1.0);
@@ -911,13 +911,13 @@ fn render_stats_popover(
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if info.view_only {
-                            widgets::badge(ui, Lead::Icon(Icon::Eye), "只读观看", AMBER);
+                            widgets::badge(ui, Lead::Icon(Icon::Eye), "只读观看", AMBER());
                         } else {
-                            widgets::badge(ui, Lead::Icon(Icon::Mouse), "键鼠控制", GREEN);
+                            widgets::badge(ui, Lead::Icon(Icon::Mouse), "键鼠控制", GREEN());
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
-                            widgets::text(ui, &info.host_ip, mono(11.5), TEXT_2);
+                            widgets::text(ui, &info.host_ip, mono(11.5), TEXT_2());
                             widgets::copy_button(ui, "hud_host_ip", &info.host_ip, 20.0);
                         });
                     });
@@ -966,8 +966,8 @@ fn render_display_popover(
         .fixed_pos(pos2(px, py))
         .show(ctx, |ui| {
             let mut prep = Frame::none()
-                .fill(Color32::from_rgba_unmultiplied(13, 18, 29, 248))
-                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+                .fill(glass(248))
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG()))
                 .rounding(Rounding::same(14.0))
                 .shadow(soft_shadow())
                 .inner_margin(Margin::same(14.0))
@@ -988,14 +988,14 @@ fn render_display_popover(
                 };
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::icon_button(ui, Icon::Close, 22.0, TEXT_3, false).clicked() {
+                        if widgets::icon_button(ui, Icon::Close, 22.0, TEXT_3(), false).clicked() {
                             ui_state.hud.show_display = false;
                         }
-                        widgets::badge(ui, Lead::Dot, &cur_res_badge, CYAN);
+                        widgets::badge(ui, Lead::Dot, &cur_res_badge, CYAN());
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            widgets::icon_at(ui, Icon::Monitor, 14.0, ACCENT_HI);
-                            widgets::text(ui, "分辨率与缩放", bold(13.0), TEXT);
+                            widgets::icon_at(ui, Icon::Monitor, 14.0, ACCENT_HI());
+                            widgets::text(ui, "分辨率与缩放", bold(13.0), TEXT());
                         });
                     });
                 });
@@ -1014,14 +1014,14 @@ fn render_display_popover(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if is_modified {
-                                if compact_pill_btn(ui, "恢复原设置", false, AMBER).clicked() {
+                                if compact_pill_btn(ui, "恢复原设置", false, AMBER()).clicked() {
                                     engine.send(EngineCommand::RestoreRemoteDisplay);
                                 }
                             }
                             if let Some((mw, mh)) = local_monitor_px {
                                 let label = format!("适配本机 {mw}×{mh}");
                                 let already = ds.current_width == mw && ds.current_height == mh;
-                                if compact_pill_btn(ui, &label, already, ACCENT_HI).clicked() {
+                                if compact_pill_btn(ui, &label, already, ACCENT_HI()).clicked() {
                                     engine.send(EngineCommand::SetRemoteDisplayConfig {
                                         width: Some(mw),
                                         height: Some(mh),
@@ -1032,7 +1032,7 @@ fn render_display_popover(
                                 }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                widgets::text(ui, "远端分辨率", bold(12.0), TEXT_2);
+                                widgets::text(ui, "远端分辨率", bold(12.0), TEXT_2());
                             });
                         });
                     });
@@ -1075,12 +1075,12 @@ fn render_display_popover(
                     // ══════════════════════════════════════════════
                     if !ds.available_scales.is_empty() {
                         ui.horizontal(|ui| {
-                            widgets::text(ui, "远端系统 DPI 缩放", bold(12.0), TEXT_2);
+                            widgets::text(ui, "远端系统 DPI 缩放", bold(12.0), TEXT_2());
                             widgets::text(
                                 ui,
                                 &format!("当前 {}%", ds.current_scale_percent),
                                 mono(11.0),
-                                CYAN,
+                                CYAN(),
                             );
                         });
                         ui.horizontal_wrapped(|ui| {
@@ -1088,7 +1088,7 @@ fn render_display_popover(
                             for &sc in &ds.available_scales {
                                 let active = sc == ds.current_scale_percent;
                                 let txt = format!("{sc}%");
-                                if compact_pill_btn(ui, &txt, active, CYAN).clicked() && !active {
+                                if compact_pill_btn(ui, &txt, active, CYAN()).clicked() && !active {
                                     engine.send(EngineCommand::SetRemoteDisplayConfig {
                                         width: None,
                                         height: None,
@@ -1149,19 +1149,19 @@ fn render_display_popover(
 
                     if let Some(notice) = &ds.last_notice {
                         Frame::none()
-                            .fill(INSET)
-                            .stroke(Stroke::new(1.0_f32, alpha(AMBER, 75)))
+                            .fill(INSET())
+                            .stroke(Stroke::new(1.0_f32, alpha(AMBER(), 75)))
                             .rounding(Rounding::same(8.0))
                             .inner_margin(Margin::symmetric(9.0, 6.0))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                widgets::para(ui, notice, font(11.0), AMBER);
+                                widgets::para(ui, notice, font(11.0), AMBER());
                             });
                     }
                 } else {
                     Frame::none()
-                        .fill(INSET)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+                        .fill(INSET())
+                        .stroke(Stroke::new(1.0_f32, BORDER_SOFT()))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
@@ -1170,7 +1170,7 @@ fn render_display_popover(
                                 ui,
                                 "正在同步远端显示器分辨率与缩放列表...",
                                 font(11.5),
-                                TEXT_3,
+                                TEXT_3(),
                             );
                         });
                 }
@@ -1181,8 +1181,8 @@ fn render_display_popover(
                 // 3. 本地查看器画面缩放（自适应 / 铺满 / 1:1 / 自由倍率）
                 // ══════════════════════════════════════════════
                 ui.horizontal(|ui| {
-                    widgets::text(ui, "本地画面缩放", bold(12.0), TEXT_2);
-                    widgets::text(ui, &ui_state.scale_mode.short_label(), mono(11.0), ACCENT_HI);
+                    widgets::text(ui, "本地画面缩放", bold(12.0), TEXT_2());
+                    widgets::text(ui, &ui_state.scale_mode.short_label(), mono(11.0), ACCENT_HI());
                 });
 
                 // 4 档主视图模式
@@ -1211,7 +1211,7 @@ fn render_display_popover(
                         ),
                     ];
                     for (lbl, active, target) in modes {
-                        if fixed_pill_btn(ui, mode_w, lbl, active, ACCENT_HI).clicked() {
+                        if fixed_pill_btn(ui, mode_w, lbl, active, ACCENT_HI()).clicked() {
                             ui_state.scale_mode = target;
                             if !target.supports_pan() {
                                 ui_state.pan_mode = false;
@@ -1228,18 +1228,18 @@ fn render_display_popover(
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.5, 4.5);
-                    if compact_pill_btn(ui, "－", false, TEXT_2).clicked() {
+                    if compact_pill_btn(ui, "－", false, TEXT_2()).clicked() {
                         let next = cur_pct.saturating_sub(10).clamp(25, 300);
                         ui_state.scale_mode = ScaleMode::CustomPercent(next);
                     }
                     for pct in [50u16, 75, 100, 125, 150, 200] {
                         let active = ui_state.scale_mode == ScaleMode::CustomPercent(pct);
                         let lbl = format!("{pct}%");
-                        if compact_pill_btn(ui, &lbl, active, ACCENT_HI).clicked() {
+                        if compact_pill_btn(ui, &lbl, active, ACCENT_HI()).clicked() {
                             ui_state.scale_mode = ScaleMode::CustomPercent(pct);
                         }
                     }
-                    if compact_pill_btn(ui, "＋", false, TEXT_2).clicked() {
+                    if compact_pill_btn(ui, "＋", false, TEXT_2()).clicked() {
                         let next = (cur_pct + 10).clamp(25, 300);
                         ui_state.scale_mode = ScaleMode::CustomPercent(next);
                     }
@@ -1249,7 +1249,7 @@ fn render_display_popover(
                     ui,
                     "提示：F10 循环切换模式 · 画面超屏时点击「平移」或按 ScrollLock 可用方向键 / 中键拖拽",
                     font(10.5),
-                    TEXT_3,
+                    TEXT_3(),
                 );
             });
 
@@ -1274,16 +1274,16 @@ fn compact_pill_btn(ui: &mut Ui, label: &str, active: bool, tint: Color32) -> Re
             (
                 alpha(tint, 44),
                 Stroke::new(1.0_f32, alpha(tint, 140)),
-                mix(tint, Color32::WHITE, 0.35),
+                lift(tint, 0.35),
             )
         } else if hovered {
             (
-                RAISED,
-                Stroke::new(1.0_f32, BORDER_STRONG),
-                Color32::WHITE,
+                RAISED(),
+                Stroke::new(1.0_f32, BORDER_STRONG()),
+                TEXT_STRONG(),
             )
         } else {
-            (INSET, Stroke::new(1.0_f32, BORDER_SOFT), TEXT_2)
+            (INSET(), Stroke::new(1.0_f32, BORDER_SOFT()), TEXT_2())
         };
         p.rect(rect, Rounding::same(7.0), fill, stroke);
         p.galley(
@@ -1315,12 +1315,12 @@ fn fixed_pill_btn(ui: &mut Ui, width: f32, label: &str, active: bool, tint: Colo
             (
                 alpha(tint, 44),
                 Stroke::new(1.0_f32, alpha(tint, 145)),
-                mix(tint, Color32::WHITE, 0.35),
+                lift(tint, 0.35),
             )
         } else if hovered {
-            (RAISED, Stroke::new(1.0_f32, BORDER_STRONG), Color32::WHITE)
+            (RAISED(), Stroke::new(1.0_f32, BORDER_STRONG()), TEXT_STRONG())
         } else {
-            (INSET, Stroke::new(1.0_f32, BORDER_SOFT), TEXT_2)
+            (INSET(), Stroke::new(1.0_f32, BORDER_SOFT()), TEXT_2())
         };
         p.rect(rect, Rounding::same(8.0), fill, stroke);
         p.galley(
@@ -1351,15 +1351,15 @@ fn res_mode_tile(
         let p = ui.painter();
         let (fill, stroke, fg, sub_c) = if active {
             (
-                alpha(ACCENT, 44),
-                Stroke::new(1.0_f32, alpha(ACCENT_HI, 150)),
-                Color32::WHITE,
-                CYAN,
+                alpha(ACCENT(), 44),
+                Stroke::new(1.0_f32, alpha(ACCENT_HI(), 150)),
+                on_tint(),
+                CYAN(),
             )
         } else if hovered {
-            (RAISED, Stroke::new(1.0_f32, BORDER_STRONG), TEXT, TEXT_2)
+            (RAISED(), Stroke::new(1.0_f32, BORDER_STRONG()), TEXT(), TEXT_2())
         } else {
-            (INSET, Stroke::new(1.0_f32, BORDER_SOFT), TEXT_2, TEXT_3)
+            (INSET(), Stroke::new(1.0_f32, BORDER_SOFT()), TEXT_2(), TEXT_3())
         };
         p.rect(rect, Rounding::same(8.0), fill, stroke);
         let cy = rect.center().y;
@@ -1368,7 +1368,7 @@ fn res_mode_tile(
                 p,
                 Rect::from_center_size(pos2(rect.left() + 13.0, cy), Vec2::splat(11.0)),
                 Icon::Check,
-                ACCENT_HI,
+                ACCENT_HI(),
             );
             rect.left() + 23.0
         } else {
@@ -1403,8 +1403,8 @@ fn paint_rtt_sparkline(
     p.rect(
         rect,
         Rounding::same(9.0),
-        INSET,
-        Stroke::new(1.0_f32, BORDER_SOFT),
+        INSET(),
+        Stroke::new(1.0_f32, BORDER_SOFT()),
     );
 
     let plot = rect.shrink2(vec2(10.0, 9.0));
@@ -1413,7 +1413,7 @@ fn paint_rtt_sparkline(
         let y = egui::lerp(plot.top()..=plot.bottom(), f);
         p.line_segment(
             [pos2(plot.left(), y), pos2(plot.right(), y)],
-            Stroke::new(1.0_f32, alpha(BORDER_SOFT, 160)),
+            Stroke::new(1.0_f32, alpha(BORDER_SOFT(), 160)),
         );
     }
 
@@ -1472,7 +1472,7 @@ fn paint_rtt_sparkline(
         Align2::LEFT_TOP,
         "RTT 延迟曲线",
         font(10.0),
-        TEXT_3,
+        TEXT_3(),
     );
     widgets::paint_text(
         p,
@@ -1480,7 +1480,7 @@ fn paint_rtt_sparkline(
         Align2::RIGHT_TOP,
         &format!("峰值 {:.0}ms", max_val / 1.2),
         mono(10.0),
-        TEXT_3,
+        TEXT_3(),
     );
 }
 
@@ -1490,8 +1490,8 @@ fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32) 
     p.rect(
         rect,
         Rounding::same(8.0),
-        INSET,
-        Stroke::new(1.0_f32, BORDER_SOFT),
+        INSET(),
+        Stroke::new(1.0_f32, BORDER_SOFT()),
     );
     widgets::paint_text(
         p,
@@ -1499,7 +1499,7 @@ fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32) 
         Align2::LEFT_TOP,
         label,
         font(10.5),
-        TEXT_3,
+        TEXT_3(),
     );
     let vg = widgets::galley_truncated(p, value, mono(12.0), color, width - 16.0);
     p.galley(pos2(rect.left() + 8.0, rect.bottom() - vg.size().y - 7.0), vg, color);
@@ -1507,22 +1507,22 @@ fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32) 
 
 fn link_presentation(mode: &LinkMode) -> (&'static str, &'static str, Color32) {
     match mode {
-        LinkMode::LanDirect => ("LAN", "局域网直连", CYAN),
-        LinkMode::P2pDirect => ("P2P", "P2P 直连", GREEN),
-        LinkMode::MeshRelay { .. } | LinkMode::CloudRelay { .. } => ("中继", "中继转发", AMBER),
-        LinkMode::Connecting => ("协商", "链路协商", ACCENT_HI),
+        LinkMode::LanDirect => ("LAN", "局域网直连", CYAN()),
+        LinkMode::P2pDirect => ("P2P", "P2P 直连", GREEN()),
+        LinkMode::MeshRelay { .. } | LinkMode::CloudRelay { .. } => ("中继", "中继转发", AMBER()),
+        LinkMode::Connecting => ("协商", "链路协商", ACCENT_HI()),
     }
 }
 
 fn rtt_color(rtt_ms: f64) -> Color32 {
     if rtt_ms < 15.0 {
-        GREEN
+        GREEN()
     } else if rtt_ms < 50.0 {
-        CYAN
+        CYAN()
     } else if rtt_ms < 100.0 {
-        AMBER
+        AMBER()
     } else {
-        RED
+        RED()
     }
 }
 

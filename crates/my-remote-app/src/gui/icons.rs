@@ -416,35 +416,93 @@ fn capsule(cx: f32, cy: f32, half_len: f32, r: f32, angle_deg: f32) -> Vec<(f32,
         .collect()
 }
 
-/// 品牌 Logo：钴蓝渐变圆角方块 + 白色屏幕描边 + 青色 P2P 信号点
+/// 品牌 Logo（澄屏 Lucidesk · Twin Panes）：深蓝黑玻璃底 + 后层钴蓝屏 + 前层青→钴蓝通透发光屏，
+/// 与应用图标 assets/icon.svg 同一几何（1024 栅格等比缩放），纯矢量绘制，任意 DPI 下锐利。
 pub fn paint_logo(p: &Painter, rect: Rect) {
     let size = rect.width().min(rect.height());
-    let r = Rect::from_center_size(rect.center(), Vec2::splat(size));
-    let round = size * 0.3;
-    // 底色渐变（自上而下 Cobalt → 深靛）
-    p.rect_filled(r, Rounding::same(round), Color32::from_rgb(37, 99, 235));
-    gradient_rect(
-        p,
-        r.shrink(round * 0.35),
-        Color32::from_rgba_unmultiplied(96, 165, 250, 120),
-        Color32::from_rgba_unmultiplied(79, 70, 229, 0),
-    );
+    let o = rect.center() - Vec2::splat(size * 0.5);
+    let u = size / 1024.0;
+    let at = |x: f32, y: f32| pos2(o.x + x * u, o.y + y * u);
+    let lerp_c = |a: Color32, b: Color32, t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+    };
+
+    // 1. 底座：超椭圆近似圆角（22.5%）+ 竖直渐变
+    let tile = Rect::from_min_size(o, Vec2::splat(size));
+    let (top_c, bot_c) = (Color32::from_rgb(28, 39, 64), Color32::from_rgb(9, 12, 18));
+    rrect_gradient(p, tile, size * 0.225, |pt| lerp_c(top_c, bot_c, (pt.y - tile.top()) / size));
     p.rect_stroke(
-        r,
-        Rounding::same(round),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 46)),
+        tile.shrink(0.5),
+        Rounding::same(size * 0.225),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
     );
-    let g = Pen::new(p, r, Color32::WHITE);
-    let st = Stroke::new(g.stroke.width * 1.1, Color32::WHITE);
-    p.rect_stroke(
-        Rect::from_min_max(g.pt(5.8, 6.6), g.pt(18.2, 15.2)),
-        Rounding::same(1.6 * g.s),
-        st,
+
+    // 2. 后层屏（被控端）
+    let back = Rect::from_min_max(at(196.0, 256.0), at(696.0, 616.0));
+    let rr = 72.0 * u;
+    let (b0, b1) = (Color32::from_rgb(52, 98, 178), Color32::from_rgb(28, 50, 98));
+    rrect_gradient(p, back, rr, |pt| {
+        lerp_c(b0, b1, ((pt.x - back.left()) + (pt.y - back.top())) / (back.width() + back.height()))
+    });
+
+    // 3. 负空间间隙：用底座同色覆盖前层外扩区域
+    let front = Rect::from_min_max(at(328.0, 408.0), at(828.0, 768.0));
+    let gap = 34.0 * u;
+    rrect_gradient(p, front.expand(gap), rr + gap, |pt| lerp_c(top_c, bot_c, (pt.y - tile.top()) / size));
+
+    // 4. 前层屏（控制端）：青 → 钴蓝对角渐变 + 顶部镜面高光
+    let (c0, c1, c2) = (
+        Color32::from_rgb(34, 211, 238),
+        Color32::from_rgb(59, 130, 246),
+        Color32::from_rgb(47, 91, 234),
     );
-    p.line_segment([g.pt(12.0, 15.2), g.pt(12.0, 18.0)], st);
-    p.line_segment([g.pt(8.8, 18.2), g.pt(15.2, 18.2)], st);
-    p.circle_filled(g.pt(17.8, 6.4), 2.9 * g.s, Color32::from_rgb(37, 99, 235));
-    p.circle_filled(g.pt(17.8, 6.4), 2.0 * g.s, crate::gui::theme::CYAN);
+    rrect_gradient(p, front, rr, |pt| {
+        let t = ((pt.x - front.left()) + (pt.y - front.top())) / (front.width() + front.height());
+        if t < 0.55 {
+            lerp_c(c0, c1, t / 0.55)
+        } else {
+            lerp_c(c1, c2, (t - 0.55) / 0.45)
+        }
+    });
+    if size >= 24.0 {
+        p.line_segment(
+            [
+                pos2(front.left() + rr, front.top() + 1.0),
+                pos2(front.right() - rr, front.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 150)),
+        );
+    }
+}
+
+/// 圆角矩形渐变填充（凸多边形扇形三角化，逐顶点着色）
+fn rrect_gradient(p: &Painter, rect: Rect, radius: f32, color_at: impl Fn(Pos2) -> Color32) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let corners = [
+        (pos2(rect.right() - r, rect.top() + r), -PI * 0.5),
+        (pos2(rect.right() - r, rect.bottom() - r), 0.0),
+        (pos2(rect.left() + r, rect.bottom() - r), PI * 0.5),
+        (pos2(rect.left() + r, rect.top() + r), PI),
+    ];
+    let mut mesh = Mesh::default();
+    let c = rect.center();
+    mesh.colored_vertex(c, color_at(c));
+    const SEG: usize = 8;
+    for (center, start) in corners {
+        for i in 0..=SEG {
+            let a = start + (PI * 0.5) * i as f32 / SEG as f32;
+            let pt = pos2(center.x + r * a.cos(), center.y + r * a.sin());
+            mesh.colored_vertex(pt, color_at(pt));
+        }
+    }
+    let n = mesh.vertices.len() as u32;
+    for i in 1..n {
+        let j = if i + 1 < n { i + 1 } else { 1 };
+        mesh.add_triangle(0, i, j);
+    }
+    p.add(Shape::mesh(mesh));
 }
 
 /// 竖直线性渐变矩形（顶 → 底）
@@ -500,17 +558,17 @@ pub fn rtt_level(rtt_ms: Option<f64>) -> u8 {
 pub fn os_icon(os_hint: &str) -> (Icon, Color32) {
     let lower = os_hint.to_lowercase();
     if lower.contains("mac") || lower.contains("darwin") || lower.contains("ios") {
-        (Icon::Apple, Color32::from_rgb(214, 220, 230))
+        (Icon::Apple, if crate::gui::theme::is_light() { Color32::from_rgb(71, 85, 105) } else { Color32::from_rgb(214, 220, 230) })
     } else if lower.contains("linux")
         || lower.contains("ubuntu")
         || lower.contains("debian")
         || lower.contains("arch")
         || lower.contains("fedora")
     {
-        (Icon::Linux, Color32::from_rgb(250, 204, 21))
+        (Icon::Linux, if crate::gui::theme::is_light() { Color32::from_rgb(202, 138, 4) } else { Color32::from_rgb(250, 204, 21) })
     } else if lower.contains("win") {
-        (Icon::Windows, Color32::from_rgb(56, 189, 248))
+        (Icon::Windows, if crate::gui::theme::is_light() { Color32::from_rgb(2, 132, 199) } else { Color32::from_rgb(56, 189, 248) })
     } else {
-        (Icon::Monitor, crate::gui::theme::TEXT_2)
+        (Icon::Monitor, crate::gui::theme::TEXT_2())
     }
 }

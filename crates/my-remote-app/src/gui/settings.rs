@@ -19,14 +19,15 @@ pub fn render_settings_tab(
 ) {
     let config_path_str = AppConfig::config_path().display().to_string();
 
-    // ── 1. 页头 + 未保存状态胶囊 ──
+    // ── 1. 页头 + 未保存状态胶囊（与窗口按钮同处一体化标题行） ──
     ui.horizontal(|ui| {
+        ui.set_min_height(34.0);
         ui.spacing_mut().item_spacing.x = 12.0;
-        widgets::text(ui, "网络与安全设置", bold(23.0), TEXT);
+        widgets::text(ui, "网络与安全设置", bold(23.0), TEXT());
         if ui_state.draft.dirty {
-            widgets::badge(ui, Lead::Dot, "有未保存更改", AMBER);
+            widgets::badge(ui, Lead::Dot, "有未保存更改", AMBER());
         } else {
-            widgets::badge(ui, Lead::Icon(Icon::Check), "已同步", GREEN);
+            widgets::badge(ui, Lead::Icon(Icon::Check), "已同步", GREEN());
         }
     });
 
@@ -34,16 +35,16 @@ pub fn render_settings_tab(
 
     // 配置文件路径条 + 一键复制
     Frame::none()
-        .fill(INSET)
-        .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+        .fill(INSET())
+        .stroke(Stroke::new(1.0_f32, BORDER_SOFT()))
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(10.0, 4.0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
-                widgets::icon_at(ui, Icon::Info, 12.5, TEXT_3);
-                widgets::text(ui, "配置文件", font(11.5), TEXT_3);
-                widgets::text(ui, &config_path_str, mono(11.5), TEXT_2);
+                widgets::icon_at(ui, Icon::Info, 12.5, TEXT_3());
+                widgets::text(ui, "配置文件", font(11.5), TEXT_3());
+                widgets::text(ui, &config_path_str, mono(11.5), TEXT_2());
                 widgets::copy_button(ui, "copy_cfg_path", &config_path_str, 20.0);
             });
         });
@@ -68,7 +69,7 @@ pub fn render_settings_tab(
                     widgets::section_header(
                         ui,
                         Icon::Network,
-                        ACCENT,
+                        ACCENT(),
                         "私人 P2P 虚拟局域网",
                         "同一网络名称与密钥的设备会自动发现彼此并建立端到端加密隧道。",
                     );
@@ -168,7 +169,7 @@ pub fn render_settings_tab(
                     widgets::section_header(
                         ui,
                         Icon::ShieldCheck,
-                        GREEN,
+                        GREEN(),
                         "被控访问安全策略",
                         "控制同私人网络内其他设备连接本机时的鉴权方式。",
                     );
@@ -198,17 +199,17 @@ pub fn render_settings_tab(
                     // 策略说明条
                     let (note_col, note_txt) = if ui_state.draft.require_access_password {
                         (
-                            AMBER,
+                            AMBER(),
                             "已启用二次密码保护：同网络设备发起连接时需额外输入下方 6~8 位固定短密码，适合办公室或共享主机。",
                         )
                     } else {
                         (
-                            ACCENT_HI,
+                            ACCENT_HI(),
                             "推荐个人设备群使用：依托私人网络密钥端到端鉴权，同网设备一键免密直连，零配对码负担。",
                         )
                     };
                     Frame::none()
-                        .fill(INSET)
+                        .fill(INSET())
                         .stroke(Stroke::new(1.0_f32, alpha(note_col, 60)))
                         .rounding(Rounding::same(9.0))
                         .inner_margin(Margin::symmetric(12.0, 8.0))
@@ -217,7 +218,7 @@ pub fn render_settings_tab(
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 widgets::icon_at(ui, Icon::Info, 14.0, note_col);
-                                widgets::para(ui, note_txt, font(12.0), TEXT_2);
+                                widgets::para(ui, note_txt, font(12.0), TEXT_2());
                             });
                         });
 
@@ -250,7 +251,7 @@ pub fn render_settings_tab(
                                         ui,
                                         "提示：密码为空时将无法通过固定短密码校验",
                                         font(11.5),
-                                        AMBER,
+                                        AMBER(),
                                     );
                                 }
                             });
@@ -268,7 +269,7 @@ pub fn render_settings_tab(
                     widgets::section_header(
                         ui,
                         Icon::Monitor,
-                        CYAN,
+                        CYAN(),
                         "画面缩放与传输设置",
                         "2K/4K BGRA 4:4:4 无损文字渲染与底层 QUIC 传输监听参数。",
                     );
@@ -312,7 +313,7 @@ pub fn render_settings_tab(
                                     }
                                 }
                             };
-                            widgets::para(ui, desc, font(11.5), TEXT_3);
+                            widgets::para(ui, desc, font(11.5), TEXT_3());
                         });
                     });
 
@@ -340,7 +341,7 @@ pub fn render_settings_tab(
                             }
                             widgets::tag(ui, "默认 21180");
                             if !port_ok {
-                                widgets::text(ui, "请输入 1~65535 有效端口", font(11.5), RED);
+                                widgets::text(ui, "请输入 1~65535 有效端口", font(11.5), RED());
                             }
                         });
                     });
@@ -380,12 +381,12 @@ pub fn render_settings_tab(
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
                         let (badge_txt, badge_col) = match snap.win_service_state {
-                            WindowsServiceState::Running => ("已运行 (SYSTEM)", GREEN),
-                            WindowsServiceState::Starting => ("启动中...", ACCENT_HI),
-                            WindowsServiceState::Stopping => ("停止中...", AMBER),
-                            WindowsServiceState::Stopped => ("已安装未运行", AMBER),
-                            WindowsServiceState::NotInstalled => ("便携模式（未安装服务）", TEXT_3),
-                            WindowsServiceState::Unsupported => ("不支持", TEXT_3),
+                            WindowsServiceState::Running => ("已运行 (SYSTEM)", GREEN()),
+                            WindowsServiceState::Starting => ("启动中...", ACCENT_HI()),
+                            WindowsServiceState::Stopping => ("停止中...", AMBER()),
+                            WindowsServiceState::Stopped => ("已安装未运行", AMBER()),
+                            WindowsServiceState::NotInstalled => ("便携模式（未安装服务）", TEXT_3()),
+                            WindowsServiceState::Unsupported => ("不支持", TEXT_3()),
                         };
 
                         ui.horizontal(|ui| {
@@ -395,7 +396,7 @@ pub fn render_settings_tab(
                                     widgets::section_header(
                                         ui,
                                         Icon::Shield,
-                                        GREEN,
+                                        GREEN(),
                                         "Windows 锁屏控制与开机无人值守服务",
                                         "注册为 LocalSystem 后台服务后，支持 Win+L 锁屏输密码、UAC 管理员弹窗点击与开机未登录直连。",
                                     );
@@ -408,8 +409,8 @@ pub fn render_settings_tab(
                         ui.add_space(10.0);
 
                         Frame::none()
-                            .fill(INSET)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+                            .fill(INSET())
+                            .stroke(Stroke::new(1.0_f32, BORDER_SOFT()))
                             .rounding(Rounding::same(9.0))
                             .inner_margin(Margin::symmetric(12.0, 9.0))
                             .show(ui, |ui| {
@@ -420,13 +421,13 @@ pub fn render_settings_tab(
                                         ui,
                                         "• 正常使用桌面时自动走 60fps DXGI + 硬件 H.264 + 4:4:4 极速引擎；",
                                         font(12.0),
-                                        TEXT_2,
+                                        TEXT_2(),
                                     );
                                     widgets::para(
                                         ui,
                                         "• 一旦锁屏 (Win+L) 或弹出 UAC，自动切入 Winlogon 安全桌面并切换 GDI 采集与键鼠穿透，解锁后秒回 60fps DXGI；",
                                         font(12.0),
-                                        TEXT_2,
+                                        TEXT_2(),
                                     );
                                     widgets::para(
                                         ui,
@@ -435,7 +436,7 @@ pub fn render_settings_tab(
                                             AppConfig::service_config_path().display()
                                         ),
                                         font(11.5),
-                                        TEXT_3,
+                                        TEXT_3(),
                                     );
                                 });
                             });
@@ -456,7 +457,7 @@ pub fn render_settings_tab(
                             } else if snap.win_service_state.is_active() {
                                 if Btn::secondary("更新服务路径并同步配置")
                                     .icon(Icon::Refresh)
-                                    .tint(ACCENT_HI)
+                                    .tint(ACCENT_HI())
                                     .height(34.0)
                                     .show(ui)
                                     .on_hover_text("若将便携包移动到新目录，可一键更新系统服务指向当前 exe")
@@ -515,11 +516,11 @@ pub fn render_settings_tab(
                     ui.set_width(ui.available_width());
                     let has_pubkey = updater::embedded_signing_pubkey().is_some();
                     let (upd_badge_txt, upd_badge_col) = match &snap.update_status {
-                        UpdateStatus::Checking => ("正在检查...".to_string(), ACCENT_HI),
+                        UpdateStatus::Checking => ("正在检查...".to_string(), ACCENT_HI()),
                         UpdateStatus::UpToDate { checked_version } => {
-                            (format!("已是最新 v{checked_version}"), GREEN)
+                            (format!("已是最新 v{checked_version}"), GREEN())
                         }
-                        UpdateStatus::Available(u) => (format!("可升级 v{}", u.version), CYAN),
+                        UpdateStatus::Available(u) => (format!("可升级 v{}", u.version), CYAN()),
                         UpdateStatus::Downloading {
                             downloaded, total, ..
                         } => {
@@ -528,17 +529,17 @@ pub fn render_settings_tab(
                             } else {
                                 0.0
                             };
-                            (format!("下载中 {pct:.0}%"), ACCENT_HI)
+                            (format!("下载中 {pct:.0}%"), ACCENT_HI())
                         }
-                        UpdateStatus::Installing { .. } => ("正在安装...".to_string(), GREEN),
-                        UpdateStatus::Error(_) => ("检查/更新失败".to_string(), RED),
+                        UpdateStatus::Installing { .. } => ("正在安装...".to_string(), GREEN()),
+                        UpdateStatus::Error(_) => ("检查/更新失败".to_string(), RED()),
                         UpdateStatus::Idle => (
                             format!(
                                 "v{} · 协议 v{}",
                                 updater::CURRENT_VERSION,
                                 DESKTOP_PROTOCOL_VERSION
                             ),
-                            TEXT_2,
+                            TEXT_2(),
                         ),
                     };
 
@@ -549,7 +550,7 @@ pub fn render_settings_tab(
                                 widgets::section_header(
                                     ui,
                                     Icon::Bolt,
-                                    CYAN,
+                                    CYAN(),
                                     "软件自动更新（GitHub Releases）",
                                     "推送新 Tag 自动构建 Win / macOS / Linux 三端安装包，所有设备一键热更新并自动重启系统服务。",
                                 );
@@ -634,7 +635,7 @@ pub fn render_settings_tab(
 
                     let sec_note = if has_pubkey {
                         (
-                            GREEN,
+                            GREEN(),
                             format!(
                                 "安全校验：已启用 SHA-256 + Ed25519 公钥强制验签（平台 {}），防篡改与降级。",
                                 updater::current_platform_key()
@@ -642,7 +643,7 @@ pub fn render_settings_tab(
                         )
                     } else {
                         (
-                            TEXT_2,
+                            TEXT_2(),
                             format!(
                                 "安全校验：当前为本地开发构建（SHA-256 校验，平台 {}）；通过 GitHub Actions 配置 MY_REMOTE_SIGNING_KEY 发布的正式包将自动启用 Ed25519 强制验签。",
                                 updater::current_platform_key()
@@ -650,8 +651,8 @@ pub fn render_settings_tab(
                         )
                     };
                     Frame::none()
-                        .fill(INSET)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SOFT))
+                        .fill(INSET())
+                        .stroke(Stroke::new(1.0_f32, BORDER_SOFT()))
                         .rounding(Rounding::same(9.0))
                         .inner_margin(Margin::symmetric(12.0, 8.0))
                         .show(ui, |ui| {
@@ -659,13 +660,13 @@ pub fn render_settings_tab(
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 widgets::icon_at(ui, Icon::ShieldCheck, 14.0, sec_note.0);
-                                widgets::para(ui, &sec_note.1, font(11.5), TEXT_2);
+                                widgets::para(ui, &sec_note.1, font(11.5), TEXT_2());
                             });
                         });
 
                     if let UpdateStatus::Error(err_msg) = &snap.update_status {
                         ui.add_space(8.0);
-                        widgets::para(ui, err_msg, font(11.5), RED);
+                        widgets::para(ui, err_msg, font(11.5), RED());
                     }
 
                     ui.add_space(12.0);
@@ -680,7 +681,7 @@ pub fn render_settings_tab(
                         ui.spacing_mut().item_spacing.x = 10.0;
                         if Btn::secondary("立即检查更新")
                             .icon(Icon::Refresh)
-                            .tint(ACCENT_HI)
+                            .tint(ACCENT_HI())
                             .height(34.0)
                             .enabled(!is_busy)
                             .show(ui)
@@ -750,11 +751,11 @@ pub fn render_settings_tab(
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
                 if ui_state.draft.dirty {
-                    widgets::icon_at(ui, Icon::Alert, 14.0, AMBER);
-                    widgets::text(ui, "设置已修改，保存后将立即应用到本机网络与被控端", font(12.0), AMBER);
+                    widgets::icon_at(ui, Icon::Alert, 14.0, AMBER());
+                    widgets::text(ui, "设置已修改，保存后将立即应用到本机网络与被控端", font(12.0), AMBER());
                 } else {
-                    widgets::icon_at(ui, Icon::Check, 14.0, TEXT_3);
-                    widgets::text(ui, "当前设置无未保存改动", font(12.0), TEXT_3);
+                    widgets::icon_at(ui, Icon::Check, 14.0, TEXT_3());
+                    widgets::text(ui, "当前设置无未保存改动", font(12.0), TEXT_3());
                 }
             });
         },
@@ -779,8 +780,8 @@ fn form_row(
             Layout::top_down(Align::Min),
             |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                widgets::text(ui, label, bold(13.0), TEXT);
-                widgets::text(ui, sublabel, font(11.0), TEXT_3);
+                widgets::text(ui, label, bold(13.0), TEXT());
+                widgets::text(ui, sublabel, font(11.0), TEXT_3());
             },
         );
         ui.allocate_ui_with_layout(

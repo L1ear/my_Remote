@@ -10,6 +10,7 @@
 //! - `modals`: 3 阶段 P2P 连接管线弹窗与固定短密码验证弹窗
 //! - `hud`: 远控桌面悬浮控制胶囊（自由拖拽、双形态、智能自动淡化、实时性能统计与延迟曲线）
 
+mod chrome;
 mod hub;
 mod hud;
 mod icons;
@@ -31,7 +32,7 @@ use crate::win_kbd_hook::{HookLocalAction, WinKeyboardHook};
 use anyhow::Result;
 use egui::{Frame, Margin};
 use my_remote_proto::{InputEvent, MouseButton};
-use state::{NavTab, UiLocalState};
+use state::{NavTab, UiLocalState, WindowCmd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -64,6 +65,8 @@ fn window_native_hwnd(_window: &winit::window::Window) -> isize {
     0
 }
 
+const APP_TITLE: &str = "Lucidesk 澄屏 · 跨平台 4:4:4 P2P 远程桌面";
+
 pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> {
     // Windows 单实例保护：若后台托盘已存在运行中的 GUI 实例，则直接唤醒它并优雅退出当前进程
     let mut single_instance_guard = match acquire_single_instance_or_wake() {
@@ -74,9 +77,27 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
 
     let initial_logical = LogicalSize::new(1180.0, 740.0);
     let mut wb = WindowBuilder::new()
-        .with_title("my_Remote · 跨平台 4:4:4 P2P 远程桌面")
+        .with_title(APP_TITLE)
         .with_inner_size(initial_logical)
         .with_min_inner_size(LogicalSize::new(880.0, 560.0));
+    // 一体化标题栏：去掉系统原生标题栏，由 gui::chrome 自绘（macOS 保留原生红黄绿按钮）
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::WindowBuilderExtWindows;
+        wb = wb.with_decorations(false).with_undecorated_shadow(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowBuilderExtMacOS;
+        wb = wb
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        wb = wb.with_decorations(false);
+    }
     if let Some(icon) = load_window_icon() {
         wb = wb.with_window_icon(Some(icon));
     }
@@ -168,6 +189,25 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
 
     let mut ui_state = UiLocalState::new(&initial_cfg);
     ui_state.focused = window_visible && window.has_focus();
+    ui_state.system_dark = !matches!(window.theme(), Some(winit::window::Theme::Light));
+    let mut applied_window_theme = ui_state.theme_mode;
+    let sync_window_theme = |w: &winit::window::Window, mode: state::ThemeMode| {
+        let target = match mode {
+            state::ThemeMode::Dark => Some(winit::window::Theme::Dark),
+            state::ThemeMode::Light => Some(winit::window::Theme::Light),
+            state::ThemeMode::System => None,
+        };
+        w.set_theme(target);
+    };
+    sync_window_theme(&window, applied_window_theme);
+    theme::apply_kind(
+        &egui_ctx,
+        if ui_state.effective_light() {
+            theme::ThemeKind::Light
+        } else {
+            theme::ThemeKind::Dark
+        },
+    );
     let mut modifiers = ModifiersState::empty();
     renderer.set_scale_mode(ui_state.scale_mode);
 
@@ -175,6 +215,34 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
     let mut next_repaint: Option<Instant> = None;
 
     event_loop.run(move |event, target| {
+        // 关闭窗口（系统关闭事件与自绘标题栏关闭按钮共用）：按设置最小化到托盘或退出
+        macro_rules! handle_close {
+            () => {{
+                if let Some(hook) = &kbd_hook {
+                    hook.set_active(false);
+                }
+                engine.send_input(InputEvent::ReleaseAll);
+                let snap = engine.snapshot();
+                if tray_handle.is_some() && snap.config.close_to_tray {
+                    if !matches!(snap.session_status, SessionStatus::Idle) {
+                        engine.send(EngineCommand::CancelOrDisconnect);
+                    }
+                    if window.fullscreen().is_some() {
+                        window.set_fullscreen(None);
+                    }
+                    window.set_visible(false);
+                    window_visible = false;
+                    ui_state.focused = false;
+                    ui_state.middle_dragging = false;
+                    ui_state.hud.dragging = false;
+                    next_repaint = None;
+                } else {
+                    let _ = single_instance_guard.take();
+                    engine.send(EngineCommand::Shutdown);
+                    target.exit();
+                }
+            }};
+        }
         let idle_deadline = Instant::now()
             + Duration::from_millis(if window_visible { 250 } else { 1500 });
         let wait_until = next_repaint
@@ -316,29 +384,11 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
 
                 match event {
                     WindowEvent::CloseRequested => {
-                        if let Some(hook) = &kbd_hook {
-                            hook.set_active(false);
-                        }
-                        engine.send_input(InputEvent::ReleaseAll);
-                        let snap = engine.snapshot();
-                        if tray_handle.is_some() && snap.config.close_to_tray {
-                            if !matches!(snap.session_status, SessionStatus::Idle) {
-                                engine.send(EngineCommand::CancelOrDisconnect);
-                            }
-                            if window.fullscreen().is_some() {
-                                window.set_fullscreen(None);
-                            }
-                            window.set_visible(false);
-                            window_visible = false;
-                            ui_state.focused = false;
-                            ui_state.middle_dragging = false;
-                            ui_state.hud.dragging = false;
-                            next_repaint = None;
-                        } else {
-                            let _ = single_instance_guard.take();
-                            engine.send(EngineCommand::Shutdown);
-                            target.exit();
-                        }
+                        handle_close!();
+                    }
+                    WindowEvent::ThemeChanged(t) => {
+                        ui_state.system_dark = t == winit::window::Theme::Dark;
+                        window.request_redraw();
                     }
                     WindowEvent::ModifiersChanged(m) => {
                         modifiers = m.state();
@@ -421,6 +471,9 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             ui_state.password_focused_once = false;
                             renderer.set_scale_mode(ui_state.scale_mode);
                             renderer.pan(0, 0);
+                            // 远控画面铺满整个客户区：窗口化远控时临时恢复系统标题栏（显示实时链路信息、可拖动）
+                            #[cfg(not(target_os = "macos"))]
+                            window.set_decorations(true);
                         } else if !is_connected && ui_state.was_connected {
                             ui_state.was_connected = false;
                             ui_state.pan_mode = false;
@@ -431,7 +484,10 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             if window.fullscreen().is_some() {
                                 window.set_fullscreen(None);
                             }
-                            window.set_title("my_Remote · 跨平台 4:4:4 P2P 远程桌面");
+                            window.set_title(APP_TITLE);
+                            // 回到工作台：重新启用一体化自绘标题栏
+                            #[cfg(not(target_os = "macos"))]
+                            window.set_decorations(false);
                         }
 
                         // 若处于远控连接中，按 NV12 硬件视频层 + 4:4:4 多脏区无损层增量上传 GPU
@@ -498,6 +554,15 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             .or_else(|| window.primary_monitor())
                             .map(|m| (m.size().width, m.size().height));
                         let prev_scale_mode = ui_state.scale_mode;
+                        ui_state.window_maximized = window.is_maximized();
+                        theme::apply_kind(
+                            &egui_ctx,
+                            if ui_state.effective_light() {
+                                theme::ThemeKind::Light
+                            } else {
+                                theme::ThemeKind::Dark
+                            },
+                        );
                         let full_output = egui_ctx.run(raw_input, |ctx| {
                             render_ui(
                                 ctx,
@@ -530,6 +595,64 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                         }
 
                         // 应用 UI 触发的窗口/渲染动作
+                        if ui_state.theme_mode != applied_window_theme {
+                            applied_window_theme = ui_state.theme_mode;
+                            sync_window_theme(&window, applied_window_theme);
+                        }
+                        if let Some(cmd) = ui_state.window_cmd.take() {
+                            match cmd {
+                                WindowCmd::Drag => {
+                                    // 仅在窗口聚焦时触发（防止 Linux X11 未聚焦下永久夺取输入）
+                                    if ui_state.focused {
+                                        let _ = window.drag_window();
+                                        // Win32 模态拖拽循环会吞掉 WM_LBUTTONUP，补发抬起事件防 egui 误判左键常按
+                                        #[cfg(windows)]
+                                        {
+                                            let pos = egui_ctx
+                                                .pointer_latest_pos()
+                                                .unwrap_or(egui::Pos2::ZERO);
+                                            egui_state.egui_input_mut().events.push(
+                                                egui::Event::PointerButton {
+                                                    pos,
+                                                    button: egui::PointerButton::Primary,
+                                                    pressed: false,
+                                                    modifiers: egui::Modifiers::NONE,
+                                                },
+                                            );
+                                            window.request_redraw();
+                                        }
+                                    }
+                                }
+                                WindowCmd::Resize(dir) => {
+                                    if ui_state.focused {
+                                        let _ = window.drag_resize_window(dir);
+                                        #[cfg(windows)]
+                                        {
+                                            let pos = egui_ctx
+                                                .pointer_latest_pos()
+                                                .unwrap_or(egui::Pos2::ZERO);
+                                            egui_state.egui_input_mut().events.push(
+                                                egui::Event::PointerButton {
+                                                    pos,
+                                                    button: egui::PointerButton::Primary,
+                                                    pressed: false,
+                                                    modifiers: egui::Modifiers::NONE,
+                                                },
+                                            );
+                                            window.request_redraw();
+                                        }
+                                    }
+                                }
+                                WindowCmd::Minimize => window.set_minimized(true),
+                                WindowCmd::ToggleMaximize => {
+                                    window.set_maximized(!window.is_maximized());
+                                }
+                                WindowCmd::Close => {
+                                    handle_close!();
+                                    return;
+                                }
+                            }
+                        }
                         renderer.set_scale_mode(ui_state.scale_mode);
                         if ui_state.scale_mode != prev_scale_mode {
                             if let SessionStatus::Connected(info) = &snap.session_status {
@@ -953,25 +1076,47 @@ fn render_ui(
         return;
     }
 
-    // ── 主窗口工作台布局 ──
+    // ── 主窗口工作台布局（一体化标题栏：侧栏贯通顶部 + 页头与窗口按钮同行） ──
     sidebar::render_sidebar(ctx, snap, ui_state, engine);
 
     egui::CentralPanel::default()
         .frame(
             Frame::none()
-                .fill(theme::CANVAS)
-                .inner_margin(Margin::symmetric(26.0, 22.0)),
+                .fill(theme::CANVAS())
+                .inner_margin(Margin { left: 26.0, right: 26.0, top: 9.0, bottom: 22.0 }),
         )
         .show(ctx, |ui| {
-            if let Some((msg, is_err)) = &snap.toast {
-                hub::render_toast(ui, msg, *is_err, engine);
-            }
+            // 页头所在的 52px 标题行即窗口拖拽区（按钮等控件后登记，优先响应点击）
+            let max = ui.max_rect();
+            let drag_rect = egui::Rect::from_min_max(
+                egui::pos2(max.left() - 26.0, max.top() - 9.0),
+                egui::pos2(max.right() + 26.0, max.top() - 9.0 + chrome::TITLEBAR_H),
+            );
+            chrome::drag_region(ui, drag_rect, "central", ui_state);
 
             match ui_state.tab {
                 NavTab::Devices => hub::render_devices_tab(ui, snap, ui_state, engine),
                 NavTab::Settings => settings::render_settings_tab(ui, snap, ui_state, engine),
             }
         });
+
+    // ── Toast：底部居中浮层（不再挤占一体化标题行） ──
+    if let Some((msg, is_err)) = &snap.toast {
+        let screen = ctx.screen_rect();
+        let content_w = (screen.width() - theme::SIDEBAR_WIDTH - 52.0).clamp(280.0, 560.0);
+        let cx = theme::SIDEBAR_WIDTH + (screen.width() - theme::SIDEBAR_WIDTH) * 0.5;
+        egui::Area::new(egui::Id::new("toast_overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(
+                egui::Align2::CENTER_BOTTOM,
+                egui::vec2(cx - screen.center().x, -18.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(content_w);
+                hub::render_toast(ui, msg, *is_err, engine);
+            });
+    }
+
 
     // ── 3 阶段连接管线弹窗 ──
     if let SessionStatus::Connecting {
@@ -1001,4 +1146,8 @@ fn render_ui(
             engine,
         );
     }
+
+    // 窗口按钮最后绘制，保证始终位于遮罩与弹窗之上；边缘缩放热区在其后判定，永不劫持按钮点击
+    chrome::window_controls(ctx, ui_state);
+    chrome::resize_edges(ctx, ui_state, is_fullscreen);
 }
