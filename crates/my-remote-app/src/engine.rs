@@ -43,6 +43,9 @@ pub enum GuiWake {
     CycleScaleMode,
     ToggleHotkeyCapture,
     TogglePanMode,
+    ShowWindow,
+    TrayToggleAllowIncoming,
+    QuitApp,
 }
 
 /// 共享解码帧缓冲（由后台线程无锁解码后快速交付，wgpu 渲染线程按脏区或 NV12 增量上传）

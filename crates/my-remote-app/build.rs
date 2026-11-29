@@ -5,6 +5,18 @@ fn main() {
         println!("cargo:rerun-if-changed=build.rs");
 
         let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        let icon_path = manifest_dir.join("../../assets/icon.ico");
+        println!("cargo:rerun-if-changed={}", icon_path.display());
+        if icon_path.exists() {
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon_with_id(&icon_path.to_string_lossy(), "1");
+            res.set("ProductName", "my_Remote");
+            res.set("FileDescription", "my_Remote Cross-Platform 4:4:4 P2P Remote Desktop");
+            res.set("LegalCopyright", "Copyright (c) my_Remote Contributors");
+            if let Err(e) = res.compile() {
+                println!("cargo:warning=failed to embed Windows icon/version resource: {e}");
+            }
+        }
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
         let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
 
