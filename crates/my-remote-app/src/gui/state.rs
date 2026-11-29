@@ -1,28 +1,10 @@
-//! 前端界面局部状态：导航页、设置草稿、悬浮 HUD 状态与输入控制状态
+//! 前端界面局部状态：外观偏好持久化（`ui_prefs.json`）、远控悬浮 HUD 状态与远控输入控制状态
 
 use super::theme::AccentPreset;
 use crate::config::{AppConfig, ScaleMode};
 use egui::{Pos2, Vec2};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NavTab {
-    Devices,
-    Settings,
-}
-
-/// 设置页 6 分类子标签（与 ui_preview.html 一致）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
-    #[default]
-    Network,
-    Security,
-    Display,
-    Service,
-    Updates,
-    Appearance,
-}
 
 /// 界面主题偏好：深色 / 浅色 / 跟随系统
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -33,7 +15,7 @@ pub enum ThemeMode {
     System,
 }
 
-/// 纯界面偏好（与网络/被控配置解耦，单独存放在 config.json 同目录的 ui_prefs.json）
+/// 纯界面偏好（与网络/被控配置解耦，单独存放在 `config.json` 同目录的 `ui_prefs.json`）
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UiPrefs {
     #[serde(default)]
@@ -65,7 +47,56 @@ impl UiPrefs {
     }
 }
 
-/// 自绘标题栏触发的窗口操作（由事件循环在本帧末尾执行）
+/// 主工作台与远控窗口共享的外观偏好状态
+#[derive(Debug, Clone, Copy)]
+pub struct AppearanceState {
+    pub theme_mode: ThemeMode,
+    pub accent: AccentPreset,
+    pub system_dark: bool,
+}
+
+impl AppearanceState {
+    pub fn load_with_system_dark(system_dark: bool) -> Self {
+        let prefs = UiPrefs::load();
+        Self {
+            theme_mode: prefs.theme_mode,
+            accent: prefs.accent,
+            system_dark,
+        }
+    }
+
+    pub fn effective_light(&self) -> bool {
+        match self.theme_mode {
+            ThemeMode::Dark => false,
+            ThemeMode::Light => true,
+            ThemeMode::System => !self.system_dark,
+        }
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            UiPrefs {
+                theme_mode: self.theme_mode,
+                accent: self.accent,
+            }
+            .save();
+        }
+    }
+
+    pub fn set_accent(&mut self, accent: AccentPreset) {
+        if self.accent != accent {
+            self.accent = accent;
+            UiPrefs {
+                theme_mode: self.theme_mode,
+                accent: self.accent,
+            }
+            .save();
+        }
+    }
+}
+
+/// 远控窗口自绘状态顶栏触发的窗口操作（由事件循环在本帧末尾执行）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowCmd {
     Drag,
@@ -73,85 +104,6 @@ pub enum WindowCmd {
     ToggleMaximize,
     Close,
     Resize(winit::window::ResizeDirection),
-}
-
-pub struct SettingsDraft {
-    pub network_name: String,
-    pub network_secret: String,
-    pub show_secret: bool,
-    pub virtual_ipv4: String,
-    pub bootstrap_peers_text: String,
-    pub require_access_password: bool,
-    pub access_password: String,
-    pub show_access_password: bool,
-    pub desktop_port_text: String,
-    pub default_scale_mode: ScaleMode,
-    pub auto_check_updates: bool,
-    pub update_repo: String,
-    pub update_mirror_prefix: String,
-    pub close_to_tray: bool,
-    pub dirty: bool,
-}
-
-impl SettingsDraft {
-    pub fn from_config(cfg: &AppConfig) -> Self {
-        Self {
-            network_name: cfg.network_name.clone(),
-            network_secret: cfg.network_secret.clone(),
-            show_secret: false,
-            virtual_ipv4: cfg.virtual_ipv4.clone(),
-            bootstrap_peers_text: cfg.bootstrap_peers.join("\n"),
-            require_access_password: cfg.require_access_password,
-            access_password: cfg.access_password.clone(),
-            show_access_password: false,
-            desktop_port_text: cfg.desktop_port.to_string(),
-            default_scale_mode: cfg.default_scale_mode,
-            auto_check_updates: cfg.auto_check_updates,
-            update_repo: cfg.update_repo.clone(),
-            update_mirror_prefix: cfg.update_mirror_prefix.clone(),
-            close_to_tray: cfg.close_to_tray,
-            dirty: false,
-        }
-    }
-
-    pub fn apply_into(&self, base: &AppConfig) -> AppConfig {
-        let mut out = base.clone();
-        out.network_name = self.network_name.trim().to_string();
-        out.network_secret = self.network_secret.trim().to_string();
-        out.virtual_ipv4 = self.virtual_ipv4.trim().to_string();
-        out.bootstrap_peers = self
-            .bootstrap_peers_text
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        if out.bootstrap_peers.is_empty() {
-            out.bootstrap_peers
-                .push("tcp://dreamlife.indevs.in:11010".to_string());
-        }
-        out.require_access_password = self.require_access_password;
-        out.access_password = self.access_password.trim().to_string();
-        if let Ok(port) = self.desktop_port_text.trim().parse::<u16>() {
-            if port > 0 {
-                out.desktop_port = port;
-            }
-        }
-        out.default_scale_mode = self.default_scale_mode;
-        out.auto_check_updates = self.auto_check_updates;
-        out.update_repo = self.update_repo.trim().to_string();
-        out.update_mirror_prefix = self.update_mirror_prefix.trim().to_string();
-        out.close_to_tray = self.close_to_tray;
-        out
-    }
-
-    pub fn port_valid(&self) -> bool {
-        self.desktop_port_text
-            .trim()
-            .parse::<u16>()
-            .map(|p| p > 0)
-            .unwrap_or(false)
-    }
 }
 
 /// 远控悬浮控制胶囊状态
@@ -221,18 +173,8 @@ impl HudState {
     }
 }
 
+/// 独立远控桌面窗口的局部交互与叠加层状态
 pub struct UiLocalState {
-    pub tab: NavTab,
-    pub settings_tab: SettingsTab,
-    pub draft: SettingsDraft,
-    pub manual_ip: String,
-    pub device_search: String,
-    pub focus_search_req: bool,
-    pub password_input: String,
-    pub show_modal_password: bool,
-    pub password_focused_once: bool,
-    pub dismissed_doctor: Option<String>,
-    pub dismissed_update_version: Option<String>,
     pub hud: HudState,
     pub scale_mode: ScaleMode,
     /// 远控聚焦时是否接管全局快捷键（F1~F12 / Win / Alt+Tab 直达远端；本地全屏/缩放改用 Ctrl+Alt+F11/F10）
@@ -243,7 +185,6 @@ pub struct UiLocalState {
     pub last_drag_pos: Option<(f64, f64)>,
     pub pointer_px: Option<(f64, f64)>,
     pub focused: bool,
-    pub was_connected: bool,
     pub synced_generation: u64,
     /// 当前缓存的远端自定义光标 GPU 纹理（按 64-bit 内容哈希复用，断开会话时释放）
     pub custom_cursor_tex: Option<(u64, egui::TextureHandle)>,
@@ -259,21 +200,11 @@ pub struct UiLocalState {
 }
 
 impl UiLocalState {
-    pub fn new(cfg: &AppConfig) -> Self {
-        let prefs = UiPrefs::load();
+    pub fn new_session(cfg: &AppConfig, appearance: AppearanceState) -> Self {
+        let mut hud = HudState::default();
+        hud.reset_for_session();
         Self {
-            tab: NavTab::Devices,
-            settings_tab: SettingsTab::Network,
-            draft: SettingsDraft::from_config(cfg),
-            manual_ip: String::new(),
-            device_search: String::new(),
-            focus_search_req: false,
-            password_input: String::new(),
-            show_modal_password: false,
-            password_focused_once: false,
-            dismissed_doctor: None,
-            dismissed_update_version: None,
-            hud: HudState::default(),
+            hud,
             scale_mode: cfg.default_scale_mode,
             capture_hotkeys: true,
             pan_mode: false,
@@ -282,14 +213,13 @@ impl UiLocalState {
             last_drag_pos: None,
             pointer_px: None,
             focused: true,
-            was_connected: false,
             synced_generation: 0,
             custom_cursor_tex: None,
             request_toggle_fullscreen: false,
             request_exit_fullscreen: false,
-            theme_mode: prefs.theme_mode,
-            accent: prefs.accent,
-            system_dark: true,
+            theme_mode: appearance.theme_mode,
+            accent: appearance.accent,
+            system_dark: appearance.system_dark,
             window_cmd: None,
             window_maximized: false,
         }
@@ -301,28 +231,6 @@ impl UiLocalState {
             ThemeMode::Dark => false,
             ThemeMode::Light => true,
             ThemeMode::System => !self.system_dark,
-        }
-    }
-
-    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
-        if self.theme_mode != mode {
-            self.theme_mode = mode;
-            UiPrefs {
-                theme_mode: self.theme_mode,
-                accent: self.accent,
-            }
-            .save();
-        }
-    }
-
-    pub fn set_accent(&mut self, accent: AccentPreset) {
-        if self.accent != accent {
-            self.accent = accent;
-            UiPrefs {
-                theme_mode: self.theme_mode,
-                accent: self.accent,
-            }
-            .save();
         }
     }
 }

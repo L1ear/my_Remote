@@ -377,7 +377,7 @@ async fn session(
     // 控制流统一出站队列（避免在 select! 中途取消 ctrl_rx 读流，同时支持显示器状态、剪贴板与实时光标形态并发推送）
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(64);
 
-    // 双向文本剪贴板同步（被控端仅记录当前基线，变更时推送给主控端；收到主控端文本时写入本机剪贴板）
+    // 双向全能剪贴板同步（文本走 Stream 0，图片与多文件/目录走独立低优先级 Stream 3）
     let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
         ctrl_out_tx.clone(),
         false,
@@ -385,6 +385,14 @@ async fn session(
         "host",
     ));
     let clip_for_ctrl = clipboard_sync.clone();
+    let clip_stream_conn = conn.clone();
+    let clip_stream_sync = clipboard_sync.clone();
+    let clip_stream_task = tokio::spawn(async move {
+        if let Ok((clip_tx, clip_rx)) = clip_stream_conn.accept_bi().await {
+            let _ = clip_tx.set_priority(-10);
+            let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
+        }
+    });
 
     // 握手成功后立刻推送一次远端显示器完整分辨率列表与当前 DPI 缩放，主控端悬浮窗秒开可用
     {
@@ -654,6 +662,7 @@ async fn session(
         _ = conn.closed() => Ok(()),
     };
     session_stop.store(true, Ordering::Relaxed);
+    clip_stream_task.abort();
     drop(clipboard_sync);
     drop(display_ctrl);
     res

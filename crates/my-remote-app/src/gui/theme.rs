@@ -28,8 +28,6 @@ pub enum AccentPreset {
 }
 
 impl AccentPreset {
-    pub const ALL: [Self; 5] = [Self::Blue, Self::Cyan, Self::Purple, Self::Green, Self::Amber];
-
     pub fn index(self) -> u8 {
         match self {
             Self::Blue => 0,
@@ -47,27 +45,6 @@ impl AccentPreset {
             3 => Self::Green,
             4 => Self::Amber,
             _ => Self::Blue,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Blue => "钴蓝",
-            Self::Cyan => "冰青",
-            Self::Purple => "紫罗兰",
-            Self::Green => "翠绿",
-            Self::Amber => "琥珀",
-        }
-    }
-
-    /// 强调色圆点展示色（与设计稿一致）
-    pub fn swatch(self) -> Color32 {
-        match self {
-            Self::Blue => Color32::from_rgb(59, 130, 246),
-            Self::Cyan => Color32::from_rgb(34, 211, 238),
-            Self::Purple => Color32::from_rgb(139, 92, 246),
-            Self::Green => Color32::from_rgb(34, 197, 94),
-            Self::Amber => Color32::from_rgb(245, 158, 11),
         }
     }
 
@@ -155,6 +132,12 @@ pub fn current_kind() -> ThemeKind {
 
 pub fn current_accent() -> AccentPreset {
     AccentPreset::from_index(ACCENT_IDX.load(Ordering::Relaxed))
+}
+
+/// 同步全局主题与强调色原子状态（无需持有 `egui::Context`，供主工作台与渲染器读取底色）
+pub fn sync_global_appearance(kind: ThemeKind, accent: AccentPreset) {
+    LIGHT.store(kind == ThemeKind::Light, Ordering::Relaxed);
+    ACCENT_IDX.store(accent.index(), Ordering::Relaxed);
 }
 
 /// 切换全局色板与强调色并立即重建 egui Visuals（同一帧内生效）
@@ -327,45 +310,12 @@ pub fn TEXT_STRONG() -> Color32 {
     }
 }
 
-/// 状态色淡底（横幅 / Toast / 提示框背景）
-pub fn tint_bg(c: Color32) -> Color32 {
-    mix(SURFACE(), Color32::from_rgb(c.r(), c.g(), c.b()), if is_light() { 0.07 } else { 0.11 })
-}
-
-/// 状态色柔和不透明描边（避免半透明黑化，在浅色主题下呈现清透粉彩细边）
-pub fn tint_border(c: Color32) -> Color32 {
-    mix(SURFACE(), Color32::from_rgb(c.r(), c.g(), c.b()), if is_light() { 0.24 } else { 0.36 })
-}
-
 /// 白色卡片内部凹槽控件的默认静息边线（浅色下极弱化消除“框套框”线框感，深色保持清晰边界）
 pub fn inset_border() -> Color32 {
     if is_light() {
         BORDER_SOFT()
     } else {
         BORDER()
-    }
-}
-
-/// 浅色主题卡片的微悬浮环境柔影（深色主题返回无开销空阴影）
-pub fn card_resting_shadow() -> Shadow {
-    if is_light() {
-        Shadow {
-            offset: Vec2::new(0.0, 2.0),
-            blur: 8.0,
-            spread: 0.0,
-            color: Color32::from_black_alpha(7),
-        }
-    } else {
-        Shadow::NONE
-    }
-}
-
-/// 模态遮罩（严格匹配 ui_preview.html --scrim）
-pub fn scrim() -> Color32 {
-    if is_light() {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 82)
-    } else {
-        Color32::from_rgba_unmultiplied(6, 9, 15, 199)
     }
 }
 
@@ -396,7 +346,6 @@ pub fn shadow_alpha(a: u8) -> u8 {
 }
 
 // ── 尺度 ──
-pub const SIDEBAR_WIDTH: f32 = 248.0;
 pub const R_CARD: f32 = 14.0;
 pub const R_CTRL: f32 = 9.0;
 

@@ -32,6 +32,7 @@ use tokio::time::timeout;
 pub enum GuiWake {
     StateChanged,
     VideoFrame,
+    WebIpc,
     ToggleFullscreen,
     CycleScaleMode,
     ToggleHotkeyCapture,
@@ -140,6 +141,8 @@ pub struct ConnectedSessionInfo {
     pub display_state: Option<RemoteDisplayState>,
     /// 远端实时鼠标光标形态（标准矢量光标 / 自定义 RGBA 位图 / 隐藏）
     pub remote_cursor: ResolvedCursor,
+    /// 独立 QUIC Stream 3 上的图片/文件剪贴板分块传输实时进度（用于 HUD 轻量进度条）
+    pub clipboard_transfer: Option<crate::clipboard::ClipboardTransferProgress>,
 }
 
 #[derive(Debug, Clone)]
@@ -1279,18 +1282,72 @@ async fn run_viewer_session_task(
     let (in_tx, mut in_rx) = mpsc::channel::<InputEvent>(512);
     *input_slot.lock().unwrap() = Some(in_tx);
 
-    // 双向文本剪贴板同步（主控端非只读连接时首次立即将本机现有剪贴板推给远端；只读模式禁止出站覆盖远端）
-    let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
+    // 双向全能剪贴板同步（Stream 0 文本 + Stream 3 低优先级图片/文件分块流 + HUD 实时进度回调）
+    let clip_prog_state = state.clone();
+    let clip_prog_wake = wake.clone();
+    let clip_prog_rt = tokio::runtime::Handle::current();
+    let clip_prog_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let clip_prog_seq_cb = clip_prog_seq.clone();
+    let progress_cb: crate::clipboard::ClipboardProgressCallback = Arc::new(move |prog| {
+        let seq = clip_prog_seq_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let auto_clear = prog
+            .as_ref()
+            .is_some_and(|p| p.completed || p.error.is_some());
+        {
+            let mut st = clip_prog_state.lock().unwrap();
+            if let SessionStatus::Connected(info) = &mut st.session_status {
+                info.clipboard_transfer = prog;
+            } else {
+                return;
+            }
+        }
+        (clip_prog_wake)(GuiWake::StateChanged);
+        if auto_clear {
+            let st_delayed = clip_prog_state.clone();
+            let wake_delayed = clip_prog_wake.clone();
+            let seq_ref = clip_prog_seq_cb.clone();
+            clip_prog_rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(2000)).await;
+                if seq_ref.load(std::sync::atomic::Ordering::Relaxed) == seq {
+                    let mut changed = false;
+                    {
+                        let mut st = st_delayed.lock().unwrap();
+                        if let SessionStatus::Connected(info) = &mut st.session_status {
+                            if info.clipboard_transfer.is_some() {
+                                info.clipboard_transfer = None;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        (wake_delayed)(GuiWake::StateChanged);
+                    }
+                }
+            });
+        }
+    });
+
+    let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start_with_progress(
         ctrl_cmd_tx.clone(),
         !view_only,
         !view_only,
         "viewer",
+        Some(progress_cb),
     ));
     let prev_clip = clipboard_slot
         .lock()
         .unwrap()
         .replace(clipboard_sync.clone());
     drop(prev_clip);
+
+    let clip_stream_conn = conn.clone();
+    let clip_stream_sync = clipboard_sync.clone();
+    let clip_stream_task = tokio::spawn(async move {
+        if let Ok((clip_tx, clip_rx)) = clip_stream_conn.open_bi().await {
+            let _ = clip_tx.set_priority(-10);
+            let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
+        }
+    });
 
     let initial_mode = peer_modes
         .lock()
@@ -1326,6 +1383,7 @@ async fn run_viewer_session_task(
             link_mode: initial_mode,
             display_state: None,
             remote_cursor: ResolvedCursor::default(),
+            clipboard_transfer: None,
         });
     }
     (wake)(GuiWake::StateChanged);
@@ -1755,6 +1813,7 @@ async fn run_viewer_session_task(
     let old_clip = clipboard_slot.lock().unwrap().take();
     ctrl_task.abort();
     ctrl_recv_task.abort();
+    clip_stream_task.abort();
     stats_task.abort();
     drop(old_clip);
     drop(clipboard_sync);
@@ -1785,6 +1844,12 @@ async fn engine_loop(
         last_host_bind_attempt: Instant::now() - Duration::from_secs(10),
         synced_user_creds_to_svc: false,
     };
+
+    // 启动时后台清扫一次超过 2 小时的历史剪贴板临时缓存目录
+    tokio::task::spawn_blocking(|| {
+        let root = crate::clipboard::resolve_staging_root_dir();
+        crate::clipboard::cleanup_stale_staging_dirs(&root);
+    });
 
     // 启动即完成一次状态探测与后台自动就绪
     rt.reconcile_background_services().await;

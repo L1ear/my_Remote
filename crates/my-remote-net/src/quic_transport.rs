@@ -1,9 +1,10 @@
 //! QUIC 多路复用远程桌面传输层（彻底替代 RustDesk IP 直连的 TCP 21118，消灭 TCP-over-TUN 队头阻塞）
 //!
 //! 连接通道设计：
-//! - Stream 0 (Bi) : 握手认证 + 控制指令 + Ping/Pong 实时 RTT + UU 风格 HUD 状态遥测
-//! - Stream 1 (Uni): 客户端 -> 宿主机高优先级键鼠输入流（永不被 2K/4K 视频帧阻塞）
-//! - Stream 2 (Uni): 宿主机 -> 客户端 2K/4K 4:4:4 视频帧与脏矩形无损瓦片流
+//! - Stream 0 (Bi, prio  0) : 握手认证 + 控制指令 + Ping/Pong 实时 RTT + 状态遥测
+//! - Stream 1 (Uni, prio +10): 客户端 -> 宿主机高优先级键鼠输入流（永不被 2K/4K 视频帧阻塞）
+//! - Stream 2 (Uni, prio  0) : 宿主机 -> 客户端 2K/4K 4:4:4 视频帧与脏矩形无损瓦片流
+//! - Stream 3 (Bi, prio -10) : 双向大容量图片/文件剪贴板分块传输流（低优先级后台让路，零阻塞键鼠与视频）
 
 use anyhow::{anyhow, Result};
 pub use quinn::Connection as QuicConnection;

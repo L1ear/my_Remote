@@ -85,8 +85,9 @@ pub fn render_remote_hud(
     };
     let opacity = ctx.animate_value_with_time(hud_id.with("opacity"), target_opacity, 0.20);
 
+    let ppp = ctx.pixels_per_point().max(1.0);
     let hud_size = ui_state.hud.last_size;
-    let computed_pos = compute_hud_pos(work_screen, ui_state.hud.pos, hud_size);
+    let computed_pos = compute_hud_pos(work_screen, ui_state.hud.pos, hud_size, ppp);
     if ui_state.hud.pos.is_some() {
         ui_state.hud.pos = Some(computed_pos);
     }
@@ -141,7 +142,7 @@ pub fn render_remote_hud(
                     let base = ui_state.hud.pos.unwrap_or(computed_pos);
                     let next = base + grip_resp.drag_delta();
                     ui_state.hud.pos =
-                        Some(clamp_hud_pos(work_screen, next, ui_state.hud.last_size));
+                        Some(clamp_hud_pos(work_screen, next, ui_state.hud.last_size, ppp));
                     ui_state.hud.dragging = true;
                 } else {
                     ui_state.hud.dragging = false;
@@ -457,7 +458,185 @@ pub fn render_remote_hud(
         );
     }
 
+    if let Some(prog) = &info.clipboard_transfer {
+        let popover_open =
+            ui_state.hud.expanded && (ui_state.hud.show_stats || ui_state.hud.show_display);
+        render_clipboard_progress_pill(ctx, work_screen, hud_rect, prog, popover_open, ppp);
+    }
+
     apply_remote_cursor(ctx, info, ui_state);
+}
+
+fn format_short_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_clipboard_progress_pill(
+    ctx: &egui::Context,
+    screen: Rect,
+    hud_rect: Rect,
+    prog: &crate::clipboard::ClipboardTransferProgress,
+    popover_open: bool,
+    ppp: f32,
+) {
+    let pill_w = 312.0_f32.min((screen.width() - 20.0).max(200.0));
+    let pill_h = 36.0;
+    let ideal_x = if popover_open {
+        screen.center().x - pill_w * 0.5
+    } else {
+        hud_rect.center().x - pill_w * 0.5
+    };
+    let px = snap_px(
+        ideal_x.clamp(
+            screen.left() + 8.0,
+            (screen.right() - pill_w - 8.0).max(screen.left() + 8.0),
+        ),
+        ppp,
+    );
+    let py = snap_px(
+        if popover_open {
+            (screen.bottom() - pill_h - 14.0).max(screen.top() + 8.0)
+        } else if hud_rect.bottom() + 8.0 + pill_h <= screen.bottom() - 8.0 {
+            hud_rect.bottom() + 8.0
+        } else {
+            (hud_rect.top() - pill_h - 8.0).max(screen.top() + 8.0)
+        },
+        ppp,
+    );
+
+    let dir_prefix = match (prog.direction, prog.kind) {
+        (crate::clipboard::TransferDirection::Upload, crate::clipboard::TransferKind::Image) => {
+            "发送图片"
+        }
+        (crate::clipboard::TransferDirection::Upload, crate::clipboard::TransferKind::Files) => {
+            "发送文件"
+        }
+        (crate::clipboard::TransferDirection::Download, crate::clipboard::TransferKind::Image) => {
+            "接收图片"
+        }
+        (crate::clipboard::TransferDirection::Download, crate::clipboard::TransferKind::Files) => {
+            "接收文件"
+        }
+    };
+    let ratio = if prog.completed {
+        1.0
+    } else if prog.total_bytes > 0 {
+        (prog.transferred_bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (ic, accent_col, right_txt) = if let Some(err) = &prog.error {
+        (Icon::Alert, RED(), truncate_chars(err, 14))
+    } else if prog.completed {
+        (Icon::Check, GREEN(), "已同步 · 可粘贴".to_string())
+    } else {
+        let col = match prog.direction {
+            crate::clipboard::TransferDirection::Upload => ACCENT(),
+            crate::clipboard::TransferDirection::Download => CYAN(),
+        };
+        let pct = (ratio * 100.0).round() as u32;
+        (
+            Icon::Copy,
+            col,
+            format!("{} · {pct}%", format_short_bytes(prog.transferred_bytes)),
+        )
+    };
+
+    let pill_id = Id::new("remote_hud_clipboard_pill");
+    let anim_ratio = ctx.animate_value_with_time(
+        pill_id.with(("ratio", prog.transfer_id)),
+        ratio,
+        0.08,
+    );
+
+    egui::Area::new(pill_id)
+        .order(Order::Foreground)
+        .fixed_pos(pos2(px, py))
+        .interactable(false)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+            let p = ui.painter();
+            let shadow = Shadow {
+                offset: vec2(0.0, 6.0),
+                blur: 18.0,
+                spread: 0.0,
+                color: Color32::from_black_alpha(shadow_alpha(95)),
+            };
+            let rounding = Rounding::same(11.0);
+            p.add(Shape::mesh(shadow.tessellate(rect, rounding)));
+            p.rect(
+                rect,
+                rounding,
+                glass(if is_light() { 236 } else { 234 }),
+                Stroke::new(1.0_f32, glass_stroke()),
+            );
+
+            let top_cy = snap_px(rect.top() + 14.0, ppp);
+            icons::paint(
+                p,
+                Rect::from_center_size(pos2(rect.left() + 16.0, top_cy), Vec2::splat(13.0)),
+                ic,
+                accent_col,
+            );
+
+            let right_font = if prog.completed || prog.error.is_some() {
+                semibold(11.0)
+            } else {
+                mono(11.0)
+            };
+            let right_col = if prog.completed || prog.error.is_some() {
+                accent_col
+            } else {
+                TEXT_2()
+            };
+            let rg = p.layout_no_wrap(right_txt, right_font, right_col);
+            let rx = snap_px(rect.right() - 12.0 - rg.size().x, ppp);
+            p.galley(
+                pos2(rx, snap_px(top_cy - rg.size().y * 0.5, ppp)),
+                rg.clone(),
+                right_col,
+            );
+
+            let title_x = rect.left() + 28.0;
+            let max_title_w = (rx - title_x - 8.0).max(40.0);
+            let full_title = format!("{dir_prefix} · {}", prog.label);
+            let tg = widgets::galley_truncated(p, &full_title, semibold(11.5), TEXT(), max_title_w);
+            p.galley(
+                pos2(snap_px(title_x, ppp), snap_px(top_cy - tg.size().y * 0.5, ppp)),
+                tg,
+                TEXT(),
+            );
+
+            // 底部 3px 丝滑进度条轨道
+            let track = Rect::from_min_max(
+                pos2(rect.left() + 12.0, rect.bottom() - 6.5),
+                pos2(rect.right() - 12.0, rect.bottom() - 3.5),
+            );
+            p.rect_filled(track, Rounding::same(1.5), alpha(TEXT(), 26));
+            let fill_w = (track.width() * anim_ratio.clamp(0.0, 1.0)).max(if anim_ratio > 0.01 {
+                4.0
+            } else {
+                0.0
+            });
+            if fill_w > 0.0 {
+                let fill_rect =
+                    Rect::from_min_size(track.min, vec2(fill_w.min(track.width()), track.height()));
+                p.rect_filled(fill_rect, Rounding::same(1.5), accent_col);
+            }
+        });
 }
 
 fn standard_cursor_to_egui(kind: StandardCursor) -> CursorIcon {
@@ -562,19 +741,26 @@ fn apply_remote_cursor(
     }
 }
 
-fn compute_hud_pos(screen: Rect, custom: Option<Pos2>, size: Vec2) -> Pos2 {
-    let raw = custom.unwrap_or_else(|| {
-        Pos2::new(screen.center().x - size.x * 0.5, screen.top() + 10.0)
-    });
-    clamp_hud_pos(screen, raw, size)
+#[inline]
+fn snap_px(v: f32, ppp: f32) -> f32 {
+    (v * ppp).round() / ppp
 }
 
-fn clamp_hud_pos(screen: Rect, pos: Pos2, size: Vec2) -> Pos2 {
+fn compute_hud_pos(screen: Rect, custom: Option<Pos2>, size: Vec2, ppp: f32) -> Pos2 {
+    let raw = custom
+        .unwrap_or_else(|| Pos2::new(screen.center().x - size.x * 0.5, screen.top() + 10.0));
+    clamp_hud_pos(screen, raw, size, ppp)
+}
+
+fn clamp_hud_pos(screen: Rect, pos: Pos2, size: Vec2, ppp: f32) -> Pos2 {
     let min_x = screen.left() + 8.0;
     let max_x = (screen.right() - size.x - 8.0).max(min_x);
     let min_y = screen.top() + 6.0;
     let max_y = (screen.bottom() - size.y - 8.0).max(min_y);
-    Pos2::new(pos.x.clamp(min_x, max_x), pos.y.clamp(min_y, max_y))
+    Pos2::new(
+        snap_px(pos.x.clamp(min_x, max_x), ppp),
+        snap_px(pos.y.clamp(min_y, max_y), ppp),
+    )
 }
 
 fn paint_drag_grip(ui: &mut Ui, dragging: bool) -> Response {
@@ -820,12 +1006,14 @@ fn hud_chip_btn(
 
 fn hud_v_divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(9.0, 22.0), Sense::hover());
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let x = ((rect.center().x * ppp).floor() + 0.5) / ppp;
     ui.painter().line_segment(
         [
-            Pos2::new(rect.center().x, rect.center().y - 9.0),
-            Pos2::new(rect.center().x, rect.center().y + 9.0),
+            Pos2::new(x, snap_px(rect.center().y - 9.0, ppp)),
+            Pos2::new(x, snap_px(rect.center().y + 9.0, ppp)),
         ],
-        Stroke::new(1.0_f32, BORDER()),
+        Stroke::new(1.0 / ppp, BORDER()),
     );
 }
 
@@ -846,15 +1034,22 @@ fn render_stats_popover(
     let est_h = 268.0;
     let place_above = hud_rect.bottom() + 8.0 + est_h > screen.bottom() - 8.0
         && hud_rect.top() - 8.0 - est_h >= screen.top() + 6.0;
-    let px = hud_rect.left().clamp(
-        screen.left() + 8.0,
-        (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let px = snap_px(
+        hud_rect.left().clamp(
+            screen.left() + 8.0,
+            (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+        ),
+        ppp,
     );
-    let py = if place_above {
-        (hud_rect.top() - est_h - 8.0).max(screen.top() + 6.0)
-    } else {
-        hud_rect.bottom() + 8.0
-    };
+    let py = snap_px(
+        if place_above {
+            (hud_rect.top() - est_h - 8.0).max(screen.top() + 6.0)
+        } else {
+            hud_rect.bottom() + 8.0
+        },
+        ppp,
+    );
 
     let mut pop_rect = Rect::from_min_size(pos2(px, py), vec2(pop_w, est_h));
 
@@ -966,16 +1161,23 @@ fn render_display_popover(
         .unwrap_or(420.0);
     let place_above = hud_rect.bottom() + 8.0 + est_h > screen.bottom() - 8.0
         && hud_rect.top() - 8.0 - est_h >= screen.top() + 6.0;
+    let ppp = ctx.pixels_per_point().max(1.0);
     let ideal_x = hud_rect.center().x - pop_w * 0.5;
-    let px = ideal_x.clamp(
-        screen.left() + 8.0,
-        (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+    let px = snap_px(
+        ideal_x.clamp(
+            screen.left() + 8.0,
+            (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+        ),
+        ppp,
     );
-    let py = if place_above {
-        (hud_rect.top() - est_h - 8.0).max(screen.top() + 6.0)
-    } else {
-        hud_rect.bottom() + 8.0
-    };
+    let py = snap_px(
+        if place_above {
+            (hud_rect.top() - est_h - 8.0).max(screen.top() + 6.0)
+        } else {
+            hud_rect.bottom() + 8.0
+        },
+        ppp,
+    );
 
     let mut pop_rect = Rect::from_min_size(pos2(px, py), vec2(pop_w, est_h));
 

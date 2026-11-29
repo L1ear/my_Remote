@@ -171,6 +171,14 @@ pub async fn connect(
     ));
     let clip_for_ctrl = clipboard_sync.clone();
     let clip_for_ui = clipboard_sync.clone();
+    let clip_stream_conn = conn.clone();
+    let clip_stream_sync = clipboard_sync.clone();
+    let clip_stream_task = tokio::spawn(async move {
+        if let Ok((clip_tx, clip_rx)) = clip_stream_conn.open_bi().await {
+            let _ = clip_tx.set_priority(-10);
+            let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
+        }
+    });
     let ctrl_reader = tokio::spawn(async move {
         while let Ok(msg) = read_framed_msg_limited::<_, ControlMsg>(
             &mut ctrl_rx,
@@ -610,6 +618,7 @@ pub async fn connect(
     network.abort();
     ctrl_writer.abort();
     ctrl_reader.abort();
+    clip_stream_task.abort();
     input_writer.abort();
     drop(clipboard_sync);
     loop_result?;

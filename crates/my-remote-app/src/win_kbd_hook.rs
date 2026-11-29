@@ -343,9 +343,6 @@ mod imp {
             send_input: Arc<dyn Fn(InputEvent) + Send + Sync>,
             on_local_action: Arc<dyn Fn(HookLocalAction) + Send + Sync>,
         ) -> Option<Self> {
-            if target_hwnd == 0 {
-                return None;
-            }
             TARGET_HWND.store(target_hwnd, Ordering::Relaxed);
             ACTIVE.store(false, Ordering::Relaxed);
             CAN_PAN.store(false, Ordering::Relaxed);
@@ -402,6 +399,17 @@ mod imp {
             }
         }
 
+        pub fn set_target_hwnd(&self, target_hwnd: isize) {
+            let prev = TARGET_HWND.swap(target_hwnd, Ordering::Relaxed);
+            if prev != target_hwnd {
+                if target_hwnd == 0 {
+                    ACTIVE.store(false, Ordering::Relaxed);
+                    CAN_PAN.store(false, Ordering::Relaxed);
+                }
+                TRACKER.reset();
+            }
+        }
+
         pub fn set_active(&self, active: bool) {
             let prev = ACTIVE.swap(active, Ordering::Relaxed);
             if prev && !active {
@@ -449,6 +457,8 @@ mod imp {
         ) -> Option<Self> {
             None
         }
+
+        pub fn set_target_hwnd(&self, _target_hwnd: isize) {}
 
         pub fn set_active(&self, _active: bool) {}
 

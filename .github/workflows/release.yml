@@ -155,7 +155,9 @@ jobs:
             libxtst-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libasound2-dev
+            libasound2-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev
 
       - name: Install protoc (Windows / macOS / Linux)
         uses: arduino/setup-protoc@v3

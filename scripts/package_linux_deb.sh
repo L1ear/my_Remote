@@ -59,6 +59,7 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: amd64
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0
 Maintainer: my_Remote Contributors <noreply@github.com>
 Description: Cross-platform 4:4:4 P2P remote desktop
  High-reliability P2P mesh remote desktop powered by hardened EasyTier

@@ -3,9 +3,20 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: u16 = 1;
-/// Separate handshake version for paired desktop control (v9: Windows SYSTEM service lock-screen/UAC control + SendSAS Ctrl+Alt+Del + black-flash-free DXGI/GDI + wireframe drag).
-pub const DESKTOP_PROTOCOL_VERSION: u16 = 9;
+/// Separate handshake version for paired desktop control (v10: Hybrid WebView+wgpu UI + QUIC Stream 3 bidirectional image & file clipboard transfer).
+pub const DESKTOP_PROTOCOL_VERSION: u16 = 10;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
+
+/// Stream 3 剪贴板流式分块大小（256 KiB，兼顾大吞吐与 HUD 丝滑进度反馈）
+pub const CLIPBOARD_CHUNK_BYTES: usize = 256 * 1024;
+/// Stream 3 单帧最大载荷上限（512 KiB）
+pub const CLIPBOARD_STREAM_MAX_FRAME_BYTES: usize = 512 * 1024;
+/// 单次剪贴板无损图片原始 RGBA 最大字节数（128 MiB，支持高达 8K 截图）
+pub const MAX_CLIPBOARD_IMAGE_RAW_BYTES: u64 = 128 * 1024 * 1024;
+/// 单次剪贴板文件/目录最大总字节数（2 GiB）
+pub const MAX_CLIPBOARD_FILES_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 单次剪贴板最多包含的文件与目录条目数
+pub const MAX_CLIPBOARD_FILE_ENTRIES: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlatformOs {
@@ -269,6 +280,66 @@ pub enum ControlMsg {
     CursorShape(CursorShapeUpdate),
     /// 主控端请求在远端 Windows 触发原生 Ctrl+Alt+Del 安全注意序列 (SAS，需被控端运行在 SYSTEM 系统服务模式)
     SendSecureAttentionSequence,
+}
+
+/// 文件剪贴板清单条目（相对路径统一使用 `/` 分隔，严禁 `..`、盘符或绝对路径）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileEntry {
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// 独立低优先级大容量剪贴板流消息（QUIC Stream 3 Bi-directional，优先级 -10，绝不阻塞键鼠与视频）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClipboardStreamMsg {
+    /// 开始传输无损 RGBA8 图片（经 Zstd 压缩后分块发送）
+    ImageStart {
+        transfer_id: u64,
+        width: u32,
+        height: u32,
+        raw_rgba_len: u64,
+        compressed_len: u64,
+        /// 规范化 RGBA 像素的 SHA-256 指纹，用于接收端完整性校验与防回环去重
+        content_sha256: [u8; 32],
+    },
+    /// 图片压缩数据分块
+    ImageChunk {
+        transfer_id: u64,
+        data: Vec<u8>,
+    },
+    /// 图片分块发送完毕
+    ImageFinish {
+        transfer_id: u64,
+    },
+    /// 开始传输多文件/目录集合
+    FilesStart {
+        transfer_id: u64,
+        total_bytes: u64,
+        /// 顶层文件或文件夹名列表（接收完成后将对应的本地缓存绝对路径写入系统文件剪贴板）
+        top_names: Vec<String>,
+        entries: Vec<ClipboardFileEntry>,
+    },
+    /// 单个文件内容分块（对应 `entries[entry_index]`）
+    FileChunk {
+        transfer_id: u64,
+        entry_index: u32,
+        data: Vec<u8>,
+    },
+    /// 单个文件发送完成并附带 SHA-256 校验值
+    FileEntryEnd {
+        transfer_id: u64,
+        entry_index: u32,
+        sha256: [u8; 32],
+    },
+    /// 全部文件发送完毕，通知接收端原子挂载至系统剪贴板
+    FilesFinish {
+        transfer_id: u64,
+    },
+    /// 中途取消指定传输（如用户又复制了新的内容）
+    Abort {
+        transfer_id: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

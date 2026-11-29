@@ -1,9 +1,8 @@
-//! 自绘一体化标题栏：去掉系统原生标题栏，侧栏延伸到窗口顶部，页头与窗口按钮合并为同一行；
-//! 窗口化远控时呈现 36px 超薄自绘状态标题栏（`.sbar`），全屏自动隐藏。
+//! 独立远控桌面窗口的 36px 超薄一体化状态标题栏（`.sbar`）与无边框边缘缩放热区。
 //!
-//! - Windows：右上角方形按钮（主界面 46×34 / 远控条 46×36，关闭悬停为系统红 `#C42B1C`）
-//! - Linux（GNOME 风格）：右上角圆形按钮（主界面 24px / 远控条 20px）
-//! - macOS：保留系统原生红黄绿按钮（透明标题栏 + 全尺寸内容视图），侧栏顶部与远控条左侧为其留出空间
+//! - Windows：右上角 46×36 方形标题栏按钮（关闭悬停为系统红 `#C42B1C`）
+//! - Linux（GNOME 风格）：右上角 20px 圆形按钮
+//! - macOS：保留系统原生红黄绿按钮（透明标题栏 + 全尺寸内容视图），左侧留出 78px 安全区
 
 use super::icons;
 use super::state::{UiLocalState, WindowCmd};
@@ -13,9 +12,6 @@ use egui::{
     pos2, vec2, Color32, CursorIcon, Id, Order, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2,
 };
 use winit::window::ResizeDirection;
-
-/// 主工作台一体化标题行高度（侧栏品牌区与页头共用）
-pub const TITLEBAR_H: f32 = 52.0;
 
 /// 窗口化远控时的超薄一体化状态标题栏高度（与 ui_preview.html `.sbar` 一致）
 pub const SESSION_BAR_H: f32 = 36.0;
@@ -36,32 +32,17 @@ const CHROME: Chrome = Chrome::Mac;
 const CHROME: Chrome = Chrome::Linux;
 
 const WIN_BTN_W: f32 = 46.0;
-const WIN_BTN_H: f32 = 34.0;
-const GNOME_BTN: f32 = 24.0;
 const GNOME_SESSION_BTN: f32 = 20.0;
 const GNOME_GAP: f32 = 10.0;
 const GNOME_PAD: f32 = 14.0;
 
-/// 页头右侧需要为窗口按钮预留的宽度（主界面 52px 工具栏内使用，减去 CentralPanel 右侧 28px 外边距）
-pub fn caption_reserve() -> f32 {
-    match CHROME {
-        Chrome::Windows => (WIN_BTN_W * 3.0 - 28.0 + 10.0).max(0.0),
-        Chrome::Linux => (GNOME_BTN * 3.0 + GNOME_GAP * 2.0 + GNOME_PAD - 28.0 + 8.0).max(0.0),
-        Chrome::Mac => 0.0,
-    }
-}
-
-/// 侧栏顶部为 macOS 红黄绿按钮预留的高度
-pub fn sidebar_top_inset() -> f32 {
-    if CHROME == Chrome::Mac {
-        30.0
-    } else {
-        0.0
-    }
+#[inline]
+fn snap(v: f32, ppp: f32) -> f32 {
+    (v * ppp).round() / ppp
 }
 
 /// 在给定区域登记「拖拽移动窗口 / 双击最大化」交互
-pub fn drag_region(ui: &mut Ui, rect: Rect, id_salt: &str, ui_state: &mut UiLocalState) {
+fn drag_region(ui: &mut Ui, rect: Rect, id_salt: &str, ui_state: &mut UiLocalState) {
     let resp = ui.interact(rect, Id::new(("titlebar_drag", id_salt)), Sense::click_and_drag());
     if resp.double_clicked() && CHROME != Chrome::Mac {
         ui_state.window_cmd = Some(WindowCmd::ToggleMaximize);
@@ -70,79 +51,62 @@ pub fn drag_region(ui: &mut Ui, rect: Rect, id_salt: &str, ui_state: &mut UiLoca
     }
 }
 
-fn controls_rect(screen: Rect, session_bar: bool) -> Option<Rect> {
+fn controls_rect(screen: Rect) -> Option<Rect> {
     match CHROME {
-        Chrome::Windows => {
-            let h = if session_bar { SESSION_BAR_H } else { WIN_BTN_H };
-            Some(Rect::from_min_max(
-                pos2(screen.right() - WIN_BTN_W * 3.0, screen.top()),
-                pos2(screen.right(), screen.top() + h),
-            ))
-        }
+        Chrome::Windows => Some(Rect::from_min_max(
+            pos2(screen.right() - WIN_BTN_W * 3.0, screen.top()),
+            pos2(screen.right(), screen.top() + SESSION_BAR_H),
+        )),
         Chrome::Linux => {
-            let h = if session_bar { SESSION_BAR_H } else { TITLEBAR_H };
-            let btn = if session_bar { GNOME_SESSION_BTN } else { GNOME_BTN };
-            let w = btn * 3.0 + GNOME_GAP * 2.0 + GNOME_PAD + 8.0;
+            let w = GNOME_SESSION_BTN * 3.0 + GNOME_GAP * 2.0 + GNOME_PAD + 8.0;
             Some(Rect::from_min_max(
                 pos2(screen.right() - w, screen.top()),
-                pos2(screen.right(), screen.top() + h),
+                pos2(screen.right(), screen.top() + SESSION_BAR_H),
             ))
         }
         Chrome::Mac => None,
     }
 }
 
-/// 右上角窗口按钮（Windows / Linux）。macOS 使用系统原生按钮，不绘制。
-pub fn window_controls(ctx: &egui::Context, ui_state: &mut UiLocalState) {
-    render_window_controls_inner(ctx, ui_state, false);
-}
-
-fn render_window_controls_inner(
-    ctx: &egui::Context,
-    ui_state: &mut UiLocalState,
-    session_bar: bool,
-) {
+fn render_session_window_controls(ctx: &egui::Context, ui_state: &mut UiLocalState) {
     let screen = ctx.screen_rect();
-    let Some(area) = controls_rect(screen, session_bar) else {
+    let Some(area) = controls_rect(screen) else {
         return;
     };
-    let bar_h = if session_bar { SESSION_BAR_H } else { TITLEBAR_H };
-    let win_h = if session_bar { SESSION_BAR_H } else { WIN_BTN_H };
-    let gnome_sz = if session_bar { GNOME_SESSION_BTN } else { GNOME_BTN };
 
-    egui::Area::new(Id::new(if session_bar {
-        "session_window_controls"
-    } else {
-        "window_controls"
-    }))
-    .order(Order::Foreground)
-    .fixed_pos(area.min)
-    .interactable(true)
-    .show(ctx, |ui| {
-        ui.allocate_rect(area, Sense::hover());
-        match CHROME {
-            Chrome::Windows => {
-                for (i, kind) in [Btn::Min, Btn::Max, Btn::Close].into_iter().enumerate() {
-                    let x = screen.right() - WIN_BTN_W * (3 - i) as f32;
-                    let r = Rect::from_min_size(pos2(x, screen.top()), vec2(WIN_BTN_W, win_h));
-                    win_button(ui, r, kind, ui_state);
+    egui::Area::new(Id::new("session_window_controls"))
+        .order(Order::Foreground)
+        .fixed_pos(area.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.allocate_rect(area, Sense::hover());
+            match CHROME {
+                Chrome::Windows => {
+                    for (i, kind) in [Btn::Min, Btn::Max, Btn::Close].into_iter().enumerate() {
+                        let x = screen.right() - WIN_BTN_W * (3 - i) as f32;
+                        let r = Rect::from_min_size(
+                            pos2(x, screen.top()),
+                            vec2(WIN_BTN_W, SESSION_BAR_H),
+                        );
+                        win_button(ui, r, kind, ui_state);
+                    }
                 }
-            }
-            Chrome::Linux => {
-                let cy = screen.top() + bar_h * 0.5;
-                for (i, kind) in [Btn::Min, Btn::Max, Btn::Close].into_iter().enumerate() {
-                    let right =
-                        screen.right() - GNOME_PAD - (gnome_sz + GNOME_GAP) * (2 - i) as f32;
-                    let r = Rect::from_center_size(
-                        pos2(right - gnome_sz * 0.5, cy),
-                        vec2(gnome_sz, gnome_sz),
-                    );
-                    gnome_button(ui, r, kind, ui_state, if session_bar { 7.5 } else { 8.5 });
+                Chrome::Linux => {
+                    let cy = screen.top() + SESSION_BAR_H * 0.5;
+                    for (i, kind) in [Btn::Min, Btn::Max, Btn::Close].into_iter().enumerate() {
+                        let right = screen.right()
+                            - GNOME_PAD
+                            - (GNOME_SESSION_BTN + GNOME_GAP) * (2 - i) as f32;
+                        let r = Rect::from_center_size(
+                            pos2(right - GNOME_SESSION_BTN * 0.5, cy),
+                            vec2(GNOME_SESSION_BTN, GNOME_SESSION_BTN),
+                        );
+                        gnome_button(ui, r, kind, ui_state, 7.5);
+                    }
                 }
+                Chrome::Mac => {}
             }
-            Chrome::Mac => {}
-        }
-    });
+        });
 }
 
 /// 窗口化远控时的 36px 超薄一体化状态标题栏（与 ui_preview.html `.sbar` 1:1 对齐）
@@ -155,6 +119,7 @@ pub fn render_session_bar(
     if is_fullscreen {
         return;
     }
+    let ppp = ctx.pixels_per_point().max(1.0);
     let screen = ctx.screen_rect();
     let bar_rect = Rect::from_min_size(screen.min, vec2(screen.width(), SESSION_BAR_H));
 
@@ -165,12 +130,10 @@ pub fn render_session_bar(
         .show(ctx, |ui| {
             let p = ui.painter();
             p.rect_filled(bar_rect, Rounding::ZERO, SIDEBAR());
+            let line_y = ((bar_rect.bottom() * ppp).round() - 0.5) / ppp;
             p.line_segment(
-                [
-                    pos2(bar_rect.left(), bar_rect.bottom() - 0.5),
-                    pos2(bar_rect.right(), bar_rect.bottom() - 0.5),
-                ],
-                Stroke::new(1.0_f32, BORDER()),
+                [pos2(bar_rect.left(), line_y), pos2(bar_rect.right(), line_y)],
+                Stroke::new(1.0 / ppp, BORDER()),
             );
 
             drag_region(ui, bar_rect, "session_bar", ui_state);
@@ -197,22 +160,24 @@ pub fn render_session_bar(
                 pos2(bar_rect.left() + left_pad, bar_rect.top()),
                 pos2(max_x, bar_rect.bottom()),
             ));
-            let cy = bar_rect.center().y;
-            let mut x = bar_rect.left() + left_pad;
+            let cy = snap(bar_rect.center().y, ppp);
+            let mut x = snap(bar_rect.left() + left_pad, ppp);
 
             let logo_r = Rect::from_center_size(pos2(x + 8.0, cy), Vec2::splat(16.0));
             icons::paint_logo(&cp, logo_r);
-            x += 16.0 + 10.0;
+            x = snap(x + 16.0 + 10.0, ppp);
 
-            let draw_seg = |cp: &egui::Painter, x: &mut f32, text: &str, f: egui::FontId, col: Color32| {
-                let g = cp.layout_no_wrap(text.to_string(), f, col);
-                let w = g.size().x;
-                cp.galley(pos2(*x, cy - g.size().y * 0.5), g, col);
-                *x += w;
-            };
+            let draw_seg =
+                |cp: &egui::Painter, x: &mut f32, text: &str, f: egui::FontId, col: Color32| {
+                    let g = cp.layout_no_wrap(text.to_string(), f, col);
+                    let w = g.size().x;
+                    let gy = snap(cy - g.size().y * 0.5, ppp);
+                    cp.galley(pos2(snap(*x, ppp), gy), g, col);
+                    *x += w;
+                };
             let draw_dot = |cp: &egui::Painter, x: &mut f32| {
                 *x += 10.0;
-                cp.circle_filled(pos2(*x + 1.5, cy), 1.35, TEXT_3());
+                cp.circle_filled(pos2(snap(*x + 1.5, ppp), cy), 1.35, TEXT_3());
                 *x += 3.0 + 10.0;
             };
 
@@ -231,7 +196,7 @@ pub fn render_session_bar(
             }
         });
 
-    render_window_controls_inner(ctx, ui_state, true);
+    render_session_window_controls(ctx, ui_state);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,7 +219,7 @@ impl Btn {
             Btn::Min => "最小化",
             Btn::Max if maximized => "还原",
             Btn::Max => "最大化",
-            Btn::Close => "关闭",
+            Btn::Close => "关闭远控会话",
         }
     }
 }
@@ -333,41 +298,38 @@ fn paint_glyph(
     maximized: bool,
     col: egui::Color32,
 ) {
-    let st = Stroke::new(1.15_f32, col);
-    let h = s * 0.5;
+    let ppp = p.ctx().pixels_per_point().max(1.0);
+    let px_center = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
+    let st = Stroke::new((1.0 / ppp).max(1.0_f32 / ppp), col);
+    let h = (s * 0.5 * ppp).round() / ppp;
+    let cx = px_center(c.x);
+    let cy = px_center(c.y);
     match kind {
         Btn::Min => {
-            p.line_segment([pos2(c.x - h, c.y), pos2(c.x + h, c.y)], st);
+            p.line_segment([pos2(cx - h, cy), pos2(cx + h, cy)], st);
         }
         Btn::Max if maximized => {
-            let o = s * 0.22;
-            let back = Rect::from_min_max(pos2(c.x - h + o, c.y - h), pos2(c.x + h, c.y + h - o));
-            let front = Rect::from_min_max(pos2(c.x - h, c.y - h + o), pos2(c.x + h - o, c.y + h));
+            let o = (2.0_f32 / ppp).max((s * 0.22 * ppp).round() / ppp);
+            let back = Rect::from_min_max(pos2(cx - h + o, cy - h), pos2(cx + h, cy + h - o));
+            let front = Rect::from_min_max(pos2(cx - h, cy - h + o), pos2(cx + h - o, cy + h));
             p.line_segment([back.left_top(), back.right_top()], st);
             p.line_segment([back.right_top(), back.right_bottom()], st);
             p.rect_stroke(front, Rounding::same(1.0), st);
         }
         Btn::Max => {
-            p.rect_stroke(
-                Rect::from_center_size(c, vec2(s - 0.5, s - 0.5)),
-                Rounding::same(1.0),
-                st,
-            );
+            let r = Rect::from_min_max(pos2(cx - h, cy - h), pos2(cx + h, cy + h));
+            p.rect_stroke(r, Rounding::same(1.0), st);
         }
         Btn::Close => {
-            p.line_segment([pos2(c.x - h, c.y - h), pos2(c.x + h, c.y + h)], st);
-            p.line_segment([pos2(c.x + h, c.y - h), pos2(c.x - h, c.y + h)], st);
+            let diag = Stroke::new(1.15_f32, col);
+            p.line_segment([pos2(c.x - h, c.y - h), pos2(c.x + h, c.y + h)], diag);
+            p.line_segment([pos2(c.x + h, c.y - h), pos2(c.x - h, c.y + h)], diag);
         }
     }
 }
 
-/// 无边框窗口的边缘缩放热区（Windows / Linux；macOS 由系统处理）
-pub fn resize_edges(
-    ctx: &egui::Context,
-    ui_state: &mut UiLocalState,
-    is_fullscreen: bool,
-    session_bar: bool,
-) {
+/// 远控无边框窗口的边缘缩放热区（Windows / Linux；macOS 由系统处理）
+pub fn resize_edges(ctx: &egui::Context, ui_state: &mut UiLocalState, is_fullscreen: bool) {
     if CHROME == Chrome::Mac
         || is_fullscreen
         || ui_state.window_maximized
@@ -380,7 +342,7 @@ pub fn resize_edges(
     let screen = ctx.screen_rect();
     let (pos, pressed) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
     let Some(p) = pos else { return };
-    if controls_rect(screen, session_bar).is_some_and(|r| r.contains(p)) {
+    if controls_rect(screen).is_some_and(|r| r.contains(p)) {
         return;
     }
     let l = p.x - screen.left() <= EDGE;

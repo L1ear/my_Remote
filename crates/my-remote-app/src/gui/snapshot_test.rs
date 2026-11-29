@@ -119,9 +119,9 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
 
     EngineUiSnapshot {
         config: cfg,
-        is_elevated: true,
+        is_elevated: false,
         has_embedded_easytier: true,
-        win_service_state: WindowsServiceState::NotInstalled,
+        win_service_state: WindowsServiceState::Running,
         mesh_status: MeshStatus::Running {
             virtual_ipv4: Some("10.126.126.1".to_string()),
             my_hostname: "MAYN-DESKTOP".to_string(),
@@ -130,9 +130,9 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
             lazy_p2p: true,
             temporary_for_session: false,
         },
-        host_status: HostServiceStatus::Listening {
-            addr: "10.126.126.1:21180".to_string(),
-            require_password: false,
+        host_status: HostServiceStatus::SystemServiceManaged {
+            addr: Some("10.126.126.1:21180".to_string()),
+            under_control_client: None,
         },
         peers: vec![
             PeerCardModel {
@@ -156,32 +156,12 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
                 protos: vec!["quic".to_string()],
             },
             PeerCardModel {
-                hostname: "dev-ubuntu".to_string(),
-                virtual_ipv4: "10.126.126.9".to_string(),
-                os_hint: "Linux".to_string(),
-                online: true,
-                link_mode: Some(LinkMode::P2pDirect),
-                rtt_ms: Some(38.0),
-                nat_type: "PortRestr".to_string(),
-                protos: vec!["quic".to_string()],
-            },
-            PeerCardModel {
                 hostname: "OFFICE-PC".to_string(),
                 virtual_ipv4: "10.126.126.4".to_string(),
                 os_hint: "Windows".to_string(),
                 online: false,
                 link_mode: None,
                 rtt_ms: Some(12.0),
-                nat_type: "-".to_string(),
-                protos: vec![],
-            },
-            PeerCardModel {
-                hostname: "iMac-Home".to_string(),
-                virtual_ipv4: "10.126.126.5".to_string(),
-                os_hint: "macOS".to_string(),
-                online: false,
-                link_mode: None,
-                rtt_ms: Some(18.0),
                 nat_type: "-".to_string(),
                 protos: vec![],
             },
@@ -194,7 +174,184 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
     }
 }
 
-fn render_offscreen_png(
+fn mock_connected_info() -> ConnectedSessionInfo {
+    ConnectedSessionInfo {
+        host_name: "STUDIO-4K".to_string(),
+        host_ip: "10.126.126.2".to_string(),
+        host_os: PlatformOs::Windows,
+        desktop_size: (3840, 2160),
+        view_only: false,
+        color_mode: ColorMode::BuildToLossless444,
+        codec_label: "H.264 硬解 + 4:4:4".to_string(),
+        rtt_ms: 1.8,
+        fps: 60.0,
+        mbps: 38.42,
+        link_mode: LinkMode::LanDirect,
+        display_state: None,
+        remote_cursor: ResolvedCursor::Standard(StandardCursor::Default),
+        clipboard_transfer: None,
+    }
+}
+
+#[test]
+fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
+    let mut snap = mock_populated_snapshot();
+    snap.toast = Some(("已保存网络配置并同步守护服务 </script>".to_string(), false));
+    snap.session_status = SessionStatus::Connecting {
+        target_name: "STUDIO-4K".to_string(),
+        target_ip: "10.126.126.2".to_string(),
+        stage: "正在触发按需 P2P 打洞并建立加密连接…".to_string(),
+    };
+
+    let payload = ipc::build_hub_payload(
+        &snap,
+        state::ThemeMode::System,
+        true,
+        theme::AccentPreset::Cyan,
+        false,
+        true,
+    );
+    assert_eq!(payload.theme_mode, "system");
+    assert_eq!(payload.effective_theme, "light");
+    assert_eq!(payload.accent, "cyan");
+    assert_eq!(payload.peers.len(), 3);
+    assert!(matches!(
+        payload.session,
+        ipc::SessionDto::Connecting { active_step: 1, .. }
+    ));
+
+    let html = webview_hub::render_initial_hub_html(&payload);
+    assert!(!html.contains("{{INIT_THEME_CLASS}}"));
+    assert!(!html.contains("{{INIT_ACCENT_CLASS}}"));
+    assert!(!html.contains("{{INIT_PLAT_CLASS}}"));
+    assert!(!html.contains("{{BRAND_ICON_URI}}"));
+    assert!(!html.contains("{{INITIAL_STATE_JSON}}"));
+    // 确保内联 JSON 中的 `</script>` 被安全转义为 `<\/script>`，绝不截断脚本块
+    assert!(html.contains("<\\/script>"));
+    assert!(html.contains("data:image/svg+xml;base64,"));
+}
+
+#[test]
+fn web_ipc_commands_deserialize_all_variants() {
+    let cmds = [
+        r#"{"cmd":"ready"}"#,
+        r#"{"cmd":"window_drag"}"#,
+        r#"{"cmd":"window_resize","dir":"se"}"#,
+        r#"{"cmd":"window_minimize"}"#,
+        r#"{"cmd":"window_toggle_maximize"}"#,
+        r#"{"cmd":"window_close"}"#,
+        r#"{"cmd":"set_theme_mode","mode":"light"}"#,
+        r#"{"cmd":"set_accent","accent":"purple"}"#,
+        r#"{"cmd":"copy_text","text":"10.126.126.1"}"#,
+        r#"{"cmd":"focus_session_window"}"#,
+        r#"{"cmd":"toggle_allow_incoming","enabled":true}"#,
+        r#"{"cmd":"toggle_always_on_mesh","enabled":false}"#,
+        r#"{"cmd":"run_quick_doctor"}"#,
+        r#"{"cmd":"connect_peer","target_name":"PC","target_ip":"10.126.126.2","view_only":false,"access_password":null}"#,
+        r#"{"cmd":"cancel_or_disconnect"}"#,
+        r#"{"cmd":"dismiss_password_prompt"}"#,
+        r#"{"cmd":"dismiss_toast"}"#,
+        r#"{"cmd":"remove_saved_peer","virtual_ipv4":"10.126.126.4"}"#,
+        r#"{"cmd":"install_service","draft":null}"#,
+        r#"{"cmd":"uninstall_service"}"#,
+        r#"{"cmd":"check_for_updates","draft":null}"#,
+        r#"{"cmd":"install_available_update"}"#,
+    ];
+    for raw in cmds {
+        let parsed: ipc::WebIpcCommand = serde_json::from_str(raw)
+            .unwrap_or_else(|e| panic!("failed to parse `{raw}`: {e}"));
+        let _ = format!("{parsed:?}");
+    }
+
+    let draft_json = r#"{
+        "cmd": "save_config",
+        "draft": {
+            "network_name": "my_lan",
+            "network_secret": "s3cr3t",
+            "virtual_ipv4": "10.126.126.8",
+            "bootstrap_peers_text": "tcp://a:11010\ntcp://b:11010\n",
+            "require_access_password": true,
+            "access_password": "888888",
+            "desktop_port": 21180,
+            "default_scale_mode": "1:1",
+            "auto_check_updates": true,
+            "update_repo": "owner/repo",
+            "update_mirror_prefix": "",
+            "close_to_tray": true
+        }
+    }"#;
+    let parsed: ipc::WebIpcCommand = serde_json::from_str(draft_json).expect("parse save_config");
+    if let ipc::WebIpcCommand::SaveConfig { draft } = parsed {
+        let applied = draft.apply_into(&AppConfig::default());
+        assert_eq!(applied.network_name, "my_lan");
+        assert_eq!(applied.bootstrap_peers.len(), 2);
+        assert_eq!(applied.default_scale_mode, ScaleMode::OneToOne);
+        assert!(applied.require_access_password);
+    } else {
+        panic!("expected SaveConfig");
+    }
+}
+
+#[test]
+fn headless_session_hud_layout_and_mip_atlas_smoke_test() {
+    let snap = mock_populated_snapshot();
+    let mut info = mock_connected_info();
+    info.clipboard_transfer = Some(crate::clipboard::ClipboardTransferProgress {
+        transfer_id: 1,
+        direction: crate::clipboard::TransferDirection::Download,
+        kind: crate::clipboard::TransferKind::Files,
+        label: "design_assets.zip 等 3 项".to_string(),
+        transferred_bytes: 18 * 1024 * 1024,
+        total_bytes: 40 * 1024 * 1024,
+        completed: false,
+        error: None,
+    });
+    let engine = dummy_engine(snap.clone());
+    let ctx = egui::Context::default();
+    theme::configure_fonts(&ctx);
+    theme::configure_theme(&ctx);
+
+    let appearance = state::AppearanceState {
+        theme_mode: state::ThemeMode::Dark,
+        accent: theme::AccentPreset::Blue,
+        system_dark: true,
+    };
+    let mut ui_state = state::UiLocalState::new_session(&snap.config, appearance);
+    ui_state.hud.show_stats = true;
+
+    // 分别在 100% / 125% / 200% DPI 下跑通多级图标图集 (16/32/64) 与物理像素对齐布局
+    for ppp in [1.0_f32, 1.25, 2.0] {
+        let phys_w = (1180.0 * ppp).round() as u32;
+        let phys_h = (740.0 * ppp).round() as u32;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1180.0, 740.0),
+            )),
+            time: Some(0.5),
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+
+        let out = ctx.run(raw, |c| {
+            render_session_overlay(
+                c,
+                &info,
+                &mut ui_state,
+                &engine,
+                false,
+                Some((phys_w, phys_h)),
+                winit::dpi::PhysicalSize::new(phys_w, phys_h),
+            );
+        });
+        assert!(!out.shapes.is_empty());
+    }
+}
+
+fn render_offscreen_session_png(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     format: wgpu::TextureFormat,
@@ -202,14 +359,15 @@ fn render_offscreen_png(
     logical_w: f32,
     logical_h: f32,
     snap: &EngineUiSnapshot,
-    mut setup_state: impl FnMut(&mut UiLocalState),
+    info: &ConnectedSessionInfo,
+    mut setup_state: impl FnMut(&mut state::UiLocalState),
     out_path: &Path,
 ) {
     let phys_w = (logical_w * ppp).round() as u32;
     let phys_h = (logical_h * ppp).round() as u32;
 
     let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("offscreen_ui"),
+        label: Some("offscreen_session_ui"),
         size: wgpu::Extent3d {
             width: phys_w,
             height: phys_h,
@@ -227,9 +385,12 @@ fn render_offscreen_png(
 
     let ctx = egui::Context::default();
     theme::configure_fonts(&ctx);
-    let mut ui_state = UiLocalState::new(&snap.config);
-    ui_state.theme_mode = state::ThemeMode::Dark;
-    ui_state.accent = theme::AccentPreset::Blue;
+    let appearance = state::AppearanceState {
+        theme_mode: state::ThemeMode::Dark,
+        accent: theme::AccentPreset::Blue,
+        system_dark: true,
+    };
+    let mut ui_state = state::UiLocalState::new_session(&snap.config, appearance);
     setup_state(&mut ui_state);
 
     theme::apply_appearance(
@@ -241,12 +402,10 @@ fn render_offscreen_png(
         },
         ui_state.accent,
     );
-    // Ensure theme is configured even when Dark+Blue matches initial atomics
     theme::configure_theme(&ctx);
 
     let engine = dummy_engine(snap.clone());
 
-    // Run 3 frames so layout measurements (sidebar card height, HUD width, animations) settle
     let mut last_output = None;
     for frame_i in 0..3 {
         let mut raw = egui::RawInput {
@@ -263,9 +422,9 @@ fn render_offscreen_png(
             .native_pixels_per_point = Some(ppp);
 
         let out = ctx.run(raw, |c| {
-            render_ui(
+            render_session_overlay(
                 c,
-                snap,
+                info,
                 &mut ui_state,
                 &engine,
                 false,
@@ -289,42 +448,18 @@ fn render_offscreen_png(
     egui_renderer.update_buffers(device, queue, &mut encoder, &paint_jobs, &screen_desc);
 
     {
-        let draw_desktop = matches!(snap.session_status, SessionStatus::Connected(_));
-        let (cr, cg, cb) = if draw_desktop || !ui_state.effective_light() {
-            (9u8, 12u8, 18u8)
-        } else {
-            (243u8, 245u8, 249u8)
-        };
-        let to_lin = |c: u8| -> f64 {
-            let v = (c as f64) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let clear = if format.is_srgb() {
-            wgpu::Color {
-                r: to_lin(cr),
-                g: to_lin(cg),
-                b: to_lin(cb),
-                a: 1.0,
-            }
-        } else {
-            wgpu::Color {
-                r: (cr as f64) / 255.0,
-                g: (cg as f64) / 255.0,
-                b: (cb as f64) / 255.0,
-                a: 1.0,
-            }
-        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("offscreen_pass"),
+            label: Some("offscreen_session_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 9.0 / 255.0,
+                        g: 12.0 / 255.0,
+                        b: 18.0 / 255.0,
+                        a: 1.0,
+                    }),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -380,7 +515,8 @@ fn render_offscreen_png(
     );
     let mut rgba = vec![0u8; (phys_w * phys_h * 4) as usize];
     for y in 0..phys_h as usize {
-        let src = &mapped[y * padded_bpr as usize..y * padded_bpr as usize + (phys_w as usize) * 4];
+        let src =
+            &mapped[y * padded_bpr as usize..y * padded_bpr as usize + (phys_w as usize) * 4];
         let dst = &mut rgba[y * (phys_w as usize) * 4..(y + 1) * (phys_w as usize) * 4];
         if is_bgra {
             for x in 0..phys_w as usize {
@@ -424,10 +560,10 @@ fn ui_snapshot_render() {
             .expect("gpu device");
 
     let snap = mock_populated_snapshot();
+    let info = mock_connected_info();
     let fmt = wgpu::TextureFormat::Bgra8Unorm;
 
-    // 1. Dark theme devices
-    render_offscreen_png(
+    render_offscreen_session_png(
         &device,
         &queue,
         fmt,
@@ -435,131 +571,7 @@ fn ui_snapshot_render() {
         1180.0,
         740.0,
         &snap,
-        |_| {},
-        &out_dir.join("after_devices_dark.png"),
-    );
-
-    // 2. Light theme devices
-    render_offscreen_png(
-        &device,
-        &queue,
-        fmt,
-        1.25,
-        1180.0,
-        740.0,
-        &snap,
-        |s| s.theme_mode = state::ThemeMode::Light,
-        &out_dir.join("after_devices_light.png"),
-    );
-
-    // 3. Light theme devices + update banner (matches user's exact live scenario)
-    let mut upd_snap = snap.clone();
-    upd_snap.update_status = UpdateStatus::Available(crate::updater::AvailableUpdate {
-        version: "0.3.1".to_string(),
-        protocol_version: 1,
-        pub_date: "2026-11-29".to_string(),
-        notes: "- feat(ui): Lucidesk brand refresh, dark/light themes, and integrated titlebar"
-            .to_string(),
-        platform_key: "windows-x86_64".to_string(),
-        asset: crate::updater::PlatformAsset {
-            asset: "my-remote-win-x64.zip".to_string(),
-            url: String::new(),
-            sha256: String::new(),
-            size: 0,
-            signature: None,
-        },
-        release_page_url: String::new(),
-        signature_enforced: false,
-    });
-    render_offscreen_png(
-        &device,
-        &queue,
-        fmt,
-        1.25,
-        1180.0,
-        740.0,
-        &upd_snap,
-        |s| s.theme_mode = state::ThemeMode::Light,
-        &out_dir.join("after_devices_light_update.png"),
-    );
-
-    // 4. Settings appearance tab (Dark & Light)
-    render_offscreen_png(
-        &device,
-        &queue,
-        fmt,
-        1.25,
-        1180.0,
-        740.0,
-        &snap,
-        |s| {
-            s.tab = state::NavTab::Settings;
-            s.settings_tab = state::SettingsTab::Appearance;
-            s.draft.dirty = true;
-        },
-        &out_dir.join("after_settings_dark.png"),
-    );
-    render_offscreen_png(
-        &device,
-        &queue,
-        fmt,
-        1.25,
-        1180.0,
-        740.0,
-        &snap,
-        |s| {
-            s.theme_mode = state::ThemeMode::Light;
-            s.tab = state::NavTab::Settings;
-            s.settings_tab = state::SettingsTab::Appearance;
-            s.draft.dirty = true;
-        },
-        &out_dir.join("after_settings_light.png"),
-    );
-
-    // 5. Connecting modal
-    let mut conn_snap = snap.clone();
-    conn_snap.session_status = SessionStatus::Connecting {
-        target_name: "STUDIO-4K".to_string(),
-        target_ip: "10.126.126.2".to_string(),
-        stage: "正在触发按需 P2P 打洞并建立加密连接…".to_string(),
-    };
-    render_offscreen_png(
-        &device,
-        &queue,
-        fmt,
-        1.25,
-        1180.0,
-        740.0,
-        &conn_snap,
-        |_| {},
-        &out_dir.join("after_connecting_dark.png"),
-    );
-
-    // 6. Remote session HUD + stats popover
-    let mut sess_snap = snap.clone();
-    sess_snap.session_status = SessionStatus::Connected(ConnectedSessionInfo {
-        host_name: "STUDIO-4K".to_string(),
-        host_ip: "10.126.126.2".to_string(),
-        host_os: PlatformOs::Windows,
-        desktop_size: (3840, 2160),
-        view_only: false,
-        color_mode: ColorMode::BuildToLossless444,
-        codec_label: "H.264 硬解 + 4:4:4".to_string(),
-        rtt_ms: 1.8,
-        fps: 60.0,
-        mbps: 38.42,
-        link_mode: LinkMode::LanDirect,
-        display_state: None,
-        remote_cursor: ResolvedCursor::Standard(StandardCursor::Default),
-    });
-    render_offscreen_png(
-        &device,
-        &queue,
-        fmt,
-        1.25,
-        1180.0,
-        740.0,
-        &sess_snap,
+        &info,
         |s| {
             s.hud.show_stats = true;
             for v in [2.2, 2.0, 2.4, 1.9, 2.1, 1.8, 2.3, 2.0, 1.9, 1.7, 2.2, 2.6, 2.1, 1.9, 1.8] {
@@ -567,6 +579,22 @@ fn ui_snapshot_render() {
             }
         },
         &out_dir.join("after_session_dark.png"),
+    );
+
+    render_offscreen_session_png(
+        &device,
+        &queue,
+        fmt,
+        1.25,
+        1180.0,
+        740.0,
+        &snap,
+        &info,
+        |s| {
+            s.theme_mode = state::ThemeMode::Light;
+            s.hud.show_display = true;
+        },
+        &out_dir.join("after_session_light.png"),
     );
 }
 

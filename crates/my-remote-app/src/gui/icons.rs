@@ -118,7 +118,9 @@ const ATLAS_ROWS: usize = (Icon::COUNT + ATLAS_COLS - 1) / ATLAS_COLS; // 6 行 
 
 #[derive(Clone)]
 struct GuiTextures {
-    atlas: TextureHandle,
+    atlas_64: TextureHandle,
+    atlas_32: TextureHandle,
+    atlas_16: TextureHandle,
     logo_128: TextureHandle,
     logo_64: TextureHandle,
     logo_32: TextureHandle,
@@ -155,14 +157,40 @@ fn downsample_2x(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+fn downsample_color_image_2x(img: &ColorImage) -> ColorImage {
+    let [w, h] = img.size;
+    let mut raw = Vec::with_capacity(w * h * 4);
+    for px in &img.pixels {
+        raw.extend_from_slice(&px.to_srgba_unmultiplied());
+    }
+    let half = downsample_2x(&raw, w, h);
+    ColorImage::from_rgba_unmultiplied([w / 2, h / 2], &half)
+}
+
 fn ensure_textures(ctx: &egui::Context) -> GuiTextures {
-    let cache_id = Id::new("lucidesk_gui_textures_v2");
+    let cache_id = Id::new("lucidesk_gui_textures_v3");
     if let Some(t) = ctx.data(|d| d.get_temp::<Arc<GuiTextures>>(cache_id)) {
         return (*t).clone();
     }
 
-    let atlas_img = build_icon_atlas();
-    let atlas = ctx.load_texture("lucidesk_icon_atlas", atlas_img, TextureOptions::LINEAR);
+    let atlas_img_64 = build_icon_atlas();
+    let atlas_img_32 = downsample_color_image_2x(&atlas_img_64);
+    let atlas_img_16 = downsample_color_image_2x(&atlas_img_32);
+    let atlas_64 = ctx.load_texture(
+        "lucidesk_icon_atlas_64",
+        atlas_img_64,
+        TextureOptions::LINEAR,
+    );
+    let atlas_32 = ctx.load_texture(
+        "lucidesk_icon_atlas_32",
+        atlas_img_32,
+        TextureOptions::LINEAR,
+    );
+    let atlas_16 = ctx.load_texture(
+        "lucidesk_icon_atlas_16",
+        atlas_img_16,
+        TextureOptions::LINEAR,
+    );
 
     let rgba_64 = downsample_2x(LOGO_128_RGBA, 128, 128);
     let rgba_32 = downsample_2x(&rgba_64, 64, 64);
@@ -184,7 +212,9 @@ fn ensure_textures(ctx: &egui::Context) -> GuiTextures {
     );
 
     let bundle = Arc::new(GuiTextures {
-        atlas,
+        atlas_64,
+        atlas_32,
+        atlas_16,
         logo_128,
         logo_64,
         logo_32,
@@ -815,14 +845,34 @@ fn build_icon_atlas() -> ColorImage {
     }
 }
 
-/// 在 `rect`（取内切正方形）内绘制超采样抗锯齿矢量图标
+#[inline]
+fn snap_square_rect(center: Pos2, size: f32, ppp: f32) -> (Rect, f32) {
+    let phys_sz = (size * ppp).round().max(1.0);
+    let logical_sz = phys_sz / ppp;
+    let min_x = ((center.x - logical_sz * 0.5) * ppp).round() / ppp;
+    let min_y = ((center.y - logical_sz * 0.5) * ppp).round() / ppp;
+    (
+        Rect::from_min_size(pos2(min_x, min_y), Vec2::splat(logical_sz)),
+        phys_sz,
+    )
+}
+
+/// 在 `rect`（取内切正方形并对齐物理像素网格）内绘制多级预过滤抗锯齿矢量图标
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let size = rect.width().min(rect.height());
     if size <= 0.5 {
         return;
     }
+    let ppp = p.ctx().pixels_per_point().max(1.0);
+    let (dst, phys_px) = snap_square_rect(rect.center(), size, ppp);
     let tex = ensure_textures(p.ctx());
-    let dst = Rect::from_center_size(rect.center(), Vec2::splat(size));
+    let atlas = if phys_px <= 16.0 {
+        &tex.atlas_16
+    } else if phys_px <= 32.0 {
+        &tex.atlas_32
+    } else {
+        &tex.atlas_64
+    };
 
     let idx = icon as usize;
     let col = (idx % ATLAS_COLS) as f32;
@@ -835,18 +885,23 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let u1 = (col * CELL_PX as f32 + (PAD_PX + INNER_PX) as f32) / aw;
     let v1 = (row * CELL_PX as f32 + (PAD_PX + INNER_PX) as f32) / ah;
 
-    p.image(tex.atlas.id(), dst, Rect::from_min_max(pos2(u0, v0), pos2(u1, v1)), color);
+    p.image(
+        atlas.id(),
+        dst,
+        Rect::from_min_max(pos2(u0, v0), pos2(u1, v1)),
+        color,
+    );
 }
 
-/// 品牌 Logo（澄屏 Lucidesk · Twin Panes）：自动按目标尺寸选取预过滤级联纹理，16px / 30px / 64px 下均通透锐利
+/// 品牌 Logo（澄屏 Lucidesk · Twin Panes）：自动按物理像素尺寸选取预过滤级联纹理并对齐物理像素网格
 pub fn paint_logo(p: &Painter, rect: Rect) {
     let size = rect.width().min(rect.height());
     if size <= 0.5 {
         return;
     }
-    let tex = ensure_textures(p.ctx());
     let ppp = p.ctx().pixels_per_point().max(1.0);
-    let phys_px = size * ppp;
+    let (dst, phys_px) = snap_square_rect(rect.center(), size, ppp);
+    let tex = ensure_textures(p.ctx());
     let handle = if phys_px <= 36.0 {
         &tex.logo_32
     } else if phys_px <= 72.0 {
@@ -854,7 +909,6 @@ pub fn paint_logo(p: &Painter, rect: Rect) {
     } else {
         &tex.logo_128
     };
-    let dst = Rect::from_center_size(rect.center(), Vec2::splat(size));
     p.image(
         handle.id(),
         dst,
@@ -911,16 +965,20 @@ pub fn rrect_gradient(p: &Painter, rect: Rect, radius: f32, color_at: impl Fn(Po
     rrect_gradient_corners(p, rect, Rounding::same(radius), color_at);
 }
 
-/// P2P 信号强度柱（严格匹配 ui_preview.html `.sig`：4 根 3px 宽圆角竖条，高度 4/6/8/10px，间距 2px）
+/// P2P 信号强度柱（严格匹配 ui_preview.html `.sig`：4 根 3px 宽圆角竖条，高度 4/6/8/10px，对齐物理像素）
 pub fn signal_bars(p: &Painter, rect: Rect, level: u8, color: Color32, dim: Color32) {
+    let ppp = p.ctx().pixels_per_point().max(1.0);
+    let snap = |v: f32| (v * ppp).round() / ppp;
     let heights = [0.40_f32, 0.60, 0.80, 1.00];
     let n = 4;
     let gap = 2.0_f32.min(rect.width() * 0.14);
     let bw = ((rect.width() - gap * (n as f32 - 1.0)) / n as f32).max(2.0);
+    let bottom = snap(rect.bottom());
     for (i, &hf) in heights.iter().enumerate() {
-        let h = rect.height() * hf;
-        let x = rect.left() + i as f32 * (bw + gap);
-        let r = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bw, rect.bottom()));
+        let h = snap(rect.height() * hf).max(1.0 / ppp);
+        let x0 = snap(rect.left() + i as f32 * (bw + gap));
+        let x1 = snap(x0 + bw).max(x0 + 1.0 / ppp);
+        let r = Rect::from_min_max(pos2(x0, bottom - h), pos2(x1, bottom));
         let c = if (i as u8) < level { color } else { dim };
         p.rect_filled(r, Rounding::same(1.0), c);
     }
@@ -934,38 +992,5 @@ pub fn rtt_level(rtt_ms: Option<f64>) -> u8 {
         Some(r) if r < 100.0 => 2,
         Some(_) => 1,
         None => 3,
-    }
-}
-
-/// 识别系统字符串对应的矢量图标与品牌色（严格对齐 ui_preview.html OSC）
-pub fn os_icon(os_hint: &str) -> (Icon, Color32) {
-    let lower = os_hint.to_lowercase();
-    if lower.contains("mac") || lower.contains("darwin") || lower.contains("ios") {
-        (Icon::Apple, crate::gui::theme::TEXT_2())
-    } else if lower.contains("linux")
-        || lower.contains("ubuntu")
-        || lower.contains("debian")
-        || lower.contains("arch")
-        || lower.contains("fedora")
-    {
-        (
-            Icon::Linux,
-            if crate::gui::theme::is_light() {
-                Color32::from_rgb(202, 138, 4)
-            } else {
-                Color32::from_rgb(250, 204, 21) // #FACC15
-            },
-        )
-    } else if lower.contains("win") {
-        (
-            Icon::Windows,
-            if crate::gui::theme::is_light() {
-                Color32::from_rgb(2, 132, 199)
-            } else {
-                Color32::from_rgb(56, 189, 248) // #38BDF8
-            },
-        )
-    } else {
-        (Icon::Monitor, crate::gui::theme::TEXT_2())
     }
 }
