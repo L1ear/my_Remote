@@ -8,8 +8,6 @@
 //!   - 监听 `TaskbarCreated` 广播消息，Windows 资源管理器 (`explorer.exe`) 重启后自动重建托盘图标；
 //! - macOS / Linux 下提供零开销安全占位（`is_available() == false`），不影响三端编译与关闭行为。
 
-use std::sync::Arc;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
@@ -172,7 +170,7 @@ mod imp {
             TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
             pt.x,
             pt.y,
-            0,
+            Some(0),
             hwnd,
             None,
         );
@@ -367,4 +365,4 @@ mod imp {
     }
 }
 
-pub use imp::{acquire_single_instance_or_wake, SingleInstanceGuard, SystemTrayHandle};
+pub use imp::{acquire_single_instance_or_wake, SystemTrayHandle};
