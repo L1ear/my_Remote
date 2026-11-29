@@ -159,6 +159,8 @@ jobs:
 
       - name: Install protoc (Windows / macOS / Linux)
         uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup Rust stable & target
         uses: dtolnay/rust-toolchain@stable
@@ -286,10 +288,10 @@ jobs:
 
           PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           ./signer-bin/my-remote-app update-manifest \
-            --version "${RELEASE_VERSION}" \
-            --repo "${{ github.repository }}" \
-            --notes "${RELEASE_NOTES}" \
-            --pub-date "${PUB_DATE}" \
+            --version="${RELEASE_VERSION}" \
+            --repo="${{ github.repository }}" \
+            --notes="${RELEASE_NOTES}" \
+            --pub-date="${PUB_DATE}" \
             --asset "windows-x86_64=release-assets/my-remote-win-x64.zip" \
             --asset "macos-aarch64=release-assets/my-remote-macos-arm64.tar.gz" \
             --asset "macos-x86_64=release-assets/my-remote-macos-x64.tar.gz" \

@@ -168,8 +168,8 @@ enum Commands {
         /// GitHub 仓库（格式 owner/repo）
         #[arg(long)]
         repo: String,
-        /// 更新说明文案
-        #[arg(long, default_value = "")]
+        /// 更新说明文案（允许以 Markdown 列表 "- " 开头）
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
         notes: String,
         /// 发布时间（ISO-8601 UTC，省略时自动使用当前 UTC 秒级时间戳）
         #[arg(long, default_value = "")]
