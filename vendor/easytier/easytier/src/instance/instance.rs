@@ -912,6 +912,7 @@ impl Instance {
                             nic_closed_notifier.clone(),
                         );
                         if let Err(e) = new_nic_ctx.run(Some(ip), global_ctx_c.get_ipv6()).await {
+                            let err_detail = format!("{e:?}");
                             tracing::error!(
                                 ?current_dhcp_ip,
                                 ?candidate_ipv4_addr,
@@ -919,6 +920,22 @@ impl Instance {
                                 "add ip failed"
                             );
                             global_ctx_c.set_ipv4(None);
+                            global_ctx_c.issue_event(GlobalCtxEvent::TunDeviceError(format!(
+                                "创建虚拟网卡失败: {e}"
+                            )));
+                            let lower = err_detail.to_lowercase();
+                            let is_perm = lower.contains("operation not permitted")
+                                || lower.contains("permission denied")
+                                || lower.contains("access is denied")
+                                || lower.contains("os error 1)")
+                                || lower.contains("os error 5)")
+                                || lower.contains("os error 13)");
+                            if is_perm {
+                                tracing::error!(
+                                    "DHCP virtual NIC creation failed due to insufficient privileges; stopping DHCP retry loop"
+                                );
+                                break;
+                            }
                             continue;
                         }
                         #[cfg(feature = "magic-dns")]

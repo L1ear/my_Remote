@@ -1,5 +1,6 @@
 //! 前端界面局部状态：导航页、设置草稿、悬浮 HUD 状态与输入控制状态
 
+use super::theme::AccentPreset;
 use crate::config::{AppConfig, ScaleMode};
 use egui::{Pos2, Vec2};
 use std::collections::VecDeque;
@@ -9,6 +10,18 @@ use std::time::{Duration, Instant};
 pub enum NavTab {
     Devices,
     Settings,
+}
+
+/// 设置页 6 分类子标签（与 ui_preview.html 一致）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Network,
+    Security,
+    Display,
+    Service,
+    Updates,
+    Appearance,
 }
 
 /// 界面主题偏好：深色 / 浅色 / 跟随系统
@@ -25,6 +38,8 @@ pub enum ThemeMode {
 pub struct UiPrefs {
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub accent: AccentPreset,
 }
 
 impl UiPrefs {
@@ -208,8 +223,11 @@ impl HudState {
 
 pub struct UiLocalState {
     pub tab: NavTab,
+    pub settings_tab: SettingsTab,
     pub draft: SettingsDraft,
     pub manual_ip: String,
+    pub device_search: String,
+    pub focus_search_req: bool,
     pub password_input: String,
     pub show_modal_password: bool,
     pub password_focused_once: bool,
@@ -229,11 +247,11 @@ pub struct UiLocalState {
     pub synced_generation: u64,
     /// 当前缓存的远端自定义光标 GPU 纹理（按 64-bit 内容哈希复用，断开会话时释放）
     pub custom_cursor_tex: Option<(u64, egui::TextureHandle)>,
-    pub request_relaunch_admin: bool,
     pub request_toggle_fullscreen: bool,
     pub request_exit_fullscreen: bool,
-    /// 主题偏好与当前系统是否为深色（跟随系统时使用）
+    /// 主题偏好、强调色与当前系统是否为深色（跟随系统时使用）
     pub theme_mode: ThemeMode,
+    pub accent: AccentPreset,
     pub system_dark: bool,
     /// 自绘标题栏：本帧请求的窗口操作、窗口是否最大化
     pub window_cmd: Option<WindowCmd>,
@@ -242,10 +260,14 @@ pub struct UiLocalState {
 
 impl UiLocalState {
     pub fn new(cfg: &AppConfig) -> Self {
+        let prefs = UiPrefs::load();
         Self {
             tab: NavTab::Devices,
+            settings_tab: SettingsTab::Network,
             draft: SettingsDraft::from_config(cfg),
             manual_ip: String::new(),
+            device_search: String::new(),
+            focus_search_req: false,
             password_input: String::new(),
             show_modal_password: false,
             password_focused_once: false,
@@ -263,10 +285,10 @@ impl UiLocalState {
             was_connected: false,
             synced_generation: 0,
             custom_cursor_tex: None,
-            request_relaunch_admin: false,
             request_toggle_fullscreen: false,
             request_exit_fullscreen: false,
-            theme_mode: UiPrefs::load().theme_mode,
+            theme_mode: prefs.theme_mode,
+            accent: prefs.accent,
             system_dark: true,
             window_cmd: None,
             window_maximized: false,
@@ -285,7 +307,22 @@ impl UiLocalState {
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         if self.theme_mode != mode {
             self.theme_mode = mode;
-            UiPrefs { theme_mode: mode }.save();
+            UiPrefs {
+                theme_mode: self.theme_mode,
+                accent: self.accent,
+            }
+            .save();
+        }
+    }
+
+    pub fn set_accent(&mut self, accent: AccentPreset) {
+        if self.accent != accent {
+            self.accent = accent;
+            UiPrefs {
+                theme_mode: self.theme_mode,
+                accent: self.accent,
+            }
+            .save();
         }
     }
 }

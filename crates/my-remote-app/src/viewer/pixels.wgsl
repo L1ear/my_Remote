@@ -78,7 +78,9 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
     let uv_raw = textureSample(video_uv, linear_sampler, uv).rg;
 
     if !in_bounds {
-        return vec4<f32>(0.045, 0.055, 0.075, 1.0);
+        let bg_srgb = vec3<f32>(9.0 / 255.0, 12.0 / 255.0, 18.0 / 255.0);
+        let bg_out = select(bg_srgb, srgb_to_linear(bg_srgb), vp.surface_is_srgb == 1u);
+        return vec4<f32>(bg_out, 1.0);
     }
 
     // 检查当前像素所属 64×64 瓦片是否已由 4:4:4 无损层覆盖

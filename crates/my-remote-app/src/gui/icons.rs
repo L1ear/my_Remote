@@ -1,14 +1,24 @@
-//! 纯矢量图标（egui::Painter 绘制，24 网格坐标系，约 1.5px 描边）
+//! 高精度抗锯齿矢量图标图集与品牌 Logo 纹理渲染（1:1 严格对齐 ui_preview.html 的 Lucide/平台 SVG）
 //!
-//! 全部图标以几何路径实时绘制，任何平台 / 字体下都清晰锐利，绝不依赖 emoji 或缺字方框。
+//! 实现原理：
+//! - 所有图标在首次挂载到 `egui::Context` 时，在 24×24 坐标系下以 `stroke-width=1.8`、圆头圆角连接（round cap/join）
+//!   及 4×4 超采样距离场/奇偶环绕填充光栅化至高清 Alpha 图集纹理（64×64/格），后续每帧仅需 2 个三角形的 GPU 纹理采样着色；
+//! - 品牌 Logo 直接使用内嵌 `assets/icon_128.rgba` 并预生成 64×64 / 32×32 盒式下采样级联纹理，在 30px 侧栏与 16px 远控顶栏下零锯齿。
 
-use egui::{epaint::Mesh, pos2, Color32, Painter, Pos2, Rect, Rounding, Shape, Stroke, Vec2};
+use egui::{
+    epaint::Mesh, pos2, Color32, ColorImage, Id, Painter, Pos2, Rect, Rounding, Shape,
+    TextureHandle, TextureOptions, Vec2,
+};
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
+
+const LOGO_128_RGBA: &[u8] = include_bytes!("../../assets/icon_128.rgba");
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Icon {
-    Monitor,
+    Monitor = 0,
     Windows,
     Apple,
     Linux,
@@ -45,188 +55,702 @@ pub enum Icon {
     Clock,
     Plus,
     Link,
+    Sliders,
+    Sun,
+    Moon,
+    AutoTheme,
+    Search,
 }
 
-/// 24 网格画笔
-struct Pen<'a> {
-    p: &'a Painter,
-    o: Pos2,
-    s: f32,
-    color: Color32,
-    stroke: Stroke,
+impl Icon {
+    pub const COUNT: usize = 42;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Monitor,
+        Self::Windows,
+        Self::Apple,
+        Self::Linux,
+        Self::Shield,
+        Self::ShieldCheck,
+        Self::Lock,
+        Self::Bolt,
+        Self::Network,
+        Self::Gear,
+        Self::Fullscreen,
+        Self::ExitFullscreen,
+        Self::OneToOne,
+        Self::Fit,
+        Self::Pan,
+        Self::Eye,
+        Self::EyeOff,
+        Self::Keyboard,
+        Self::Mouse,
+        Self::Pin,
+        Self::Grip,
+        Self::Copy,
+        Self::Check,
+        Self::Pulse,
+        Self::Refresh,
+        Self::Power,
+        Self::Close,
+        Self::ChevronDown,
+        Self::ChevronUp,
+        Self::ChevronRight,
+        Self::Globe,
+        Self::Key,
+        Self::Info,
+        Self::Alert,
+        Self::Clock,
+        Self::Plus,
+        Self::Link,
+        Self::Sliders,
+        Self::Sun,
+        Self::Moon,
+        Self::AutoTheme,
+        Self::Search,
+    ];
 }
 
-impl<'a> Pen<'a> {
-    fn new(p: &'a Painter, rect: Rect, color: Color32) -> Self {
-        let size = rect.width().min(rect.height());
-        let o = rect.center() - Vec2::splat(size * 0.5);
-        let s = size / 24.0;
-        let sw = (1.5 * (size / 16.0)).clamp(1.15, 2.2);
-        Self {
-            p,
-            o,
-            s,
-            color,
-            stroke: Stroke::new(sw, color),
-        }
-    }
+const CELL_PX: usize = 64;
+const PAD_PX: usize = 4;
+const INNER_PX: usize = CELL_PX - PAD_PX * 2; // 56px 承载 0..24 坐标，四周各留 4px 防线性采样串色
+const ATLAS_COLS: usize = 8;
+const ATLAS_ROWS: usize = (Icon::COUNT + ATLAS_COLS - 1) / ATLAS_COLS; // 6 行 -> 512×384
 
-    fn pt(&self, x: f32, y: f32) -> Pos2 {
-        self.o + Vec2::new(x, y) * self.s
-    }
-
-    fn pts(&self, v: &[(f32, f32)]) -> Vec<Pos2> {
-        v.iter().map(|&(x, y)| self.pt(x, y)).collect()
-    }
-
-    fn line(&self, v: &[(f32, f32)]) {
-        if v.len() == 2 {
-            self.p
-                .line_segment([self.pt(v[0].0, v[0].1), self.pt(v[1].0, v[1].1)], self.stroke);
-        } else {
-            self.p.add(Shape::line(self.pts(v), self.stroke));
-        }
-    }
-
-    fn closed(&self, v: &[(f32, f32)]) {
-        self.p.add(Shape::closed_line(self.pts(v), self.stroke));
-    }
-
-    fn fill(&self, v: &[(f32, f32)]) {
-        self.p
-            .add(Shape::convex_polygon(self.pts(v), self.color, Stroke::NONE));
-    }
-
-    fn fill_color(&self, v: &[(f32, f32)], c: Color32) {
-        self.p.add(Shape::convex_polygon(self.pts(v), c, Stroke::NONE));
-    }
-
-    fn circle(&self, x: f32, y: f32, r: f32) {
-        self.p.circle_stroke(self.pt(x, y), r * self.s, self.stroke);
-    }
-
-    fn dot(&self, x: f32, y: f32, r: f32) {
-        self.p.circle_filled(self.pt(x, y), r * self.s, self.color);
-    }
-
-    fn rrect(&self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) {
-        self.p.rect_stroke(
-            Rect::from_min_max(self.pt(x0, y0), self.pt(x1, y1)),
-            Rounding::same(r * self.s),
-            self.stroke,
-        );
-    }
-
-    fn rrect_fill(&self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: Color32) {
-        self.p.rect_filled(
-            Rect::from_min_max(self.pt(x0, y0), self.pt(x1, y1)),
-            Rounding::same(r * self.s),
-            c,
-        );
-    }
-
-    /// 角度制圆弧（0° 指向正右，顺时针为正，因屏幕 y 轴向下）
-    fn arc(&self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
-        let n = (((a1 - a0).abs() / 12.0).ceil() as usize).max(4);
-        let pts: Vec<Pos2> = (0..=n)
-            .map(|i| {
-                let a = (a0 + (a1 - a0) * i as f32 / n as f32).to_radians();
-                self.pt(cx + r * a.cos(), cy + r * a.sin())
-            })
-            .collect();
-        self.p.add(Shape::line(pts, self.stroke));
-    }
-
-    fn ellipse_pts(&self, cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<(f32, f32)> {
-        (0..32)
-            .map(|i| {
-                let a = i as f32 / 32.0 * TAU;
-                (cx + rx * a.cos(), cy + ry * a.sin())
-            })
-            .collect()
-    }
+#[derive(Clone)]
+struct GuiTextures {
+    atlas: TextureHandle,
+    logo_128: TextureHandle,
+    logo_64: TextureHandle,
+    logo_32: TextureHandle,
 }
 
-/// 在 `rect`（取内切正方形）内绘制图标
-pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
-    let g = Pen::new(p, rect, color);
-    match icon {
-        Icon::Monitor => {
-            g.rrect(2.5, 3.5, 21.5, 16.5, 2.2);
-            g.line(&[(12.0, 16.5), (12.0, 20.0)]);
-            g.line(&[(7.5, 20.5), (16.5, 20.5)]);
-        }
-        Icon::Windows => {
-            let r = 0.8;
-            g.rrect_fill(3.0, 3.0, 11.2, 11.2, r, color);
-            g.rrect_fill(12.8, 3.0, 21.0, 11.2, r, color);
-            g.rrect_fill(3.0, 12.8, 11.2, 21.0, r, color);
-            g.rrect_fill(12.8, 12.8, 21.0, 21.0, r, color);
-        }
-        Icon::Apple => {
-            // 由两侧圆 + 下部椭圆拼合成苹果轮廓，再叠加叶片
-            g.p.circle_filled(g.pt(8.9, 13.0), 5.4 * g.s, color);
-            g.p.circle_filled(g.pt(15.1, 13.0), 5.4 * g.s, color);
-            g.fill(&g.ellipse_pts(12.0, 16.0, 6.6, 5.6));
-            g.fill(&[(10.4, 18.0), (13.6, 18.0), (14.2, 21.4), (9.8, 21.4)]);
-            // 叶片（倾斜椭圆）
-            let leaf: Vec<(f32, f32)> = (0..20)
-                .map(|i| {
-                    let a = i as f32 / 20.0 * TAU;
-                    let (x, y) = (1.0 * a.cos(), 2.6 * a.sin());
-                    let rot = 0.65_f32;
-                    (
-                        13.6 + x * rot.cos() - y * rot.sin(),
-                        4.6 + x * rot.sin() + y * rot.cos(),
-                    )
-                })
-                .collect();
-            g.fill(&leaf);
-        }
-        Icon::Linux => {
-            // 极简企鹅：实心头部 + 描边身体 + 腹部 + 双脚
-            g.p.circle_filled(g.pt(12.0, 6.8), 4.3 * g.s, color);
-            let body = g.ellipse_pts(12.0, 15.4, 6.2, 6.4);
-            g.fill_color(&body, color.gamma_multiply(0.28));
-            g.closed(&body);
-            g.fill(&g.ellipse_pts(8.4, 21.3, 2.7, 1.3));
-            g.fill(&g.ellipse_pts(15.6, 21.3, 2.7, 1.3));
-        }
-        Icon::Shield | Icon::ShieldCheck => {
-            g.closed(&[
-                (12.0, 2.5),
-                (19.8, 5.4),
-                (19.8, 11.0),
-                (18.9, 14.6),
-                (16.3, 18.0),
-                (12.0, 21.5),
-                (7.7, 18.0),
-                (5.1, 14.6),
-                (4.2, 11.0),
-                (4.2, 5.4),
-            ]);
-            if icon == Icon::ShieldCheck {
-                g.line(&[(8.6, 12.0), (11.0, 14.4), (15.6, 9.6)]);
+fn downsample_2x(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let nw = w / 2;
+    let nh = h / 2;
+    let mut out = vec![0u8; nw * nh * 4];
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut acc = [0u32; 4];
+            let mut alpha_sum = 0u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let i = ((y * 2 + dy) * w + (x * 2 + dx)) * 4;
+                    let a = src[i + 3] as u32;
+                    acc[0] += src[i] as u32 * a;
+                    acc[1] += src[i + 1] as u32 * a;
+                    acc[2] += src[i + 2] as u32 * a;
+                    acc[3] += a;
+                    alpha_sum += a;
+                }
+            }
+            let o = (y * nw + x) * 4;
+            if alpha_sum > 0 {
+                out[o] = ((acc[0] + alpha_sum / 2) / alpha_sum).min(255) as u8;
+                out[o + 1] = ((acc[1] + alpha_sum / 2) / alpha_sum).min(255) as u8;
+                out[o + 2] = ((acc[2] + alpha_sum / 2) / alpha_sum).min(255) as u8;
+                out[o + 3] = ((acc[3] + 2) / 4).min(255) as u8;
             }
         }
-        Icon::Lock => {
-            g.rrect(4.5, 10.5, 19.5, 21.0, 2.4);
-            g.line(&[(8.0, 10.5), (8.0, 7.5)]);
-            g.line(&[(16.0, 10.5), (16.0, 7.5)]);
-            g.arc(12.0, 7.5, 4.0, 180.0, 360.0);
-            g.dot(12.0, 15.6, 1.5);
+    }
+    out
+}
+
+fn ensure_textures(ctx: &egui::Context) -> GuiTextures {
+    let cache_id = Id::new("lucidesk_gui_textures_v2");
+    if let Some(t) = ctx.data(|d| d.get_temp::<Arc<GuiTextures>>(cache_id)) {
+        return (*t).clone();
+    }
+
+    let atlas_img = build_icon_atlas();
+    let atlas = ctx.load_texture("lucidesk_icon_atlas", atlas_img, TextureOptions::LINEAR);
+
+    let rgba_64 = downsample_2x(LOGO_128_RGBA, 128, 128);
+    let rgba_32 = downsample_2x(&rgba_64, 64, 64);
+
+    let logo_128 = ctx.load_texture(
+        "lucidesk_logo_128",
+        ColorImage::from_rgba_unmultiplied([128, 128], LOGO_128_RGBA),
+        TextureOptions::LINEAR,
+    );
+    let logo_64 = ctx.load_texture(
+        "lucidesk_logo_64",
+        ColorImage::from_rgba_unmultiplied([64, 64], &rgba_64),
+        TextureOptions::LINEAR,
+    );
+    let logo_32 = ctx.load_texture(
+        "lucidesk_logo_32",
+        ColorImage::from_rgba_unmultiplied([32, 32], &rgba_32),
+        TextureOptions::LINEAR,
+    );
+
+    let bundle = Arc::new(GuiTextures {
+        atlas,
+        logo_128,
+        logo_64,
+        logo_32,
+    });
+    ctx.data_mut(|d| d.insert_temp(cache_id, bundle.clone()));
+    (*bundle).clone()
+}
+
+// ───────────────────── 24×24 矢量几何超采样光栅器 ─────────────────────
+
+enum Prim {
+    /// 圆头圆角连接描边折线（closed=true 时首尾闭合）
+    StrokePoly {
+        pts: Vec<(f32, f32)>,
+        closed: bool,
+        hw: f32,
+    },
+    /// 描边圆
+    StrokeCircle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        hw: f32,
+    },
+    /// 实心圆点
+    FillCircle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+    },
+    /// 奇偶环绕填充多边形（支持任意凹多边形与孔洞轮廓）
+    FillPoly {
+        rings: Vec<Vec<(f32, f32)>>,
+    },
+}
+
+#[derive(Default)]
+struct Canvas24 {
+    prims: Vec<Prim>,
+}
+
+const HW_DEFAULT: f32 = 0.92; // stroke-width = 1.84 in 24×24 viewBox (matches ui_preview.html 1.8)
+
+impl Canvas24 {
+    fn line(&mut self, pts: &[(f32, f32)]) {
+        self.prims.push(Prim::StrokePoly {
+            pts: pts.to_vec(),
+            closed: false,
+            hw: HW_DEFAULT,
+        });
+    }
+
+    fn line_w(&mut self, pts: &[(f32, f32)], stroke_w: f32) {
+        self.prims.push(Prim::StrokePoly {
+            pts: pts.to_vec(),
+            closed: false,
+            hw: stroke_w * 0.5,
+        });
+    }
+
+    fn closed(&mut self, pts: &[(f32, f32)]) {
+        self.prims.push(Prim::StrokePoly {
+            pts: pts.to_vec(),
+            closed: true,
+            hw: HW_DEFAULT,
+        });
+    }
+
+    fn circle(&mut self, cx: f32, cy: f32, r: f32) {
+        self.prims.push(Prim::StrokeCircle {
+            cx,
+            cy,
+            r,
+            hw: HW_DEFAULT,
+        });
+    }
+
+    fn dot(&mut self, cx: f32, cy: f32, r: f32) {
+        self.prims.push(Prim::FillCircle { cx, cy, r });
+    }
+
+    fn arc(&mut self, cx: f32, cy: f32, r: f32, deg0: f32, deg1: f32) {
+        let steps = (((deg1 - deg0).abs() / 6.0).ceil() as usize).max(6);
+        let pts: Vec<(f32, f32)> = (0..=steps)
+            .map(|i| {
+                let a = (deg0 + (deg1 - deg0) * (i as f32 / steps as f32)).to_radians();
+                (cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect();
+        self.line(&pts);
+    }
+
+    fn rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        let r = r.min(w * 0.5).min(h * 0.5);
+        let corners = [
+            (x + w - r, y + r, -PI * 0.5),
+            (x + w - r, y + h - r, 0.0),
+            (x + r, y + h - r, PI * 0.5),
+            (x + r, y + r, PI),
+        ];
+        let mut pts = Vec::with_capacity(36);
+        for (cx, cy, start) in corners {
+            if r <= 0.01 {
+                pts.push((cx, cy));
+            } else {
+                for i in 0..=6 {
+                    let a = start + (PI * 0.5) * (i as f32 / 6.0);
+                    pts.push((cx + r * a.cos(), cy + r * a.sin()));
+                }
+            }
+        }
+        self.closed(&pts);
+    }
+
+    fn fill_poly(&mut self, ring: Vec<(f32, f32)>) {
+        self.prims.push(Prim::FillPoly { rings: vec![ring] });
+    }
+
+    fn fill_rings(&mut self, rings: Vec<Vec<(f32, f32)>>) {
+        self.prims.push(Prim::FillPoly { rings });
+    }
+}
+
+fn cubic(
+    out: &mut Vec<(f32, f32)>,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    steps: usize,
+) {
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let u = 1.0 - t;
+        let x = u * u * u * p0.0
+            + 3.0 * u * u * t * p1.0
+            + 3.0 * u * t * t * p2.0
+            + t * t * t * p3.0;
+        let y = u * u * u * p0.1
+            + 3.0 * u * u * t * p1.1
+            + 3.0 * u * t * t * p2.1
+            + t * t * t * p3.1;
+        out.push((x, y));
+    }
+}
+
+fn dist_sq_seg(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let vx = b.0 - a.0;
+    let vy = b.1 - a.1;
+    let wx = px - a.0;
+    let wy = py - a.1;
+    let len_sq = vx * vx + vy * vy;
+    let t = if len_sq > 1e-8 {
+        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - (a.0 + t * vx);
+    let dy = py - (a.1 + t * vy);
+    dx * dx + dy * dy
+}
+
+fn point_in_even_odd(px: f32, py: f32, rings: &[Vec<(f32, f32)>]) -> bool {
+    let mut inside = false;
+    for ring in rings {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = ring[i];
+            let (xj, yj) = ring[j];
+            if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+                inside = !inside;
+            }
+            j = i;
+        }
+    }
+    inside
+}
+
+fn hit_canvas(c: &Canvas24, x: f32, y: f32) -> bool {
+    for prim in &c.prims {
+        match prim {
+            Prim::StrokePoly { pts, closed, hw } => {
+                let hw_sq = hw * hw;
+                if pts.len() == 1 {
+                    let dx = x - pts[0].0;
+                    let dy = y - pts[0].1;
+                    if dx * dx + dy * dy <= hw_sq {
+                        return true;
+                    }
+                } else if pts.len() >= 2 {
+                    for seg in pts.windows(2) {
+                        if dist_sq_seg(x, y, seg[0], seg[1]) <= hw_sq {
+                            return true;
+                        }
+                    }
+                    if *closed {
+                        if dist_sq_seg(x, y, *pts.last().unwrap(), pts[0]) <= hw_sq {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Prim::StrokeCircle { cx, cy, r, hw } => {
+                let d = ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt();
+                if (d - r).abs() <= *hw {
+                    return true;
+                }
+            }
+            Prim::FillCircle { cx, cy, r } => {
+                if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r {
+                    return true;
+                }
+            }
+            Prim::FillPoly { rings } => {
+                if point_in_even_odd(x, y, rings) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn build_icon_canvas(icon: Icon) -> Canvas24 {
+    let mut c = Canvas24::default();
+    match icon {
+        Icon::Monitor => {
+            // <rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>
+            c.rrect(2.0, 3.0, 20.0, 14.0, 2.0);
+            c.line(&[(8.0, 21.0), (16.0, 21.0)]);
+            c.line(&[(12.0, 17.0), (12.0, 21.0)]);
+        }
+        Icon::Sliders => {
+            // <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>
+            c.line(&[(4.0, 21.0), (4.0, 14.0)]);
+            c.line(&[(4.0, 10.0), (4.0, 3.0)]);
+            c.line(&[(12.0, 21.0), (12.0, 12.0)]);
+            c.line(&[(12.0, 8.0), (12.0, 3.0)]);
+            c.line(&[(20.0, 21.0), (20.0, 16.0)]);
+            c.line(&[(20.0, 12.0), (20.0, 3.0)]);
+            c.line(&[(1.5, 14.0), (6.5, 14.0)]);
+            c.line(&[(9.5, 8.0), (14.5, 8.0)]);
+            c.line(&[(17.5, 16.0), (22.5, 16.0)]);
+        }
+        Icon::Link => {
+            // Exact Lucide link: two interlocking tilted U-hooks
+            // Hook 1: M10 13 a5 5 0 0 0 7.54.54 l3-3 a5 5 0 0 0-7.07-7.07 l-1.72 1.71
+            let mut h1 = Vec::new();
+            // Center of top-right arc is (17, 7), radius 5, from -135 deg to +45 deg
+            let s1 = (-135.0_f32).to_radians();
+            h1.push((17.0 + 5.0 * s1.cos() - 1.72, 7.0 + 5.0 * s1.sin() + 1.72));
+            for i in 0..=12 {
+                let a = (-135.0 + 180.0 * (i as f32 / 12.0)).to_radians();
+                h1.push((17.0 + 5.0 * a.cos(), 7.0 + 5.0 * a.sin()));
+            }
+            // Straight segment (-3, +3) to center (14, 10) arc from +45 deg to +140 deg
+            for i in 0..=8 {
+                let a = (45.0 + 98.0 * (i as f32 / 8.0)).to_radians();
+                h1.push((14.0 + 5.0 * a.cos(), 10.0 + 5.0 * a.sin()));
+            }
+            c.line(&h1);
+
+            let mut h2 = Vec::new();
+            for p in &h1 {
+                h2.push((24.0 - p.0, 24.0 - p.1));
+            }
+            c.line(&h2);
         }
         Icon::Bolt => {
-            g.fill(&[(13.0, 2.0), (4.0, 14.0), (11.0, 14.0), (13.0, 10.0)]);
-            g.fill(&[(11.0, 14.0), (10.0, 22.0), (20.0, 10.0), (13.0, 10.0)]);
+            // <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>
+            c.closed(&[
+                (13.0, 2.0),
+                (3.0, 14.0),
+                (12.0, 14.0),
+                (11.0, 22.0),
+                (21.0, 10.0),
+                (12.0, 10.0),
+            ]);
+        }
+        Icon::Eye | Icon::EyeOff => {
+            // <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>
+            let mut ring = vec![(2.0, 12.0)];
+            cubic(&mut ring, (2.0, 12.0), (5.5, 5.0), (18.5, 5.0), (22.0, 12.0), 18);
+            cubic(&mut ring, (22.0, 12.0), (18.5, 19.0), (5.5, 19.0), (2.0, 12.0), 18);
+            c.closed(&ring);
+            c.circle(12.0, 12.0, 3.0);
+            if icon == Icon::EyeOff {
+                c.line(&[(3.0, 3.0), (21.0, 21.0)]);
+            }
+        }
+        Icon::Copy => {
+            // <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            c.rrect(9.0, 9.0, 13.0, 13.0, 2.0);
+            let mut back = vec![(5.0, 15.0), (4.0, 15.0)];
+            for i in 1..=5 {
+                let a = PI * 0.5 + (PI * 0.5) * (i as f32 / 5.0);
+                back.push((4.0 + 2.0 * a.cos(), 13.0 + 2.0 * a.sin()));
+            }
+            back.push((2.0, 4.0));
+            for i in 1..=5 {
+                let a = PI + (PI * 0.5) * (i as f32 / 5.0);
+                back.push((4.0 + 2.0 * a.cos(), 4.0 + 2.0 * a.sin()));
+            }
+            back.push((13.0, 2.0));
+            for i in 1..=5 {
+                let a = -PI * 0.5 + (PI * 0.5) * (i as f32 / 5.0);
+                back.push((13.0 + 2.0 * a.cos(), 4.0 + 2.0 * a.sin()));
+            }
+            back.push((15.0, 5.0));
+            c.line(&back);
+        }
+        Icon::Pulse => {
+            // <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
+            c.line(&[
+                (22.0, 12.0),
+                (18.0, 12.0),
+                (15.0, 21.0),
+                (9.0, 3.0),
+                (6.0, 12.0),
+                (2.0, 12.0),
+            ]);
+        }
+        Icon::Shield | Icon::ShieldCheck => {
+            // <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            let mut s = vec![(12.0, 22.0)];
+            cubic(&mut s, (12.0, 22.0), (16.0, 20.0), (20.0, 16.5), (20.0, 12.0), 14);
+            s.push((20.0, 5.0));
+            s.push((12.0, 2.0));
+            s.push((4.0, 5.0));
+            s.push((4.0, 12.0));
+            cubic(&mut s, (4.0, 12.0), (4.0, 16.5), (8.0, 20.0), (12.0, 22.0), 14);
+            c.closed(&s);
+            if icon == Icon::ShieldCheck {
+                c.line(&[(9.0, 12.0), (11.0, 14.0), (15.0, 10.0)]);
+            }
         }
         Icon::Network => {
-            g.line(&[(12.0, 7.5), (6.4, 16.3)]);
-            g.line(&[(12.0, 7.5), (17.6, 16.3)]);
-            g.line(&[(7.8, 18.5), (16.2, 18.5)]);
-            g.circle(12.0, 5.2, 2.6);
-            g.circle(5.2, 18.5, 2.6);
-            g.circle(18.8, 18.5, 2.6);
+            // <rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3M12 12V8"/>
+            c.rrect(16.0, 16.0, 6.0, 6.0, 1.0);
+            c.rrect(2.0, 16.0, 6.0, 6.0, 1.0);
+            c.rrect(9.0, 2.0, 6.0, 6.0, 1.0);
+            c.line(&[
+                (5.0, 16.0),
+                (5.0, 13.0),
+                (6.0, 12.0),
+                (18.0, 12.0),
+                (19.0, 13.0),
+                (19.0, 16.0),
+            ]);
+            c.line(&[(12.0, 12.0), (12.0, 8.0)]);
+        }
+        Icon::Globe => {
+            // <circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10..."/>
+            c.circle(12.0, 12.0, 10.0);
+            c.line(&[(2.0, 12.0), (22.0, 12.0)]);
+            let mut m1 = vec![(12.0, 2.0)];
+            cubic(&mut m1, (12.0, 2.0), (17.2, 6.8), (17.2, 17.2), (12.0, 22.0), 16);
+            cubic(&mut m1, (12.0, 22.0), (6.8, 17.2), (6.8, 6.8), (12.0, 2.0), 16);
+            c.closed(&m1);
+        }
+        Icon::Key => {
+            // <circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/>
+            c.circle(7.5, 15.5, 5.5);
+            c.line(&[(21.0, 2.0), (11.4, 11.6)]);
+            c.line(&[(15.5, 7.5), (18.5, 10.5), (22.0, 7.0), (19.0, 4.0)]);
+        }
+        Icon::Power => {
+            // <path d="M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10"/>
+            c.arc(12.0, 13.0, 9.0, -45.0, 225.0);
+            c.line(&[(12.0, 2.0), (12.0, 12.0)]);
+        }
+        Icon::Check => {
+            // <path d="M20 6 9 17l-5-5"/>
+            c.line(&[(20.0, 6.0), (9.0, 17.0), (4.0, 12.0)]);
+        }
+        Icon::Close => {
+            // <path d="M18 6 6 18M6 6l12 12"/>
+            c.line(&[(18.0, 6.0), (6.0, 18.0)]);
+            c.line(&[(6.0, 6.0), (18.0, 18.0)]);
+        }
+        Icon::Sun => {
+            // <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2..."/>
+            c.circle(12.0, 12.0, 4.0);
+            for i in 0..8 {
+                let a = (i as f32) * (TAU / 8.0);
+                let (cs, sn) = (a.cos(), a.sin());
+                c.line(&[
+                    (12.0 + 7.2 * cs, 12.0 + 7.2 * sn),
+                    (12.0 + 9.8 * cs, 12.0 + 9.8 * sn),
+                ]);
+            }
+        }
+        Icon::Moon => {
+            // Exact W3C SVG path: <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/>
+            // 1) Inner concave arc from (12,3) to (21,12): chord midpoint (16.5, 7.5), r = 4.5*sqrt(2), angle 225° -> 45°
+            let mut pts = Vec::with_capacity(42);
+            let r_in = 4.5 * std::f32::consts::SQRT_2;
+            for i in 0..=18 {
+                let deg = 225.0 - 180.0 * (i as f32 / 18.0);
+                let a = deg.to_radians();
+                pts.push((16.5 + r_in * a.cos(), 7.5 + r_in * a.sin()));
+            }
+            // 2) Outer convex arc from (21,12) back to (12,3): center (12, 12), r = 9, angle 0° -> 270°
+            for i in 1..22 {
+                let deg = 270.0 * (i as f32 / 22.0);
+                let a = deg.to_radians();
+                pts.push((12.0 + 9.0 * a.cos(), 12.0 + 9.0 * a.sin()));
+            }
+            c.closed(&pts);
+        }
+        Icon::AutoTheme => {
+            // <circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>
+            c.circle(12.0, 12.0, 9.0);
+            c.line(&[(12.0, 3.0), (12.0, 21.0)]);
+            let mut half = vec![(12.0, 3.0)];
+            for i in 0..=20 {
+                let a = -PI * 0.5 + PI * (i as f32 / 20.0);
+                half.push((12.0 + 9.0 * a.cos(), 12.0 + 9.0 * a.sin()));
+            }
+            half.push((12.0, 21.0));
+            c.fill_poly(half);
+        }
+        Icon::Search => {
+            // <circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>
+            c.circle(11.0, 11.0, 7.0);
+            c.line(&[(21.0, 21.0), (16.2, 16.2)]);
+        }
+        Icon::Plus => {
+            c.line(&[(12.0, 5.0), (12.0, 19.0)]);
+            c.line(&[(5.0, 12.0), (19.0, 12.0)]);
+        }
+        Icon::Fit | Icon::Fullscreen => {
+            // <path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/>
+            c.line(&[(8.0, 3.0), (4.5, 3.0), (3.0, 4.5), (3.0, 8.0)]);
+            c.line(&[(21.0, 8.0), (21.0, 4.5), (19.5, 3.0), (16.0, 3.0)]);
+            c.line(&[(3.0, 16.0), (3.0, 19.5), (4.5, 21.0), (8.0, 21.0)]);
+            c.line(&[(16.0, 21.0), (19.5, 21.0), (21.0, 19.5), (21.0, 16.0)]);
+        }
+        Icon::ExitFullscreen => {
+            c.line(&[(8.5, 3.0), (8.5, 8.5), (3.0, 8.5)]);
+            c.line(&[(21.0, 8.5), (15.5, 8.5), (15.5, 3.0)]);
+            c.line(&[(15.5, 21.0), (15.5, 15.5), (21.0, 15.5)]);
+            c.line(&[(3.0, 15.5), (8.5, 15.5), (8.5, 21.0)]);
+        }
+        Icon::OneToOne => {
+            c.rrect(2.5, 4.5, 19.0, 15.0, 2.4);
+            c.line_w(&[(7.0, 10.0), (8.6, 8.8), (8.6, 15.2)], 1.6);
+            c.dot(12.0, 10.3, 1.0);
+            c.dot(12.0, 13.8, 1.0);
+            c.line_w(&[(14.6, 10.0), (16.2, 8.8), (16.2, 15.2)], 1.6);
+        }
+        Icon::Pan => {
+            c.line(&[(12.0, 2.5), (12.0, 21.5)]);
+            c.line(&[(2.5, 12.0), (21.5, 12.0)]);
+            c.line(&[(9.0, 5.5), (12.0, 2.5), (15.0, 5.5)]);
+            c.line(&[(9.0, 18.5), (12.0, 21.5), (15.0, 18.5)]);
+            c.line(&[(5.5, 9.0), (2.5, 12.0), (5.5, 15.0)]);
+            c.line(&[(18.5, 9.0), (21.5, 12.0), (18.5, 15.0)]);
+        }
+        Icon::Mouse => {
+            // <path d="m4 4 7 17 2.5-7.5L21 11z"/>
+            c.closed(&[(4.0, 4.0), (11.0, 21.0), (13.5, 13.5), (21.0, 11.0)]);
+        }
+        Icon::Keyboard => {
+            // <rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>
+            c.rrect(2.0, 6.0, 20.0, 12.0, 2.0);
+            for x in [6.0, 10.0, 14.0, 18.0] {
+                c.dot(x, 10.0, 1.05);
+            }
+            c.line(&[(7.0, 14.0), (17.0, 14.0)]);
+        }
+        Icon::Lock => {
+            // <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+            c.rrect(4.0, 11.0, 16.0, 10.0, 2.0);
+            c.line(&[(8.0, 11.0), (8.0, 7.0)]);
+            c.arc(12.0, 7.0, 4.0, 180.0, 360.0);
+            c.line(&[(16.0, 7.0), (16.0, 11.0)]);
+        }
+        Icon::Pin => {
+            // <path d="M12 17v5M8 3h8l-1 7 3 4H6l3-4z"/>
+            c.line(&[(12.0, 14.0), (12.0, 21.5)]);
+            c.closed(&[
+                (8.0, 3.0),
+                (16.0, 3.0),
+                (15.0, 10.0),
+                (18.0, 14.0),
+                (6.0, 14.0),
+                (9.0, 10.0),
+            ]);
+        }
+        Icon::Grip => {
+            // <circle cx="9" cy="6" r="1"/>... (radius 1.45 filled for crispness at 14px)
+            for y in [6.0, 12.0, 18.0] {
+                c.dot(9.0, y, 1.45);
+                c.dot(15.0, y, 1.45);
+            }
+        }
+        Icon::ChevronDown => c.line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
+        Icon::ChevronUp => c.line(&[(18.0, 15.0), (12.0, 9.0), (6.0, 15.0)]),
+        Icon::ChevronRight => c.line(&[(9.0, 18.0), (15.0, 12.0), (9.0, 6.0)]),
+        Icon::Windows => {
+            // Exact P.win from ui_preview.html:
+            // M3 5.5 10.5 4.5v7H3z M12 4.3 21 3v8.5h-9z M3 12.5h7.5v7L3 18.5z M12 12.5h9V21l-9-1.3z
+            c.fill_rings(vec![
+                vec![(3.0, 5.5), (10.5, 4.5), (10.5, 11.4), (3.0, 11.4)],
+                vec![(12.1, 4.3), (21.0, 3.0), (21.0, 11.4), (12.1, 11.4)],
+                vec![(3.0, 12.6), (10.5, 12.6), (10.5, 19.5), (3.0, 18.5)],
+                vec![(12.1, 12.6), (21.0, 12.6), (21.0, 21.0), (12.1, 19.7)],
+            ]);
+        }
+        Icon::Apple => {
+            // Exact P.apple from ui_preview.html!
+            let mut body = vec![(16.4, 12.6)];
+            cubic(&mut body, (16.4, 12.6), (16.4, 10.3), (18.3, 9.2), (18.4, 9.1), 10);
+            cubic(&mut body, (18.4, 9.1), (17.3, 7.5), (15.6, 7.3), (15.0, 7.3), 10);
+            cubic(&mut body, (15.0, 7.3), (13.6, 7.2), (12.2, 8.2), (11.5, 8.2), 10);
+            cubic(&mut body, (11.5, 8.2), (10.8, 8.2), (9.7, 7.3), (8.5, 7.4), 10);
+            cubic(&mut body, (8.5, 7.4), (6.9, 7.4), (5.5, 8.3), (4.7, 9.7), 10);
+            cubic(&mut body, (4.7, 9.7), (3.1, 12.5), (4.3, 16.6), (5.8, 18.8), 14);
+            cubic(&mut body, (5.8, 18.8), (6.6, 19.9), (7.5, 21.1), (8.6, 21.0), 10);
+            cubic(&mut body, (8.6, 21.0), (9.7, 21.0), (10.2, 20.3), (11.5, 20.3), 10);
+            cubic(&mut body, (11.5, 20.3), (12.8, 20.3), (13.2, 21.0), (14.4, 21.0), 10);
+            cubic(&mut body, (14.4, 21.0), (15.6, 21.0), (16.4, 19.9), (17.1, 18.8), 10);
+            cubic(&mut body, (17.1, 18.8), (18.0, 17.6), (18.3, 16.4), (18.3, 16.3), 10);
+            cubic(&mut body, (18.3, 16.3), (18.2, 16.3), (16.4, 15.4), (16.4, 12.6), 12);
+
+            let mut leaf = vec![(14.2, 5.8)];
+            cubic(&mut leaf, (14.2, 5.8), (14.8, 5.0), (15.2, 4.0), (15.1, 3.0), 10);
+            cubic(&mut leaf, (15.1, 3.0), (14.2, 3.0), (13.1, 3.6), (12.5, 4.4), 10);
+            cubic(&mut leaf, (12.5, 4.4), (11.9, 5.1), (11.4, 6.1), (11.6, 7.1), 10);
+            cubic(&mut leaf, (11.6, 7.1), (12.6, 7.2), (13.6, 6.6), (14.2, 5.8), 10);
+
+            c.fill_rings(vec![body, leaf]);
+        }
+        Icon::Linux => {
+            // Exact P.linux from ui_preview.html: <path d="m4 17 6-6-6-6M12 19h8"/>
+            c.line(&[(4.0, 17.0), (10.0, 11.0), (4.0, 5.0)]);
+            c.line(&[(12.0, 19.0), (20.0, 19.0)]);
+        }
+        Icon::Alert => {
+            // <circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>
+            c.circle(12.0, 12.0, 10.0);
+            c.line(&[(12.0, 8.0), (12.0, 12.2)]);
+            c.dot(12.0, 16.0, 1.1);
+        }
+        Icon::Info => {
+            c.circle(12.0, 12.0, 10.0);
+            c.line(&[(12.0, 11.5), (12.0, 16.5)]);
+            c.dot(12.0, 8.0, 1.1);
+        }
+        Icon::Clock => {
+            c.circle(12.0, 12.0, 10.0);
+            c.line(&[(12.0, 6.5), (12.0, 12.0), (15.8, 14.2)]);
+        }
+        Icon::Refresh => {
+            // <path d="M3 12a9 9 0 0 1 15-6.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16M3 21v-5h5"/>
+            c.arc(12.0, 12.0, 9.0, 180.0, 318.0);
+            c.line(&[(18.7, 6.0), (21.0, 8.0)]);
+            c.line(&[(21.0, 3.0), (21.0, 8.0), (16.0, 8.0)]);
+            c.arc(12.0, 12.0, 9.0, 0.0, 138.0);
+            c.line(&[(5.3, 18.0), (3.0, 16.0)]);
+            c.line(&[(3.0, 21.0), (3.0, 16.0), (8.0, 16.0)]);
         }
         Icon::Gear => {
             let teeth = 8;
@@ -234,267 +758,144 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             for i in 0..teeth {
                 let base = i as f32 / teeth as f32 * TAU;
                 let step = TAU / teeth as f32;
-                for (da, r) in [
-                    (-0.17, 9.6),
-                    (0.17, 9.6),
-                    (0.30, 7.3),
-                    (step - 0.30, 7.3),
-                ] {
+                for (da, r) in [(-0.17, 9.6), (0.17, 9.6), (0.30, 7.3), (step - 0.30, 7.3)] {
                     let a = base + da;
                     v.push((12.0 + r * a.cos(), 12.0 + r * a.sin()));
                 }
             }
-            g.closed(&v);
-            g.circle(12.0, 12.0, 3.0);
+            c.closed(&v);
+            c.circle(12.0, 12.0, 3.0);
         }
-        Icon::Fullscreen => {
-            g.line(&[(3.0, 8.5), (3.0, 3.0), (8.5, 3.0)]);
-            g.line(&[(15.5, 3.0), (21.0, 3.0), (21.0, 8.5)]);
-            g.line(&[(21.0, 15.5), (21.0, 21.0), (15.5, 21.0)]);
-            g.line(&[(8.5, 21.0), (3.0, 21.0), (3.0, 15.5)]);
-        }
-        Icon::ExitFullscreen => {
-            g.line(&[(8.5, 3.0), (8.5, 8.5), (3.0, 8.5)]);
-            g.line(&[(21.0, 8.5), (15.5, 8.5), (15.5, 3.0)]);
-            g.line(&[(15.5, 21.0), (15.5, 15.5), (21.0, 15.5)]);
-            g.line(&[(3.0, 15.5), (8.5, 15.5), (8.5, 21.0)]);
-        }
-        Icon::OneToOne => {
-            g.rrect(2.5, 4.5, 21.5, 19.5, 2.6);
-            g.line(&[(7.0, 10.0), (8.8, 8.8), (8.8, 15.4)]);
-            g.dot(12.0, 10.6, 1.15);
-            g.dot(12.0, 14.0, 1.15);
-            g.line(&[(14.6, 10.0), (16.4, 8.8), (16.4, 15.4)]);
-        }
-        Icon::Fit => {
-            g.rrect(2.5, 4.5, 21.5, 19.5, 2.6);
-            g.rrect_fill(7.0, 8.8, 17.0, 15.2, 1.2, color.gamma_multiply(0.45));
-            g.line(&[(5.5, 9.5), (5.5, 7.5), (7.5, 7.5)]);
-            g.line(&[(16.5, 16.5), (18.5, 16.5), (18.5, 14.5)]);
-        }
-        Icon::Pan => {
-            g.line(&[(12.0, 2.5), (12.0, 21.5)]);
-            g.line(&[(2.5, 12.0), (21.5, 12.0)]);
-            g.line(&[(9.0, 5.5), (12.0, 2.5), (15.0, 5.5)]);
-            g.line(&[(9.0, 18.5), (12.0, 21.5), (15.0, 18.5)]);
-            g.line(&[(5.5, 9.0), (2.5, 12.0), (5.5, 15.0)]);
-            g.line(&[(18.5, 9.0), (21.5, 12.0), (18.5, 15.0)]);
-        }
-        Icon::Eye | Icon::EyeOff => {
-            let mut v = Vec::new();
-            for i in 0..=16 {
-                let t = i as f32 / 16.0;
-                v.push((2.0 + 20.0 * t, 12.0 - 7.0 * (PI * t).sin()));
-            }
-            for i in (1..16).rev() {
-                let t = i as f32 / 16.0;
-                v.push((2.0 + 20.0 * t, 12.0 + 7.0 * (PI * t).sin()));
-            }
-            g.closed(&v);
-            g.circle(12.0, 12.0, 3.1);
-            if icon == Icon::EyeOff {
-                g.line(&[(3.5, 3.5), (20.5, 20.5)]);
+    }
+    c
+}
+
+fn build_icon_atlas() -> ColorImage {
+    let w = ATLAS_COLS * CELL_PX;
+    let h = ATLAS_ROWS * CELL_PX;
+    let mut pixels = vec![Color32::TRANSPARENT; w * h];
+
+    // 4×4 超采样（16 子采样点/纹素）生成极致平滑边缘的白色预乘/非预乘 Alpha 图集
+    const SS: usize = 4;
+    let inv_ss = 1.0 / (SS as f32);
+    let scale = 24.0 / (INNER_PX as f32);
+
+    for icon in Icon::ALL {
+        let idx = icon as usize;
+        let col = idx % ATLAS_COLS;
+        let row = idx / ATLAS_COLS;
+        let canvas = build_icon_canvas(icon);
+        let ox = col * CELL_PX + PAD_PX;
+        let oy = row * CELL_PX + PAD_PX;
+
+        for py in 0..INNER_PX {
+            for px in 0..INNER_PX {
+                let mut hits = 0u32;
+                for sy in 0..SS {
+                    let y24 = ((py as f32) + ((sy as f32) + 0.5) * inv_ss) * scale;
+                    for sx in 0..SS {
+                        let x24 = ((px as f32) + ((sx as f32) + 0.5) * inv_ss) * scale;
+                        if hit_canvas(&canvas, x24, y24) {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits > 0 {
+                    let a = ((hits * 255 + (SS * SS / 2) as u32) / (SS * SS) as u32).min(255) as u8;
+                    pixels[(oy + py) * w + (ox + px)] =
+                        Color32::from_rgba_unmultiplied(255, 255, 255, a);
+                }
             }
         }
-        Icon::Keyboard => {
-            g.rrect(2.0, 6.0, 22.0, 18.5, 2.4);
-            for x in [6.0, 9.33, 12.66, 16.0] {
-                g.dot(x, 10.2, 0.95);
-            }
-            g.dot(18.6, 10.2, 0.95);
-            g.line(&[(7.5, 14.6), (16.5, 14.6)]);
-        }
-        Icon::Mouse => {
-            g.rrect(6.5, 2.5, 17.5, 21.5, 5.5);
-            g.line(&[(12.0, 6.5), (12.0, 10.0)]);
-        }
-        Icon::Pin => {
-            g.closed(&[
-                (8.0, 3.0),
-                (16.0, 3.0),
-                (14.4, 4.8),
-                (14.4, 9.6),
-                (18.0, 14.2),
-                (6.0, 14.2),
-                (9.6, 9.6),
-                (9.6, 4.8),
-            ]);
-            g.line(&[(12.0, 14.2), (12.0, 21.5)]);
-        }
-        Icon::Grip => {
-            for y in [6.0, 12.0, 18.0] {
-                g.dot(9.0, y, 1.7);
-                g.dot(15.0, y, 1.7);
-            }
-        }
-        Icon::Copy => {
-            g.rrect(8.5, 8.5, 20.5, 20.5, 2.2);
-            g.line(&[(4.5, 15.5), (3.8, 15.5), (3.5, 15.0), (3.5, 4.5), (4.5, 3.5), (15.0, 3.5), (15.5, 4.0), (15.5, 5.2)]);
-        }
-        Icon::Check => {
-            g.line(&[(4.8, 12.6), (9.8, 17.4), (19.4, 7.0)]);
-        }
-        Icon::Pulse => {
-            g.line(&[
-                (2.0, 12.5),
-                (6.2, 12.5),
-                (9.0, 5.0),
-                (14.6, 19.5),
-                (17.6, 12.5),
-                (22.0, 12.5),
-            ]);
-        }
-        Icon::Refresh => {
-            g.arc(12.0, 12.0, 8.0, -60.0, 230.0);
-            let a = (-60.0_f32).to_radians();
-            let (ex, ey) = (12.0 + 8.0 * a.cos(), 12.0 + 8.0 * a.sin());
-            g.line(&[(ex - 4.4, ey - 0.6), (ex, ey), (ex - 0.2, ey + 4.4)]);
-        }
-        Icon::Power => {
-            g.arc(12.0, 13.0, 8.0, -50.0, 230.0);
-            g.line(&[(12.0, 2.8), (12.0, 11.5)]);
-        }
-        Icon::Close => {
-            g.line(&[(6.0, 6.0), (18.0, 18.0)]);
-            g.line(&[(18.0, 6.0), (6.0, 18.0)]);
-        }
-        Icon::ChevronDown => g.line(&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]),
-        Icon::ChevronUp => g.line(&[(6.0, 15.0), (12.0, 9.0), (18.0, 15.0)]),
-        Icon::ChevronRight => g.line(&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]),
-        Icon::Globe => {
-            g.circle(12.0, 12.0, 9.2);
-            g.closed(&g.ellipse_pts(12.0, 12.0, 3.9, 9.2));
-            g.line(&[(3.0, 12.0), (21.0, 12.0)]);
-        }
-        Icon::Key => {
-            g.circle(7.6, 15.8, 4.4);
-            g.line(&[(10.8, 12.6), (20.5, 3.0)]);
-            g.line(&[(17.6, 5.9), (20.4, 8.7)]);
-            g.line(&[(14.8, 8.7), (16.8, 10.7)]);
-        }
-        Icon::Info => {
-            g.circle(12.0, 12.0, 9.2);
-            g.line(&[(12.0, 11.0), (12.0, 16.6)]);
-            g.dot(12.0, 7.8, 1.2);
-        }
-        Icon::Alert => {
-            g.closed(&[(12.0, 3.2), (21.6, 19.8), (2.4, 19.8)]);
-            g.line(&[(12.0, 9.4), (12.0, 14.2)]);
-            g.dot(12.0, 16.9, 1.15);
-        }
-        Icon::Clock => {
-            g.circle(12.0, 12.0, 9.2);
-            g.line(&[(12.0, 6.8), (12.0, 12.0), (15.6, 14.2)]);
-        }
-        Icon::Plus => {
-            g.line(&[(12.0, 5.0), (12.0, 19.0)]);
-            g.line(&[(5.0, 12.0), (19.0, 12.0)]);
-        }
-        Icon::Link => {
-            g.closed(&capsule(8.6, 15.4, 3.6, 3.3, -45.0));
-            g.closed(&capsule(15.4, 8.6, 3.6, 3.3, -45.0));
-        }
+    }
+
+    ColorImage {
+        size: [w, h],
+        pixels,
     }
 }
 
-/// 胶囊轮廓点（中心、半长、半径、旋转角度制）
-fn capsule(cx: f32, cy: f32, half_len: f32, r: f32, angle_deg: f32) -> Vec<(f32, f32)> {
-    let a = angle_deg.to_radians();
-    let (ca, sa) = (a.cos(), a.sin());
-    let mut local = Vec::with_capacity(28);
-    for i in 0..=12 {
-        let t = -PI / 2.0 + PI * i as f32 / 12.0;
-        local.push((half_len + r * t.cos(), r * t.sin()));
+/// 在 `rect`（取内切正方形）内绘制超采样抗锯齿矢量图标
+pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let size = rect.width().min(rect.height());
+    if size <= 0.5 {
+        return;
     }
-    for i in 0..=12 {
-        let t = PI / 2.0 + PI * i as f32 / 12.0;
-        local.push((-half_len + r * t.cos(), r * t.sin()));
-    }
-    local
-        .into_iter()
-        .map(|(x, y)| (cx + x * ca - y * sa, cy + x * sa + y * ca))
-        .collect()
+    let tex = ensure_textures(p.ctx());
+    let dst = Rect::from_center_size(rect.center(), Vec2::splat(size));
+
+    let idx = icon as usize;
+    let col = (idx % ATLAS_COLS) as f32;
+    let row = (idx / ATLAS_COLS) as f32;
+    let aw = (ATLAS_COLS * CELL_PX) as f32;
+    let ah = (ATLAS_ROWS * CELL_PX) as f32;
+
+    let u0 = (col * CELL_PX as f32 + PAD_PX as f32) / aw;
+    let v0 = (row * CELL_PX as f32 + PAD_PX as f32) / ah;
+    let u1 = (col * CELL_PX as f32 + (PAD_PX + INNER_PX) as f32) / aw;
+    let v1 = (row * CELL_PX as f32 + (PAD_PX + INNER_PX) as f32) / ah;
+
+    p.image(tex.atlas.id(), dst, Rect::from_min_max(pos2(u0, v0), pos2(u1, v1)), color);
 }
 
-/// 品牌 Logo（澄屏 Lucidesk · Twin Panes）：深蓝黑玻璃底 + 后层钴蓝屏 + 前层青→钴蓝通透发光屏，
-/// 与应用图标 assets/icon.svg 同一几何（1024 栅格等比缩放），纯矢量绘制，任意 DPI 下锐利。
+/// 品牌 Logo（澄屏 Lucidesk · Twin Panes）：自动按目标尺寸选取预过滤级联纹理，16px / 30px / 64px 下均通透锐利
 pub fn paint_logo(p: &Painter, rect: Rect) {
     let size = rect.width().min(rect.height());
-    let o = rect.center() - Vec2::splat(size * 0.5);
-    let u = size / 1024.0;
-    let at = |x: f32, y: f32| pos2(o.x + x * u, o.y + y * u);
-    let lerp_c = |a: Color32, b: Color32, t: f32| {
-        let t = t.clamp(0.0, 1.0);
-        let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-        Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
-    };
-
-    // 1. 底座：超椭圆近似圆角（22.5%）+ 竖直渐变
-    let tile = Rect::from_min_size(o, Vec2::splat(size));
-    let (top_c, bot_c) = (Color32::from_rgb(28, 39, 64), Color32::from_rgb(9, 12, 18));
-    rrect_gradient(p, tile, size * 0.225, |pt| lerp_c(top_c, bot_c, (pt.y - tile.top()) / size));
-    p.rect_stroke(
-        tile.shrink(0.5),
-        Rounding::same(size * 0.225),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)),
-    );
-
-    // 2. 后层屏（被控端）
-    let back = Rect::from_min_max(at(196.0, 256.0), at(696.0, 616.0));
-    let rr = 72.0 * u;
-    let (b0, b1) = (Color32::from_rgb(52, 98, 178), Color32::from_rgb(28, 50, 98));
-    rrect_gradient(p, back, rr, |pt| {
-        lerp_c(b0, b1, ((pt.x - back.left()) + (pt.y - back.top())) / (back.width() + back.height()))
-    });
-
-    // 3. 负空间间隙：用底座同色覆盖前层外扩区域
-    let front = Rect::from_min_max(at(328.0, 408.0), at(828.0, 768.0));
-    let gap = 34.0 * u;
-    rrect_gradient(p, front.expand(gap), rr + gap, |pt| lerp_c(top_c, bot_c, (pt.y - tile.top()) / size));
-
-    // 4. 前层屏（控制端）：青 → 钴蓝对角渐变 + 顶部镜面高光
-    let (c0, c1, c2) = (
-        Color32::from_rgb(34, 211, 238),
-        Color32::from_rgb(59, 130, 246),
-        Color32::from_rgb(47, 91, 234),
-    );
-    rrect_gradient(p, front, rr, |pt| {
-        let t = ((pt.x - front.left()) + (pt.y - front.top())) / (front.width() + front.height());
-        if t < 0.55 {
-            lerp_c(c0, c1, t / 0.55)
-        } else {
-            lerp_c(c1, c2, (t - 0.55) / 0.45)
-        }
-    });
-    if size >= 24.0 {
-        p.line_segment(
-            [
-                pos2(front.left() + rr, front.top() + 1.0),
-                pos2(front.right() - rr, front.top() + 1.0),
-            ],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 150)),
-        );
+    if size <= 0.5 {
+        return;
     }
+    let tex = ensure_textures(p.ctx());
+    let ppp = p.ctx().pixels_per_point().max(1.0);
+    let phys_px = size * ppp;
+    let handle = if phys_px <= 36.0 {
+        &tex.logo_32
+    } else if phys_px <= 72.0 {
+        &tex.logo_64
+    } else {
+        &tex.logo_128
+    };
+    let dst = Rect::from_center_size(rect.center(), Vec2::splat(size));
+    p.image(
+        handle.id(),
+        dst,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
-/// 圆角矩形渐变填充（凸多边形扇形三角化，逐顶点着色）
-fn rrect_gradient(p: &Painter, rect: Rect, radius: f32, color_at: impl Fn(Pos2) -> Color32) {
-    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+/// 支持四角独立圆角的渐变填充（凸多边形扇形三角化，逐顶点着色）
+pub fn rrect_gradient_corners(
+    p: &Painter,
+    rect: Rect,
+    rounding: Rounding,
+    color_at: impl Fn(Pos2) -> Color32,
+) {
+    let max_r = rect.width().min(rect.height()) * 0.5;
+    let ne = rounding.ne.clamp(0.0, max_r);
+    let se = rounding.se.clamp(0.0, max_r);
+    let sw = rounding.sw.clamp(0.0, max_r);
+    let nw = rounding.nw.clamp(0.0, max_r);
+
     let corners = [
-        (pos2(rect.right() - r, rect.top() + r), -PI * 0.5),
-        (pos2(rect.right() - r, rect.bottom() - r), 0.0),
-        (pos2(rect.left() + r, rect.bottom() - r), PI * 0.5),
-        (pos2(rect.left() + r, rect.top() + r), PI),
+        (pos2(rect.right() - ne, rect.top() + ne), ne, -PI * 0.5),
+        (pos2(rect.right() - se, rect.bottom() - se), se, 0.0),
+        (pos2(rect.left() + sw, rect.bottom() - sw), sw, PI * 0.5),
+        (pos2(rect.left() + nw, rect.top() + nw), nw, PI),
     ];
+
     let mut mesh = Mesh::default();
     let c = rect.center();
     mesh.colored_vertex(c, color_at(c));
     const SEG: usize = 8;
-    for (center, start) in corners {
-        for i in 0..=SEG {
-            let a = start + (PI * 0.5) * i as f32 / SEG as f32;
-            let pt = pos2(center.x + r * a.cos(), center.y + r * a.sin());
-            mesh.colored_vertex(pt, color_at(pt));
+    for (center, r, start) in corners {
+        if r <= 0.01 {
+            mesh.colored_vertex(center, color_at(center));
+        } else {
+            for i in 0..=SEG {
+                let a = start + (PI * 0.5) * i as f32 / SEG as f32;
+                let pt = pos2(center.x + r * a.cos(), center.y + r * a.sin());
+                mesh.colored_vertex(pt, color_at(pt));
+            }
         }
     }
     let n = mesh.vertices.len() as u32;
@@ -505,41 +906,23 @@ fn rrect_gradient(p: &Painter, rect: Rect, radius: f32, color_at: impl Fn(Pos2) 
     p.add(Shape::mesh(mesh));
 }
 
-/// 竖直线性渐变矩形（顶 → 底）
-pub fn gradient_rect(p: &Painter, rect: Rect, top: Color32, bottom: Color32) {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top);
-    mesh.colored_vertex(rect.right_top(), top);
-    mesh.colored_vertex(rect.left_bottom(), bottom);
-    mesh.colored_vertex(rect.right_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    p.add(Shape::mesh(mesh));
+/// 等圆角矩形渐变填充
+pub fn rrect_gradient(p: &Painter, rect: Rect, radius: f32, color_at: impl Fn(Pos2) -> Color32) {
+    rrect_gradient_corners(p, rect, Rounding::same(radius), color_at);
 }
 
-/// 水平线性渐变矩形（左 → 右）
-pub fn gradient_rect_h(p: &Painter, rect: Rect, left: Color32, right: Color32) {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), left);
-    mesh.colored_vertex(rect.right_top(), right);
-    mesh.colored_vertex(rect.left_bottom(), left);
-    mesh.colored_vertex(rect.right_bottom(), right);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    p.add(Shape::mesh(mesh));
-}
-
-/// P2P 信号强度柱（level 0..=4）
+/// P2P 信号强度柱（严格匹配 ui_preview.html `.sig`：4 根 3px 宽圆角竖条，高度 4/6/8/10px，间距 2px）
 pub fn signal_bars(p: &Painter, rect: Rect, level: u8, color: Color32, dim: Color32) {
+    let heights = [0.40_f32, 0.60, 0.80, 1.00];
     let n = 4;
-    let gap = (rect.width() * 0.12).max(1.0);
-    let bw = (rect.width() - gap * (n as f32 - 1.0)) / n as f32;
-    for i in 0..n {
-        let h = rect.height() * (0.35 + 0.65 * (i as f32 + 1.0) / n as f32);
+    let gap = 2.0_f32.min(rect.width() * 0.14);
+    let bw = ((rect.width() - gap * (n as f32 - 1.0)) / n as f32).max(2.0);
+    for (i, &hf) in heights.iter().enumerate() {
+        let h = rect.height() * hf;
         let x = rect.left() + i as f32 * (bw + gap);
         let r = Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bw, rect.bottom()));
         let c = if (i as u8) < level { color } else { dim };
-        p.rect_filled(r, Rounding::same(bw * 0.35), c);
+        p.rect_filled(r, Rounding::same(1.0), c);
     }
 }
 
@@ -554,20 +937,34 @@ pub fn rtt_level(rtt_ms: Option<f64>) -> u8 {
     }
 }
 
-/// 识别系统字符串对应的矢量图标与品牌色
+/// 识别系统字符串对应的矢量图标与品牌色（严格对齐 ui_preview.html OSC）
 pub fn os_icon(os_hint: &str) -> (Icon, Color32) {
     let lower = os_hint.to_lowercase();
     if lower.contains("mac") || lower.contains("darwin") || lower.contains("ios") {
-        (Icon::Apple, if crate::gui::theme::is_light() { Color32::from_rgb(71, 85, 105) } else { Color32::from_rgb(214, 220, 230) })
+        (Icon::Apple, crate::gui::theme::TEXT_2())
     } else if lower.contains("linux")
         || lower.contains("ubuntu")
         || lower.contains("debian")
         || lower.contains("arch")
         || lower.contains("fedora")
     {
-        (Icon::Linux, if crate::gui::theme::is_light() { Color32::from_rgb(202, 138, 4) } else { Color32::from_rgb(250, 204, 21) })
+        (
+            Icon::Linux,
+            if crate::gui::theme::is_light() {
+                Color32::from_rgb(202, 138, 4)
+            } else {
+                Color32::from_rgb(250, 204, 21) // #FACC15
+            },
+        )
     } else if lower.contains("win") {
-        (Icon::Windows, if crate::gui::theme::is_light() { Color32::from_rgb(2, 132, 199) } else { Color32::from_rgb(56, 189, 248) })
+        (
+            Icon::Windows,
+            if crate::gui::theme::is_light() {
+                Color32::from_rgb(2, 132, 199)
+            } else {
+                Color32::from_rgb(56, 189, 248) // #38BDF8
+            },
+        )
     } else {
         (Icon::Monitor, crate::gui::theme::TEXT_2())
     }

@@ -130,6 +130,7 @@ impl EasyTierLauncher {
         stop_signal: Arc<tokio::sync::Notify>,
         api_service: ArcMutApiService,
         data: Arc<EasyTierData>,
+        error_msg: Arc<RwLock<Option<String>>>,
     ) -> Result<(), anyhow::Error> {
         let mut instance = Instance::new(cfg);
         let mut tasks = JoinSet::new();
@@ -137,11 +138,21 @@ impl EasyTierLauncher {
         // Subscribe to global context events
         let global_ctx = instance.get_global_ctx();
         let data_c = data.clone();
+        let error_msg_c = error_msg.clone();
         tasks.spawn(async move {
             let mut receiver = global_ctx.subscribe();
             loop {
                 match receiver.recv().await {
                     Ok(event) => {
+                        match &event {
+                            GlobalCtxEvent::TunDeviceError(err) => {
+                                error_msg_c.write().unwrap().replace(err.clone());
+                            }
+                            GlobalCtxEvent::TunDeviceReady(_) => {
+                                error_msg_c.write().unwrap().take();
+                            }
+                            _ => {}
+                        }
                         Self::handle_easytier_event(event.clone(), &data_c).await;
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -230,6 +241,7 @@ impl EasyTierLauncher {
                 stop_notifier,
                 api_service,
                 data,
+                error_msg.clone(),
             ));
             if let Err(e) = ret {
                 error_msg.write().unwrap().replace(format!("{:?}", e));

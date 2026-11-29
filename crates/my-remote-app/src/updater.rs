@@ -5,10 +5,9 @@
 //!   （支持国内自定义加速镜像前缀自动优先尝试 + 直连回退）；
 //! - **端到端安全校验**：强制验证整包 SHA-256，并在编译期嵌入公钥时强制执行 **Ed25519 数字签名校验**
 //!   （签名绑定版本号 + 平台标识 + 文件名 + SHA-256 + 字节数，彻底防篡改、防降级与跨平台替换）；
-//! - **原子热替换 + 系统服务无缝升级与自动回滚**：
-//!   - Windows 便携模式：NTFS 原子重命名旧 `.exe` 为 `.prev.exe`、写入新文件并拉起新版本；
-//!   - Windows `MyRemoteService` (SYSTEM) 模式：停止服务 → 原子替换 → 启动并做 3 秒健康存活检测 → 若新版本崩溃自动回滚旧版并拉起，杜绝无人值守主机失联！
-//!   - macOS / Linux：校验 `.tar.gz` 路径防目录穿越 → 解压 → 原子替换可执行文件并赋 `0755` 权限 → 拉起新进程。
+//! - **原子热替换 + 系统守护服务无缝升级与自动回滚**：
+//!   - Windows (`MyRemoteService` SYSTEM) / macOS (`LaunchDaemon`) / Linux (`systemd`) 统一流程：
+//!     停止系统守护服务 → 原子备份旧版并写入新版（macOS 同步重签 `.app`）→ 启动服务并做 3 秒健康存活检测 → 若新版本崩溃自动回滚旧版并拉起，杜绝无人值守主机失联！
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -818,17 +817,51 @@ pub fn launch_apply_update_helper(
 
     #[cfg(not(windows))]
     {
-        let _ = currently_elevated;
-        ensure!(
-            dir_is_writable(target_dir),
-            "当前安装目录 {} 无写入权限，请使用有写入权限的目录或 sudo 手动替换",
-            target_dir.display()
-        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&helper_exe, fs::Permissions::from_mode(0o755));
         }
+
+        let need_elevate = (restart_service || !dir_is_writable(target_dir)) && !currently_elevated;
+        if need_elevate {
+            #[cfg(target_os = "macos")]
+            {
+                let sh_esc = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+                let as_esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                let mut parts = vec![sh_esc(&helper_exe.to_string_lossy())];
+                for a in &args {
+                    parts.push(sh_esc(a));
+                }
+                // 后台启动更新助手，避免阻塞当前 GUI 退出（wait_pid 需要旧进程退出）
+                let sh_cmd = format!("{} >/dev/null 2>&1 &", parts.join(" "));
+                let script = format!(
+                    "do shell script \"{}\" with administrator privileges",
+                    as_esc(&sh_cmd)
+                );
+                let out = Command::new("/usr/bin/osascript")
+                    .args(["-e", &script])
+                    .output()
+                    .context("调用 macOS 管理员授权启动更新助手失败")?;
+                if !out.status.success() {
+                    bail!(
+                        "macOS 更新授权取消或失败: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                return Ok(());
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                Command::new("pkexec")
+                    .arg(&helper_exe)
+                    .args(&args)
+                    .spawn()
+                    .context("调用 pkexec 提权启动更新助手失败（可改用新版 .deb 安装包覆盖更新）")?;
+                return Ok(());
+            }
+        }
+
         Command::new(&helper_exe)
             .args(&args)
             .spawn()
@@ -987,6 +1020,19 @@ pub fn run_apply_update(
         let _ = fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755));
     }
 
+    // macOS .app Bundle 热替换后必须重新做 ad-hoc 签名，否则 Apple Silicon 会因签名失效拒绝拉起
+    #[cfg(target_os = "macos")]
+    if let Some(app_bundle) = target_dir
+        .parent()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+        .and_then(|p| p.parent())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+    {
+        let _ = Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "--sign", "-", &app_bundle.to_string_lossy()])
+            .output();
+    }
+
     // 同步其余附属文件（DLL / 启动脚本等，已存在且被占用的运行库忽略错误不阻塞）
     if let Ok(entries) = fs::read_dir(&staging_dir) {
         for entry in entries.flatten() {
@@ -1027,11 +1073,52 @@ pub fn run_apply_update(
         }
     }
 
-    // 5. 拉起新版本 GUI
+    // 5. 拉起新版本 GUI（Unix 提权更新助手切勿以 root 身份启动图形界面，需回落到当前桌面用户）
     if relaunch_gui {
-        let _ = Command::new(&target_bin)
-            .current_dir(&target_dir)
-            .spawn();
+        #[cfg(target_os = "macos")]
+        {
+            let app_bundle = target_dir
+                .parent()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+                .and_then(|p| p.parent())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"));
+            let launch_target = app_bundle.unwrap_or(target_bin.as_path());
+            if crate::engine::is_process_elevated() {
+                if let Ok(out) = Command::new("/usr/bin/stat")
+                    .args(["-f", "%Su", "/dev/console"])
+                    .output()
+                {
+                    let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !user.is_empty() && user != "root" && user != "loginwindow" {
+                        let _ = Command::new("/usr/bin/su")
+                            .args([
+                                "-l",
+                                &user,
+                                "-c",
+                                &format!(
+                                    "open -a '{}'",
+                                    launch_target.to_string_lossy().replace('\'', "'\\''")
+                                ),
+                            ])
+                            .spawn();
+                    }
+                }
+            } else if let Some(bundle) = app_bundle {
+                let _ = Command::new("/usr/bin/open").args(["-a"]).arg(bundle).spawn();
+            } else {
+                let _ = Command::new(&target_bin).current_dir(&target_dir).spawn();
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if !crate::engine::is_process_elevated() {
+                let _ = Command::new(&target_bin).current_dir(&target_dir).spawn();
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new(&target_bin).current_dir(&target_dir).spawn();
+        }
     }
 
     Ok(())

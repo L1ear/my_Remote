@@ -133,13 +133,17 @@ enum Commands {
         no_tun: bool,
     },
 
-    /// 一键安装并启动 Windows LocalSystem 无人值守系统服务（支持锁屏解锁 / UAC / 开机直连）
-    InstallService,
+    /// 一键安装并启动系统守护服务（Windows LocalSystem / macOS LaunchDaemon / Linux systemd）
+    InstallService {
+        /// 可选：从指定用户配置文件导入网络凭据到机器级服务配置
+        #[arg(long)]
+        from_config: Option<std::path::PathBuf>,
+    },
 
-    /// 停止并卸载 Windows LocalSystem 系统服务
+    /// 停止并卸载系统守护服务
     UninstallService,
 
-    /// [内部] 由 Windows 服务管理器 (SCM) 启动的 Session 0 LocalSystem 守护进程
+    /// [内部] 由系统服务管理器（SCM / launchd / systemd）启动的后台守护进程
     #[command(hide = true)]
     ServiceDaemon,
 
@@ -286,8 +290,11 @@ fn main() -> Result<()> {
             config,
             stop_event,
         }) => return win_service::run_service_host_worker(bind, config, stop_event),
-        Some(Commands::InstallService) => {
-            let cfg = config::AppConfig::load();
+        Some(Commands::InstallService { from_config }) => {
+            let cfg = match from_config {
+                Some(path) => config::AppConfig::load_from(&path),
+                None => config::AppConfig::load(),
+            };
             return win_service::install_and_start_service(&cfg);
         }
         Some(Commands::UninstallService) => return win_service::uninstall_service(),
@@ -426,7 +433,7 @@ fn main() -> Result<()> {
         Some(
             Commands::ServiceDaemon
             | Commands::ServiceHostWorker { .. }
-            | Commands::InstallService
+            | Commands::InstallService { .. }
             | Commands::UninstallService
             | Commands::UpdateKeygen
             | Commands::UpdatePubkey

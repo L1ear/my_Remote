@@ -106,13 +106,13 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             asset: my-remote-macos-arm64.tar.gz
-            installer: my-remote-macos-arm64.dmg
+            installer: my-remote-macos-arm64.pkg
             kind: macos
           - platform_key: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
             asset: my-remote-macos-x64.tar.gz
-            installer: my-remote-macos-x64.dmg
+            installer: my-remote-macos-x64.pkg
             kind: macos
           - platform_key: linux-x86_64
             os: ubuntu-latest
@@ -198,19 +198,19 @@ jobs:
             -OutDir "upload-stage" `
             -OutBaseName "my-remote-win-x64-setup"
 
-      - name: Package Unix portable tar.gz & native installer (macOS DMG / Linux DEB)
+      - name: Package Unix update payload & native installer (macOS PKG / Linux DEB)
         if: matrix.kind != 'windows'
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          chmod +x scripts/package_unix_portable.sh scripts/package_macos_dmg.sh scripts/package_linux_deb.sh
+          chmod +x scripts/package_unix_portable.sh scripts/package_macos_pkg.sh scripts/package_linux_deb.sh
           mkdir -p upload-stage
           ./scripts/package_unix_portable.sh \
             "target/${{ matrix.target }}/release/my-remote-app" \
             "upload-stage/${{ matrix.asset }}"
           if [ "${{ matrix.kind }}" = "macos" ]; then
-            ./scripts/package_macos_dmg.sh \
+            ./scripts/package_macos_pkg.sh \
               "target/${{ matrix.target }}/release/my-remote-app" \
               "${RELEASE_VERSION}" \
               "upload-stage/${{ matrix.installer }}"
@@ -309,22 +309,17 @@ jobs:
             ${{ needs.prepare.outputs.notes }}
 
             ---
-            ### 正式安装包（推荐首次安装，含应用图标、快捷方式与后台托盘常驻）
-            - **Windows x64 安装程序**: `my-remote-win-x64-setup.exe`（自动安装至 Program Files、创建桌面快捷方式、可选开机静默进托盘与防火墙放行）
-            - **macOS Apple Silicon (M1–M4)**: `my-remote-macos-arm64.dmg`（标准 `my_Remote.app` 拖拽安装）
-            - **macOS Intel (x86_64)**: `my-remote-macos-x64.dmg`
-            - **Linux Debian / Ubuntu (x86_64)**: `my-remote-linux-x64.deb`
+            ### 全平台正式安装包（自动安装并启动系统后台守护服务，免提权即用）
+            - **Windows x64**: `my-remote-win-x64-setup.exe`（自动安装 `MyRemoteService` LocalSystem 服务，支持锁屏解锁、UAC 控制与开机无人值守）
+            - **macOS Apple Silicon (M1–M4)**: `my-remote-macos-arm64.pkg`（自动安装 `my_Remote.app` + root `LaunchDaemon` 负责 `utun` 组网，桌面端以普通用户运行完整保留录屏/辅助功能权限）
+            - **macOS Intel (x86_64)**: `my-remote-macos-x64.pkg`
+            - **Linux Debian / Ubuntu (x86_64)**: `my-remote-linux-x64.deb`（自动启用并启动 `my-remote.service` systemd 后台组网服务）
 
-            ### 便携免安装包 / 软件内自动更新包（SHA-256 + Ed25519 验签）
-            - **Windows x64**: `my-remote-win-x64.zip`
-            - **macOS Apple Silicon (M1–M4)**: `my-remote-macos-arm64.tar.gz`
-            - **macOS Intel (x86_64)**: `my-remote-macos-x64.tar.gz`
-            - **Linux x86_64**: `my-remote-linux-x64.tar.gz`
-            - **自动更新清单**: `latest.json`
+            > 注：`*.zip`、`*.tar.gz` 与 `latest.json` 仅供客户端内置自动更新引擎使用（SHA-256 + Ed25519 验签热替换并自动重启系统服务），首次安装请直接下载上方正式安装包。
           files: |
             release-assets/my-remote-win-x64-setup.exe
-            release-assets/my-remote-macos-arm64.dmg
-            release-assets/my-remote-macos-x64.dmg
+            release-assets/my-remote-macos-arm64.pkg
+            release-assets/my-remote-macos-x64.pkg
             release-assets/my-remote-linux-x64.deb
             release-assets/my-remote-win-x64.zip
             release-assets/my-remote-macos-arm64.tar.gz

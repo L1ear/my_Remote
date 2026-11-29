@@ -62,9 +62,33 @@ Architecture: amd64
 Maintainer: my_Remote Contributors <noreply@github.com>
 Description: Cross-platform 4:4:4 P2P remote desktop
  High-reliability P2P mesh remote desktop powered by hardened EasyTier
- and 4:4:4 lossless text sharpness rendering.
+ and 4:4:4 lossless text sharpness rendering with systemd mesh daemon.
 EOF
 chmod 0644 "${PKG_DIR}/DEBIAN/control"
+
+cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    /usr/bin/my-remote-app install-service || true
+  fi
+fi
+exit 0
+EOF
+chmod 0755 "${PKG_DIR}/DEBIAN/postinst"
+
+cat > "${PKG_DIR}/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    /usr/bin/my-remote-app uninstall-service || true
+  fi
+fi
+exit 0
+EOF
+chmod 0755 "${PKG_DIR}/DEBIAN/prerm"
 
 mkdir -p "$(dirname "${OUT_DEB}")"
 rm -f "${OUT_DEB}"

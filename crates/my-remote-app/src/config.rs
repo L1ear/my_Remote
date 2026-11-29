@@ -129,13 +129,18 @@ impl AppConfig {
         base.join("my_Remote").join("config.json")
     }
 
-    /// 机器级共享目录（Windows 系统服务运行在 LocalSystem 下无法读用户 %APPDATA%，统一读写 %ProgramData%\my_Remote）
+    /// 机器级共享目录：
+    /// - Windows: `%ProgramData%\my_Remote`（LocalSystem 服务与桌面 GUI 共享）
+    /// - macOS: `/Library/Application Support/my_Remote`（LaunchDaemon 与用户 GUI 共享）
+    /// - Linux: `/etc/my_Remote`（systemd 守护服务与桌面 GUI 共享）
     pub fn service_data_dir() -> PathBuf {
         #[cfg(windows)]
         let base = std::env::var_os("ProgramData")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let base = PathBuf::from("/Library/Application Support");
+        #[cfg(all(unix, not(target_os = "macos")))]
         let base = PathBuf::from("/etc");
         base.join("my_Remote")
     }
@@ -167,14 +172,24 @@ impl AppConfig {
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let json = serde_json::to_string_pretty(self)?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &json)?;
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            std::fs::write(path, json)?;
+        // 若父目录为 root/SYSTEM 只读目录但目标 config.json 已授权当前用户可写，
+        // 创建 .tmp 会失败，此时自动回退为直接覆写目标文件，保证普通用户 GUI 也能无缝同步服务配置。
+        match std::fs::write(&tmp, &json) {
+            Ok(()) => {
+                if std::fs::rename(&tmp, path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    std::fs::write(path, json)?;
+                }
+            }
+            Err(_) => {
+                std::fs::write(path, json)?;
+            }
         }
         Ok(())
     }
@@ -280,6 +295,10 @@ pub struct ServicePeerSnapshot {
     pub os_hint: String,
     pub link_mode: LinkMode,
     pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub nat_type: String,
+    #[serde(default)]
+    pub protos: Vec<String>,
 }
 
 /// Windows Session 0 系统服务定期写入 %ProgramData%\my_Remote\service_status.json 的实时状态，

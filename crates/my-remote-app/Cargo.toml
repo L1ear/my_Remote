@@ -57,5 +57,8 @@ wgpu = { version = "0.19.4", default-features = false, features = ["metal", "wgs
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = "0.19.4"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62.2", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

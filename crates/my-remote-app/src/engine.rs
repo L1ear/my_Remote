@@ -9,16 +9,12 @@ use crate::desktop::{
 };
 use crate::updater::{self, UpdateStatus};
 use crate::win_service::{self, WindowsServiceState};
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, Result};
 use my_remote_media::cursor_capture::{RemoteCursorCache, ResolvedCursor};
 use my_remote_media::tile_codec::{
     decode_batch_packet_with_cache, decode_packet_tiles_parallel, Tile444Cache, Tile444Decoder,
 };
 use my_remote_media::video_codec::{create_video_decoder, Nv12Frame, VideoDecoder};
-#[cfg(feature = "embedded-easytier")]
-use my_remote_net::bootstrap_pool::BootstrapNodeStatus;
-#[cfg(feature = "embedded-easytier")]
-use my_remote_net::mesh::{render_hardened_easytier_toml, MeshLaunchOptions, MeshRuntimeSnapshot};
 use my_remote_net::nic_filter::enumerate_nics;
 use my_remote_net::quic_transport::{QuicConnection, QuicViewerClient};
 use my_remote_net::run_network_doctor;
@@ -30,9 +26,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-
-#[cfg(feature = "embedded-easytier")]
-use my_remote_net::mesh::embedded::EmbeddedEasyTierMesh;
 
 /// 发送给 winit 主事件循环的轻量唤醒事件
 #[derive(Debug, Clone, Copy)]
@@ -93,13 +86,6 @@ impl MeshStatus {
             } => Some(ip.as_str()),
             _ => None,
         }
-    }
-
-    pub fn is_active(&self) -> bool {
-        matches!(
-            self,
-            MeshStatus::ExternalActive { .. } | MeshStatus::Running { .. }
-        )
     }
 }
 
@@ -229,8 +215,6 @@ pub enum EngineCommand {
     SaveConfig(AppConfig),
     ToggleAlwaysOnMesh(bool),
     ToggleAllowIncoming(bool),
-    StartMeshNow,
-    StopMeshNow,
     RunQuickDoctor,
     ConnectPeer {
         target_name: String,
@@ -252,9 +236,9 @@ pub enum EngineCommand {
     RestoreRemoteDisplay,
     /// 发送 Windows 原生 Ctrl+Alt+Del 安全注意序列 (SAS，用于锁屏/登录页解锁)
     SendSecureAttentionSequence,
-    /// 安装并启动 Windows LocalSystem 系统服务（支持锁屏解锁 / UAC 弹窗 / 开机无人值守）
+    /// 安装（或修复）并启动跨平台系统守护服务（Windows SCM / macOS LaunchDaemon / Linux systemd）
     InstallWindowsService,
-    /// 停止并卸载 Windows LocalSystem 系统服务（恢复绿色便携桌面模式）
+    /// 停止并卸载跨平台系统守护服务
     UninstallWindowsService,
     /// 从 GitHub Releases 检查是否存在新版本（manual=false 时后台静默不弹错）
     CheckForUpdates { manual: bool },
@@ -330,45 +314,14 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub fn is_process_elevated() -> bool {
-    true
+    unsafe { libc::geteuid() == 0 }
 }
 
-/// Windows 平台一键触发 UAC 以管理员身份重新启动自身
-#[cfg(windows)]
-pub fn relaunch_as_admin() -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let exe = std::env::current_exe()?;
-    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dir_w: Option<Vec<u16>> = exe
-        .parent()
-        .map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect());
-
-    let h = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(exe_w.as_ptr()),
-            PCWSTR::null(),
-            dir_w
-                .as_ref()
-                .map(|v| PCWSTR(v.as_ptr()))
-                .unwrap_or(PCWSTR::null()),
-            SW_SHOWNORMAL,
-        )
-    };
-    ensure!(h.0 as isize > 32, "管理员提权被取消或失败 (code={:?})", h.0);
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn relaunch_as_admin() -> Result<()> {
-    Ok(())
+#[cfg(all(not(windows), not(unix)))]
+pub fn is_process_elevated() -> bool {
+    false
 }
 
 /// 检测系统上是否已经由外部进程拉起了 EasyTier 虚拟网卡 (`et_*`)
@@ -398,20 +351,6 @@ struct ActiveSessionTask {
     cancel_tx: watch::Sender<bool>,
     ctrl_tx: mpsc::Sender<ControlMsg>,
     task: JoinHandle<()>,
-    started_temp_mesh: bool,
-}
-
-#[cfg(feature = "embedded-easytier")]
-struct EmbeddedMeshSlot {
-    mesh: Arc<EmbeddedEasyTierMesh>,
-    lazy_p2p: bool,
-    temporary_for_session: bool,
-    network_key: String,
-}
-
-#[cfg(not(feature = "embedded-easytier"))]
-struct EmbeddedMeshSlot {
-    _unused: (),
 }
 
 /// 在已有的 Tokio Runtime 中启动统一后台引擎并返回前端句柄
@@ -456,11 +395,11 @@ struct EngineRuntime {
     input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
     clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
-    embedded_mesh: Option<EmbeddedMeshSlot>,
     running_host: Option<RunningHost>,
     active_session: Option<ActiveSessionTask>,
     latest_peer_modes: Arc<Mutex<HashMap<String, LinkMode>>>,
     last_host_bind_attempt: Instant,
+    synced_user_creds_to_svc: bool,
 }
 
 impl EngineRuntime {
@@ -480,16 +419,6 @@ impl EngineRuntime {
             .mesh_status
             .virtual_ipv4()
             .map(ToString::to_string)
-    }
-
-    fn config_network_key(cfg: &AppConfig) -> String {
-        format!(
-            "{}|{}|{}|{}",
-            cfg.network_name.trim(),
-            cfg.network_secret.trim(),
-            cfg.virtual_ipv4.trim(),
-            cfg.bootstrap_peers.join(",")
-        )
     }
 
     fn auth_fingerprint(cfg: &AppConfig) -> String {
@@ -530,165 +459,27 @@ impl EngineRuntime {
         self.notify(GuiWake::StateChanged);
     }
 
-    async fn stop_embedded_mesh(&mut self) {
-        #[cfg(feature = "embedded-easytier")]
-        {
-            if self.embedded_mesh.take().is_some() {
-                // 等待 Wintun 虚拟网卡优雅释放
-                tokio::time::sleep(Duration::from_millis(350)).await;
-            }
+    /// 若用户目录已有网络凭据而新安装的系统服务配置为空，自动同步一次，升级免重填
+    fn auto_sync_existing_creds_to_service(&mut self) {
+        if self.synced_user_creds_to_svc || !self.config.has_network_credentials() {
+            return;
         }
-        if let Some(ext_ip) = detect_external_easytier_ip() {
-            self.state.lock().unwrap().mesh_status =
-                MeshStatus::ExternalActive { virtual_ipv4: ext_ip };
-        } else {
-            self.state.lock().unwrap().mesh_status = MeshStatus::Stopped;
-        }
-        self.notify(GuiWake::StateChanged);
-    }
-
-    async fn ensure_mesh_started(
-        &mut self,
-        lazy_p2p: bool,
-        temporary_for_session: bool,
-    ) -> Result<()> {
-        // 1. 若已有外部 EasyTier 网卡运行，直接复用（避免双 Wintun 冲突）
-        #[cfg(feature = "embedded-easytier")]
-        let has_own = self.embedded_mesh.is_some();
-        #[cfg(not(feature = "embedded-easytier"))]
-        let has_own = false;
-
-        if !has_own {
-            if let Some(ext_ip) = detect_external_easytier_ip() {
-                self.state.lock().unwrap().mesh_status = MeshStatus::ExternalActive {
-                    virtual_ipv4: ext_ip,
-                };
-                self.notify(GuiWake::StateChanged);
-                return Ok(());
-            }
-        }
-
-        #[cfg(not(feature = "embedded-easytier"))]
-        {
-            let _ = (lazy_p2p, temporary_for_session);
-            return Err(anyhow!("当前构建未包含内嵌 EasyTier 引擎"));
-        }
-
-        #[cfg(feature = "embedded-easytier")]
-        {
-            if !self.config.has_network_credentials() {
-                return Err(anyhow!("请先在「网络配置」中填写私人网络名称和密钥"));
-            }
-
-            if !is_process_elevated() {
-                self.state.lock().unwrap().mesh_status = MeshStatus::NeedsAdmin;
-                self.notify(GuiWake::StateChanged);
-                return Err(anyhow!(
-                    "启动内置虚拟组网需要管理员权限，请点击左下角「管理员重启」按钮"
-                ));
-            }
-
-            let want_key = Self::config_network_key(&self.config);
-            if let Some(slot) = &mut self.embedded_mesh {
-                if slot.network_key == want_key && slot.lazy_p2p == lazy_p2p && slot.mesh.is_running() {
-                    if !temporary_for_session {
-                        slot.temporary_for_session = false;
-                    }
-                    return Ok(());
+        let svc_path = AppConfig::service_config_path();
+        if svc_path.exists() {
+            let svc_cfg = AppConfig::load_from(&svc_path);
+            if !svc_cfg.has_network_credentials() {
+                if self.config.save_to(&svc_path).is_ok() {
+                    self.synced_user_creds_to_svc = true;
                 }
-            }
-
-            // 需要重建组网实例
-            self.stop_host().await;
-            self.stop_embedded_mesh().await;
-
-            self.state.lock().unwrap().mesh_status =
-                MeshStatus::Starting("正在探测物理网卡与优选引导节点...".to_string());
-            self.notify(GuiWake::StateChanged);
-
-            let peers_cfg = if self.config.bootstrap_peers.is_empty() {
-                vec!["tcp://dreamlife.indevs.in:11010".to_string()]
             } else {
-                self.config.bootstrap_peers.clone()
-            };
-
-            let report = run_network_doctor(&peers_cfg).await.ok();
-            let mut healthy_nodes: Vec<BootstrapNodeStatus> = report
-                .as_ref()
-                .map(|r| r.bootstrap_nodes.clone())
-                .unwrap_or_default();
-
-            // 兜底：若探测全部超时，依然把原始引导 URI 交给 EasyTier 尝试
-            if !healthy_nodes.iter().any(|n| n.reachable) {
-                healthy_nodes = peers_cfg
-                    .iter()
-                    .map(|uri| BootstrapNodeStatus {
-                        original_uri: uri.clone(),
-                        resolved_uri: Some(uri.clone()),
-                        reachable: true,
-                        rtt_ms: None,
-                        error: None,
-                    })
-                    .collect();
+                self.synced_user_creds_to_svc = true;
             }
-
-            let ipv4_opt = {
-                let s = self.config.virtual_ipv4.trim();
-                if s.is_empty() {
-                    None
-                } else if s.contains('/') {
-                    Some(s.to_string())
-                } else {
-                    Some(format!("{s}/24"))
-                }
-            };
-
-            let opts = MeshLaunchOptions {
-                instance_name: "my_remote_gui".to_string(),
-                network_name: self.config.network_name.trim().to_string(),
-                network_secret: self.config.network_secret.trim().to_string(),
-                ipv4_opt,
-                p2p_only: false,
-                lazy_p2p,
-                private_mode: true,
-                bind_physical_device: true,
-                no_tun: false,
-            };
-            let toml = render_hardened_easytier_toml(&opts, &healthy_nodes);
-
-            let mesh = match EmbeddedEasyTierMesh::start_from_toml(&toml) {
-                Ok(m) => Arc::new(m),
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    self.state.lock().unwrap().mesh_status = MeshStatus::Error(msg.clone());
-                    self.notify(GuiWake::StateChanged);
-                    return Err(anyhow!(msg));
-                }
-            };
-
-            self.embedded_mesh = Some(EmbeddedMeshSlot {
-                mesh,
-                lazy_p2p,
-                temporary_for_session,
-                network_key: want_key,
-            });
-
-            self.state.lock().unwrap().mesh_status = MeshStatus::Running {
-                virtual_ipv4: None,
-                my_hostname: local_hostname(),
-                nat_type: "探测中...".to_string(),
-                public_ips: Vec::new(),
-                lazy_p2p,
-                temporary_for_session,
-            };
-            self.notify(GuiWake::StateChanged);
-            Ok(())
         }
     }
 
     async fn reconcile_background_services(&mut self) {
-        // 0. 检测 Windows LocalSystem 系统服务状态：若服务正在运行，则由服务独占 Wintun 组网与被控端口，
-        //    GUI 仅负责零冲突同步展示实时状态与在线设备列表，绝不重复抢占网卡与端口！
+        // 统一走跨平台系统守护服务（Windows SCM / macOS LaunchDaemon / Linux systemd）管理虚拟网卡与 EasyTier；
+        // GUI 不再以便携模式在用户进程内自行拉起 TUN 虚拟网卡。
         let svc_state = win_service::query_service_state();
         {
             let mut st = self.state.lock().unwrap();
@@ -697,20 +488,22 @@ impl EngineRuntime {
             }
         }
         if svc_state.is_active() {
-            if self.running_host.is_some() {
-                self.stop_host().await;
+            self.auto_sync_existing_creds_to_service();
+            self.apply_system_service_live_status();
+            if win_service::service_manages_desktop_host() {
+                if self.running_host.is_some() {
+                    self.stop_host().await;
+                }
+            } else {
+                // macOS / Linux：由当前桌面用户会话负责录屏与键鼠注入，直接监听系统服务建好的虚拟 IP
+                self.reconcile_host_service().await;
             }
-            if self.embedded_mesh.is_some() {
-                self.stop_embedded_mesh().await;
-            }
-            self.apply_windows_service_live_status();
             return;
         }
 
-        // 1. 检测外部组网（仅在未运行内嵌实例时）
-        let has_own = self.embedded_mesh.is_some();
-        if !has_own {
-            if let Some(ext_ip) = detect_external_easytier_ip() {
+        // 兼容开发调试时外部手动拉起的 EasyTier 网卡（如 `mesh-up`）
+        if let Some(ext_ip) = detect_external_easytier_ip() {
+            let need_notify = {
                 let mut st = self.state.lock().unwrap();
                 let need_update = !matches!(
                     &st.mesh_status,
@@ -720,45 +513,35 @@ impl EngineRuntime {
                     st.mesh_status = MeshStatus::ExternalActive {
                         virtual_ipv4: ext_ip,
                     };
-                    drop(st);
-                    self.notify(GuiWake::StateChanged);
                 }
-            } else {
-                // 没有外部组网，看配置是否要求后台启动内嵌组网
-                let should_bg_mesh = self.config.has_network_credentials()
-                    && (self.config.always_on_mesh || self.config.allow_incoming);
-                if should_bg_mesh {
-                    let lazy_p2p = !self.config.always_on_mesh;
-                    let cur_status = self.state.lock().unwrap().mesh_status.clone();
-                    if matches!(cur_status, MeshStatus::Stopped) {
-                        if let Err(e) = self.ensure_mesh_started(lazy_p2p, false).await {
-                            tracing::debug!("自动拉起后台组网暂未就绪: {e:#}");
-                        }
-                    }
-                } else {
-                    let mut st = self.state.lock().unwrap();
-                    if matches!(st.mesh_status, MeshStatus::ExternalActive { .. }) {
-                        st.mesh_status = MeshStatus::Stopped;
-                        drop(st);
-                        self.notify(GuiWake::StateChanged);
-                    }
-                }
+                need_update
+            };
+            if need_notify {
+                self.notify(GuiWake::StateChanged);
             }
+            self.reconcile_host_service().await;
+            return;
         }
 
-        // 2. 若正在运行内嵌 EasyTier，刷新实时快照与在线设备列表
-        #[cfg(feature = "embedded-easytier")]
-        if let Some(slot) = &self.embedded_mesh {
-            let mesh = slot.mesh.clone();
-            let lazy_p2p = slot.lazy_p2p;
-            let temporary_for_session = slot.temporary_for_session;
-            if let Ok(snap) = mesh.snapshot().await {
-                self.apply_mesh_snapshot(snap, lazy_p2p, temporary_for_session);
-            }
+        if self.running_host.is_some() {
+            self.stop_host().await;
         }
-
-        // 3. 协调集成被控服务 (desktop-host)
-        self.reconcile_host_service().await;
+        let mut st = self.state.lock().unwrap();
+        let next_status = if !self.config.has_network_credentials() {
+            MeshStatus::Stopped
+        } else {
+            MeshStatus::NeedsAdmin
+        };
+        let changed = match (&st.mesh_status, &next_status) {
+            (MeshStatus::Stopped, MeshStatus::Stopped)
+            | (MeshStatus::NeedsAdmin, MeshStatus::NeedsAdmin) => false,
+            _ => true,
+        };
+        if changed {
+            st.mesh_status = next_status;
+            drop(st);
+            self.notify(GuiWake::StateChanged);
+        }
     }
 
     fn is_connecting(&self) -> bool {
@@ -771,23 +554,17 @@ impl EngineRuntime {
     /// 连接建立期间以 200ms 轻量刷新对端链路模式，确保 P2P 打洞成功瞬间触发 QUIC 快速竞速重探
     async fn refresh_peer_modes_fast(&mut self) {
         if win_service::query_service_state().is_active() {
-            self.apply_windows_service_live_status();
-            return;
-        }
-        #[cfg(feature = "embedded-easytier")]
-        if let Some(slot) = &self.embedded_mesh {
-            let mesh = slot.mesh.clone();
-            let lazy_p2p = slot.lazy_p2p;
-            let temporary_for_session = slot.temporary_for_session;
-            if let Ok(snap) = mesh.snapshot().await {
-                self.apply_mesh_snapshot(snap, lazy_p2p, temporary_for_session);
-            }
+            self.apply_system_service_live_status();
         }
     }
 
-    fn apply_windows_service_live_status(&mut self) {
+    fn apply_system_service_live_status(&mut self) {
         let live = ServiceLiveStatus::load_fresh(12);
-        let worker = WorkerLiveStatus::load_fresh(12);
+        let worker = if win_service::service_manages_desktop_host() {
+            WorkerLiveStatus::load_fresh(12)
+        } else {
+            None
+        };
 
         if let Some(svc) = live {
             let mut config_dirty = false;
@@ -805,8 +582,12 @@ impl EngineRuntime {
                         online: true,
                         link_mode: Some(p.link_mode.clone()),
                         rtt_ms: p.rtt_ms,
-                        nat_type: "-".to_string(),
-                        protos: Vec::new(),
+                        nat_type: if p.nat_type.is_empty() {
+                            "-".to_string()
+                        } else {
+                            p.nat_type.clone()
+                        },
+                        protos: p.protos.clone(),
                     },
                 );
                 let prev_len = self.config.saved_peers.len();
@@ -845,10 +626,13 @@ impl EngineRuntime {
             offline.sort_by(|a, b| a.virtual_ipv4.cmp(&b.virtual_ipv4));
             merged.extend(offline);
 
-            let fallback_ip = svc
-                .virtual_ipv4
-                .clone()
-                .or_else(detect_external_easytier_ip);
+            let fallback_ip = if self.config.has_network_credentials() {
+                svc.virtual_ipv4
+                    .clone()
+                    .or_else(detect_external_easytier_ip)
+            } else {
+                svc.virtual_ipv4.clone()
+            };
             let host_addr = worker
                 .as_ref()
                 .and_then(|w| w.listening_addr.clone())
@@ -860,6 +644,8 @@ impl EngineRuntime {
                 st.config = self.config.clone();
                 st.mesh_status = if let Some(err) = svc.last_error {
                     MeshStatus::Error(err)
+                } else if !self.config.has_network_credentials() && fallback_ip.is_none() {
+                    MeshStatus::Stopped
                 } else {
                     MeshStatus::Running {
                         virtual_ipv4: fallback_ip,
@@ -874,14 +660,16 @@ impl EngineRuntime {
                         temporary_for_session: false,
                     }
                 };
-                st.host_status = if svc.allow_incoming {
-                    HostServiceStatus::SystemServiceManaged {
-                        addr: host_addr,
-                        under_control_client,
-                    }
-                } else {
-                    HostServiceStatus::Off
-                };
+                if win_service::service_manages_desktop_host() {
+                    st.host_status = if svc.allow_incoming {
+                        HostServiceStatus::SystemServiceManaged {
+                            addr: host_addr,
+                            under_control_client,
+                        }
+                    } else {
+                        HostServiceStatus::Off
+                    };
+                }
                 st.peers = merged;
             }
             self.notify(GuiWake::StateChanged);
@@ -897,114 +685,12 @@ impl EngineRuntime {
             } else {
                 st.mesh_status = MeshStatus::Starting("系统服务正在初始化组网...".to_string());
             }
-            st.host_status = HostServiceStatus::SystemServiceManaged {
-                addr: None,
-                under_control_client: None,
-            };
-        }
-        self.notify(GuiWake::StateChanged);
-    }
-
-    #[cfg(feature = "embedded-easytier")]
-    fn apply_mesh_snapshot(
-        &mut self,
-        snap: MeshRuntimeSnapshot,
-        lazy_p2p: bool,
-        temporary_for_session: bool,
-    ) {
-        let mut config_dirty = false;
-        let mut mode_map = HashMap::new();
-        let mut online_ips = HashMap::new();
-
-        for p in &snap.peers {
-            if p.is_public_server {
-                continue;
+            if win_service::service_manages_desktop_host() {
+                st.host_status = HostServiceStatus::SystemServiceManaged {
+                    addr: None,
+                    under_control_client: None,
+                };
             }
-            let Some(ip) = p.virtual_ipv4.clone() else {
-                continue;
-            };
-            if snap.my_virtual_ipv4.as_deref() == Some(ip.as_str()) {
-                continue;
-            }
-            let os_hint = guess_os_from_hostname(&p.hostname).to_string();
-            mode_map.insert(ip.clone(), p.link_mode.clone());
-            online_ips.insert(
-                ip.clone(),
-                PeerCardModel {
-                    hostname: if p.hostname.is_empty() {
-                        ip.clone()
-                    } else {
-                        p.hostname.clone()
-                    },
-                    virtual_ipv4: ip.clone(),
-                    os_hint: os_hint.clone(),
-                    online: true,
-                    link_mode: Some(p.link_mode.clone()),
-                    rtt_ms: p.rtt_ms,
-                    nat_type: p.nat_type.clone(),
-                    protos: p.protos.clone(),
-                },
-            );
-
-            let prev_len = self.config.saved_peers.len();
-            self.config
-                .upsert_saved_peer(&p.hostname, &ip, &os_hint, p.rtt_ms);
-            if self.config.saved_peers.len() != prev_len {
-                config_dirty = true;
-            }
-        }
-
-        if config_dirty {
-            let _ = self.config.save();
-        }
-
-        *self.latest_peer_modes.lock().unwrap() = mode_map;
-
-        let mut merged: Vec<PeerCardModel> = online_ips.values().cloned().collect();
-        merged.sort_by(|a, b| a.virtual_ipv4.cmp(&b.virtual_ipv4));
-
-        let mut offline: Vec<PeerCardModel> = self
-            .config
-            .saved_peers
-            .iter()
-            .filter(|sp| {
-                !online_ips.contains_key(&sp.virtual_ipv4)
-                    && snap.my_virtual_ipv4.as_deref() != Some(sp.virtual_ipv4.as_str())
-            })
-            .map(|sp| PeerCardModel {
-                hostname: sp.hostname.clone(),
-                virtual_ipv4: sp.virtual_ipv4.clone(),
-                os_hint: sp.os_hint.clone(),
-                online: false,
-                link_mode: None,
-                rtt_ms: sp.last_rtt_ms,
-                nat_type: "-".to_string(),
-                protos: Vec::new(),
-            })
-            .collect();
-        offline.sort_by(|a, b| a.virtual_ipv4.cmp(&b.virtual_ipv4));
-        merged.extend(offline);
-
-        {
-            let mut st = self.state.lock().unwrap();
-            st.config = self.config.clone();
-            st.mesh_status = if let Some(err) = snap.error_msg {
-                MeshStatus::Error(err)
-            } else {
-                MeshStatus::Running {
-                    virtual_ipv4: snap.my_virtual_ipv4,
-                    my_hostname: if snap.my_hostname.is_empty() {
-                        local_hostname()
-                    } else {
-                        snap.my_hostname
-                    },
-                    nat_type: snap.my_nat_type,
-                    public_ips: snap.my_public_ips,
-                    lazy_p2p,
-                    temporary_for_session,
-                }
-            };
-            st.peers = merged;
         }
         self.notify(GuiWake::StateChanged);
     }
@@ -1125,7 +811,6 @@ impl EngineRuntime {
         target_ip: String,
         view_only: bool,
         access_password: Option<String>,
-        cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     ) {
         // 先中断旧连接（若有）
         self.cancel_or_disconnect_session().await;
@@ -1137,7 +822,7 @@ impl EngineRuntime {
         };
 
         if !self.config.has_network_credentials() {
-            self.set_toast("请先在「网络配置与安全」填写私人网络名称与密钥", true);
+            self.set_toast("请先在「设置 → 私人网络」填写私人网络名称与密钥", true);
             return;
         }
 
@@ -1153,56 +838,59 @@ impl EngineRuntime {
         }
         self.notify(GuiWake::StateChanged);
 
-        // 若尚未组网，自动以按需打洞 (lazy_p2p=true) 启动组网！
-        let mut started_temp_mesh = false;
-        let mesh_was_active = self.state.lock().unwrap().mesh_status.is_active();
-        if !mesh_was_active {
-            if let Err(e) = self.ensure_mesh_started(true, true).await {
+        // 确保系统守护服务（或外部 EasyTier 网卡）已分配虚拟 IP；若服务正在初始化则最多等待 10 秒
+        if self.current_mesh_ip().is_none() {
+            let svc_active = win_service::query_service_state().is_active();
+            if !svc_active && detect_external_easytier_ip().is_none() {
                 self.state.lock().unwrap().session_status = SessionStatus::Idle;
-                self.set_toast(format!("{e:#}"), true);
+                self.set_toast(
+                    format!(
+                        "{}未运行，请先点击左下角「安装并启动服务」或在「设置 → 系统服务」开启",
+                        win_service::platform_service_label()
+                    ),
+                    true,
+                );
                 return;
             }
-            started_temp_mesh = true;
-        }
 
-        // 若刚启动内嵌组网，等待获取本机虚拟 IP（最长 12 秒）
-        #[cfg(feature = "embedded-easytier")]
-        if let Some(slot) = &self.embedded_mesh {
-            let mesh = slot.mesh.clone();
-            let lazy_p2p = slot.lazy_p2p;
-            let temp = slot.temporary_for_session;
-            if self.current_mesh_ip().is_none() {
+            if svc_active {
+                self.auto_sync_existing_creds_to_service();
                 self.state.lock().unwrap().session_status = SessionStatus::Connecting {
                     target_name: target_name.clone(),
                     target_ip: target_ip_clean.clone(),
-                    stage: "正在加入私人网络并分配虚拟 IP...".to_string(),
+                    stage: "正在等待系统服务分配虚拟 IP...".to_string(),
                 };
                 self.notify(GuiWake::StateChanged);
 
                 let wait_start = Instant::now();
-                let mut got_ip_at: Option<Instant> = None;
-                while wait_start.elapsed() < Duration::from_secs(12) {
-                    if let Ok(snap) = mesh.snapshot().await {
-                        let peer_seen = snap
-                            .peers
-                            .iter()
-                            .any(|p| p.virtual_ipv4.as_deref() == Some(target_ip_clean.as_str()));
-                        let has_my_ip = snap.my_virtual_ipv4.is_some();
-                        self.apply_mesh_snapshot(snap, lazy_p2p, temp);
-                        if has_my_ip {
-                            let t0 = *got_ip_at.get_or_insert_with(Instant::now);
-                            if peer_seen || t0.elapsed() >= Duration::from_secs(2) {
-                                break;
-                            }
-                        }
+                while wait_start.elapsed() < Duration::from_secs(10) {
+                    self.apply_system_service_live_status();
+                    if self.current_mesh_ip().is_some() {
+                        break;
                     }
-                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    if matches!(self.state.lock().unwrap().mesh_status, MeshStatus::Error(_)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
+            } else {
+                self.reconcile_background_services().await;
+            }
+
+            if self.current_mesh_ip().is_none() {
+                let err_hint = match &self.state.lock().unwrap().mesh_status {
+                    MeshStatus::Error(e) => format!("系统服务组网异常: {e}"),
+                    _ => "系统守护服务暂未分配到虚拟 IP，请检查「设置 → 系统服务」与网络配置"
+                        .to_string(),
+                };
+                self.state.lock().unwrap().session_status = SessionStatus::Idle;
+                self.set_toast(err_hint, true);
+                return;
             }
         }
 
         // 抢跑预打洞：立即向目标虚拟 IP 丢弃端口 (UDP/9) 发 1 字节探测包，
-        // 在 lazy_p2p 模式下以 0ms 延迟瞬间触发内核 Patch 11a（控制面精准单点唤醒）与 Patch 11b（短窗 OSPF 兜底）！
+        // 经由系统守护服务创建的虚拟网卡触发内核 Patch 11a（控制面精准单点唤醒）与 Patch 11b（短窗 OSPF 兜底）！
         fire_udp_wake_probe(parsed_ip);
 
         let target_addr = SocketAddr::new(parsed_ip, self.config.desktop_port);
@@ -1283,25 +971,17 @@ impl EngineRuntime {
                     (wake)(GuiWake::StateChanged);
                 }
             }
-
-            if started_temp_mesh {
-                // 通知主循环检查是否回收按需临时组网
-                let _ = cmd_tx.send(EngineCommand::CancelOrDisconnect);
-            }
         });
 
         self.active_session = Some(ActiveSessionTask {
             cancel_tx,
             ctrl_tx: ctrl_cmd_tx,
             task,
-            started_temp_mesh,
         });
     }
 
     async fn cancel_or_disconnect_session(&mut self) {
-        let mut should_cleanup_temp_mesh = false;
         if let Some(sess) = self.active_session.take() {
-            should_cleanup_temp_mesh = sess.started_temp_mesh;
             let _ = sess.cancel_tx.send(true);
             let _ = timeout(Duration::from_secs(2), sess.task).await;
         }
@@ -1315,22 +995,6 @@ impl EngineRuntime {
             }
         }
         self.notify(GuiWake::StateChanged);
-
-        // 若是纯按需连接拉起的临时组网（且用户既没开常驻组网也没开允许被控），断开后自动收回
-        if should_cleanup_temp_mesh && !self.config.always_on_mesh && !self.config.allow_incoming {
-            #[cfg(feature = "embedded-easytier")]
-            let is_temp = self
-                .embedded_mesh
-                .as_ref()
-                .map(|m| m.temporary_for_session)
-                .unwrap_or(false);
-            #[cfg(not(feature = "embedded-easytier"))]
-            let is_temp = false;
-
-            if is_temp {
-                self.stop_embedded_mesh().await;
-            }
-        }
     }
 }
 
@@ -1589,7 +1253,7 @@ async fn run_viewer_session_task(
     }
 
     let desktop = (welcome.display_width, welcome.display_height);
-    ensure!(
+    anyhow::ensure!(
         desktop.0 > 0
             && desktop.1 > 0
             && desktop.0.max(desktop.1) <= 8192
@@ -2115,11 +1779,11 @@ async fn engine_loop(
         input_tx,
         clipboard_sync,
         wake,
-        embedded_mesh: None,
         running_host: None,
         active_session: None,
         latest_peer_modes: Arc::new(Mutex::new(HashMap::new())),
         last_host_bind_attempt: Instant::now() - Duration::from_secs(10),
+        synced_user_creds_to_svc: false,
     };
 
     // 启动即完成一次状态探测与后台自动就绪
@@ -2153,19 +1817,13 @@ async fn engine_loop(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     EngineCommand::SaveConfig(new_cfg) => {
-                        let net_changed = EngineRuntime::config_network_key(&rt.config)
-                            != EngineRuntime::config_network_key(&new_cfg);
                         rt.config = new_cfg;
                         if let Err(e) = rt.config.save() {
                             rt.set_toast(format!("保存配置失败: {e:#}"), true);
                         } else {
                             rt.config.sync_to_service_config_if_present();
                             rt.state.lock().unwrap().config = rt.config.clone();
-                            rt.set_toast("配置已保存并生效", false);
-                        }
-                        if net_changed && rt.embedded_mesh.is_some() {
-                            rt.stop_host().await;
-                            rt.stop_embedded_mesh().await;
+                            rt.set_toast("配置已保存并同步到系统服务", false);
                         }
                         rt.reconcile_background_services().await;
                     }
@@ -2177,28 +1835,14 @@ async fn engine_loop(
                         if win_service::query_service_state().is_active() {
                             rt.set_toast(
                                 if enabled {
-                                    "已同步系统服务切为常驻组网模式"
+                                    "已同步系统服务切为后台常驻组网模式"
                                 } else {
                                     "已同步系统服务切回按需打洞待机模式"
                                 },
                                 false,
                             );
-                        } else if enabled {
-                            if let Err(e) = rt.ensure_mesh_started(false, false).await {
-                                rt.set_toast(format!("{e:#}"), true);
-                            } else {
-                                rt.set_toast("已开启常驻组网（自动维持 P2P 隧道）", false);
-                            }
-                        } else if !rt.config.allow_incoming && rt.active_session.is_none() {
-                            rt.stop_embedded_mesh().await;
-                            rt.set_toast("已切回按需组网（空闲零打洞）", false);
-                        } else if rt.embedded_mesh.is_some() {
-                            // 切换到 lazy_p2p=true 轻量待机
-                            if let Err(e) = rt.ensure_mesh_started(true, false).await {
-                                rt.set_toast(format!("{e:#}"), true);
-                            } else {
-                                rt.set_toast("已切回按需打洞待机模式", false);
-                            }
+                        } else {
+                            rt.set_toast("配置已保存，请先启动系统守护服务以生效", true);
                         }
                         rt.reconcile_background_services().await;
                     }
@@ -2208,38 +1852,28 @@ async fn engine_loop(
                         rt.config.sync_to_service_config_if_present();
                         rt.state.lock().unwrap().config = rt.config.clone();
                         if win_service::query_service_state().is_active() {
-                            rt.set_toast(
-                                if enabled {
-                                    "已同步系统服务开启允许被控（支持锁屏/UAC）"
-                                } else {
-                                    "已同步系统服务暂停被控监听"
-                                },
-                                false,
-                            );
-                        } else if !enabled {
-                            rt.stop_host().await;
-                            if !rt.config.always_on_mesh && rt.active_session.is_none() {
-                                rt.stop_embedded_mesh().await;
+                            if win_service::service_manages_desktop_host() {
+                                rt.set_toast(
+                                    if enabled {
+                                        "已同步系统服务开启允许被控（支持锁屏/UAC）"
+                                    } else {
+                                        "已同步系统服务暂停被控监听"
+                                    },
+                                    false,
+                                );
+                            } else if enabled {
+                                rt.reconcile_host_service().await;
+                                rt.set_toast("已开启允许被控监听", false);
+                            } else {
+                                rt.stop_host().await;
+                                rt.set_toast("已关闭被控监听", false);
                             }
-                            rt.set_toast("已关闭被控监听", false);
                         } else {
-                            rt.reconcile_background_services().await;
-                            rt.set_toast("已开启允许被控", false);
+                            if !enabled {
+                                rt.stop_host().await;
+                            }
+                            rt.set_toast("配置已保存，请先启动系统守护服务以生效", true);
                         }
-                    }
-                    EngineCommand::StartMeshNow => {
-                        let lazy = !rt.config.always_on_mesh;
-                        if let Err(e) = rt.ensure_mesh_started(lazy, false).await {
-                            rt.set_toast(format!("{e:#}"), true);
-                        } else {
-                            rt.reconcile_background_services().await;
-                        }
-                    }
-                    EngineCommand::StopMeshNow => {
-                        rt.cancel_or_disconnect_session().await;
-                        rt.stop_host().await;
-                        rt.stop_embedded_mesh().await;
-                        rt.set_toast("组网服务已停止", false);
                     }
                     EngineCommand::RunQuickDoctor => {
                         let peers = if rt.config.bootstrap_peers.is_empty() {
@@ -2301,7 +1935,6 @@ async fn engine_loop(
                             target_ip,
                             view_only,
                             access_password,
-                            cmd_tx.clone(),
                         )
                         .await;
                     }
@@ -2364,67 +1997,55 @@ async fn engine_loop(
                         }
                     }
                     EngineCommand::InstallWindowsService => {
-                        if !rt.config.has_network_credentials() {
-                            rt.set_toast(
-                                "请先填写并保存「私人网络名称」与「网络密钥」，再安装 Windows 系统服务",
-                                true,
-                            );
-                        } else if !is_process_elevated() {
-                            rt.set_toast(
-                                "安装系统服务需要管理员权限，请先点击左下角「管理员重启」",
-                                true,
-                            );
-                        } else {
-                            // 先释放本进程的桌面监听与 Wintun 虚拟网卡，避免与新启动的 SYSTEM 服务冲突
-                            rt.stop_host().await;
-                            rt.stop_embedded_mesh().await;
-                            let cfg_clone = rt.config.clone();
-                            let res = tokio::task::spawn_blocking(move || {
-                                win_service::install_and_start_service(&cfg_clone)
-                            })
-                            .await;
-                            match res {
-                                Ok(Ok(())) => {
-                                    rt.set_toast(
-                                        "Windows 系统服务已安装并启动！现已支持锁屏解锁、UAC 控制与开机无人值守直连",
-                                        false,
-                                    );
-                                }
-                                Ok(Err(e)) => {
-                                    rt.set_toast(format!("安装系统服务失败: {e:#}"), true);
-                                }
-                                Err(e) => {
-                                    rt.set_toast(format!("安装系统服务任务异常: {e}"), true);
-                                }
+                        // 先释放本进程可能占用的被控监听端口；安装器会按平台安全提权（UAC / osascript / pkexec），
+                        // 仅短暂提权 CLI 助手，GUI 始终以普通用户运行。
+                        rt.stop_host().await;
+                        let cfg_clone = rt.config.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            win_service::install_and_start_service(&cfg_clone)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(())) => {
+                                rt.synced_user_creds_to_svc = true;
+                                rt.set_toast(
+                                    format!(
+                                        "{}已安装并启动！虚拟组网现由系统后台服务自动守护",
+                                        win_service::platform_service_label()
+                                    ),
+                                    false,
+                                );
                             }
-                            rt.reconcile_background_services().await;
+                            Ok(Err(e)) => {
+                                rt.set_toast(format!("安装系统服务失败: {e:#}"), true);
+                            }
+                            Err(e) => {
+                                rt.set_toast(format!("安装系统服务任务异常: {e}"), true);
+                            }
                         }
+                        rt.reconcile_background_services().await;
                     }
                     EngineCommand::UninstallWindowsService => {
-                        if !is_process_elevated() {
-                            rt.set_toast(
-                                "卸载系统服务需要管理员权限，请先点击左下角「管理员重启」",
-                                true,
-                            );
-                        } else {
-                            let res = tokio::task::spawn_blocking(win_service::uninstall_service)
-                                .await;
-                            match res {
-                                Ok(Ok(())) => {
-                                    rt.set_toast(
-                                        "Windows 系统服务已停止并卸载，已恢复绿色便携模式",
-                                        false,
-                                    );
-                                }
-                                Ok(Err(e)) => {
-                                    rt.set_toast(format!("卸载系统服务失败: {e:#}"), true);
-                                }
-                                Err(e) => {
-                                    rt.set_toast(format!("卸载系统服务任务异常: {e}"), true);
-                                }
+                        rt.cancel_or_disconnect_session().await;
+                        rt.stop_host().await;
+                        let res =
+                            tokio::task::spawn_blocking(win_service::uninstall_service).await;
+                        match res {
+                            Ok(Ok(())) => {
+                                rt.synced_user_creds_to_svc = false;
+                                rt.set_toast(
+                                    format!("{}已停止并卸载", win_service::platform_service_label()),
+                                    false,
+                                );
                             }
-                            rt.reconcile_background_services().await;
+                            Ok(Err(e)) => {
+                                rt.set_toast(format!("卸载系统服务失败: {e:#}"), true);
+                            }
+                            Err(e) => {
+                                rt.set_toast(format!("卸载系统服务任务异常: {e}"), true);
+                            }
                         }
+                        rt.reconcile_background_services().await;
                     }
                     EngineCommand::CheckForUpdates { manual } => {
                         let busy = matches!(
@@ -2637,7 +2258,6 @@ async fn engine_loop(
                     EngineCommand::Shutdown => {
                         rt.cancel_or_disconnect_session().await;
                         rt.stop_host().await;
-                        rt.stop_embedded_mesh().await;
                         break;
                     }
                 }

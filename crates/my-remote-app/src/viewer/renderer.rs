@@ -182,6 +182,7 @@ pub struct Renderer {
     desktop_group: Option<wgpu::BindGroup>,
     scale_mode: ScaleMode,
     pan_origin: [u32; 2],
+    top_inset_px: u32,
     egui_renderer: egui_wgpu::Renderer,
 }
 
@@ -207,8 +208,24 @@ impl Renderer {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .context("无兼容的图形交换链")?;
-        // 优先选用 Mailbox（低延迟无撕裂）或 AutoNoVsync，避免 Fifo 在高帧率下引入额外排队延迟
+        // 优先选用非 sRGB 交换链（Bgra8Unorm / Rgba8Unorm），严格对齐 egui-wgpu 渲染规范：
+        // egui 的顶点颜色与抗锯齿羽化均为 sRGB 预乘设计，若绑定 sRGB 交换链会被线性着色器二次压暗，
+        // 导致浅色模式下圆角控件与半透明描边出现灰黑线框；同时优先 Mailbox 降低排队延迟。
         let caps = surface.get_capabilities(&adapter);
+        if let Some(fmt) = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                )
+            })
+            .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
+        {
+            config.format = fmt;
+        }
         if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             config.present_mode = wgpu::PresentMode::Mailbox;
         }
@@ -280,6 +297,7 @@ impl Renderer {
             desktop_group: None,
             scale_mode: ScaleMode::Fit,
             pan_origin: [0, 0],
+            top_inset_px: 0,
             egui_renderer,
         })
     }
@@ -293,6 +311,39 @@ impl Renderer {
     #[allow(dead_code)]
     pub fn surface_size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
+    }
+
+    fn srgb_u8_to_linear(c: u8) -> f64 {
+        let v = (c as f64) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn surface_clear_color(surface_is_srgb: bool, draw_desktop: bool) -> wgpu::Color {
+        // 远控画布底色使用深邃黑蓝 #090C12，主界面则跟随当前深/浅色主题的 CANVAS 色，消除缩放闪烁
+        let (r, g, b) = if draw_desktop || !crate::gui::is_light_theme() {
+            (9u8, 12u8, 18u8)
+        } else {
+            (243u8, 245u8, 249u8)
+        };
+        if surface_is_srgb {
+            wgpu::Color {
+                r: Self::srgb_u8_to_linear(r),
+                g: Self::srgb_u8_to_linear(g),
+                b: Self::srgb_u8_to_linear(b),
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color {
+                r: (r as f64) / 255.0,
+                g: (g as f64) / 255.0,
+                b: (b as f64) / 255.0,
+                a: 1.0,
+            }
+        }
     }
 
     fn create_r8_texture(&self, label: &str, width: u32, height: u32) -> wgpu::Texture {
@@ -467,19 +518,28 @@ impl Renderer {
         self.sync_uniform();
     }
 
+    /// 窗口化远控时为顶部 36px 自绘状态栏留出物理像素安全区（全屏或主界面传 0）
+    pub fn set_top_inset_px(&mut self, inset_px: u32) {
+        if self.top_inset_px != inset_px {
+            self.top_inset_px = inset_px;
+            self.sync_uniform();
+        }
+    }
+
     fn sync_uniform(&self) {
+        let avail_h = self.config.height.saturating_sub(self.top_inset_px).max(1);
         let desk = if self.desktop_size.0 > 0 {
             self.desktop_size
         } else {
-            (self.config.width.max(1), self.config.height.max(1))
+            (self.config.width.max(1), avail_h)
         };
         let (dx, dy, dw, dh, max_px, max_py) =
-            compute_viewport_layout((self.config.width, self.config.height), desk, self.scale_mode);
+            compute_viewport_layout((self.config.width, avail_h), desk, self.scale_mode);
         let px = self.pan_origin[0].min(max_px) as f32;
         let py = self.pan_origin[1].min(max_py) as f32;
         let uniform = ViewportUniform {
             pan_origin: [px, py],
-            dst_origin: [dx, dy],
+            dst_origin: [dx, dy + self.top_inset_px as f32],
             dst_size: [dw, dh],
             desktop_size: [desk.0 as f32, desk.1 as f32],
             mode: if self.scale_mode == ScaleMode::OneToOne {
@@ -707,6 +767,7 @@ impl Renderer {
         );
 
         let view = target.texture.create_view(&Default::default());
+        let clear = Self::surface_clear_color(self.config.format.is_srgb(), draw_desktop);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Main UI + Desktop Hybrid Pass"),
@@ -714,12 +775,7 @@ impl Renderer {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.043,
-                            g: 0.055,
-                            b: 0.078,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -729,9 +785,21 @@ impl Renderer {
             });
             if draw_desktop && self.has_frame_content {
                 if let Some(group) = &self.desktop_group {
+                    let inset = self.top_inset_px.min(self.config.height.saturating_sub(1));
+                    if inset > 0 {
+                        pass.set_scissor_rect(
+                            0,
+                            inset,
+                            self.config.width.max(1),
+                            self.config.height.saturating_sub(inset).max(1),
+                        );
+                    }
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(0, group, &[]);
                     pass.draw(0..3, 0..1);
+                    if inset > 0 {
+                        pass.set_scissor_rect(0, 0, self.config.width.max(1), self.config.height.max(1));
+                    }
                 }
             }
             self.egui_renderer
@@ -759,6 +827,7 @@ impl Renderer {
             Err(e) => return Err(e.into()),
         };
         let view = target.texture.create_view(&Default::default());
+        let clear = Self::surface_clear_color(self.config.format.is_srgb(), true);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -767,12 +836,7 @@ impl Renderer {
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.043,
-                            g: 0.055,
-                            b: 0.078,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],

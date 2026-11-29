@@ -20,10 +20,12 @@ mod sidebar;
 mod state;
 mod theme;
 mod widgets;
+#[cfg(test)]
+mod snapshot_test;
 
 use crate::config::ScaleMode;
 use crate::engine::{
-    relaunch_as_admin, spawn_engine, EngineCommand, EngineHandle, EngineUiSnapshot, GuiWake,
+    spawn_engine, EngineCommand, EngineHandle, EngineUiSnapshot, GuiWake,
     SessionStatus,
 };
 use crate::tray::{acquire_single_instance_or_wake, SystemTrayHandle, TrayAction};
@@ -41,11 +43,63 @@ use winit::event_loop::{ControlFlow, EventLoopBuilder};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Icon as WinitIcon, WindowBuilder};
 
-const APP_ICON_32_RGBA: &[u8] = include_bytes!("../../../../assets/icon_32.rgba");
+const APP_ICON_128_RGBA: &[u8] = include_bytes!("../../assets/icon_128.rgba");
+
+pub fn is_light_theme() -> bool {
+    theme::is_light()
+}
 
 fn load_window_icon() -> Option<WinitIcon> {
-    WinitIcon::from_rgba(APP_ICON_32_RGBA.to_vec(), 32, 32).ok()
+    WinitIcon::from_rgba(APP_ICON_128_RGBA.to_vec(), 128, 128).ok()
 }
+
+#[cfg(windows)]
+fn apply_win11_window_chrome(window: &winit::window::Window, light: bool) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const core::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    let hwnd = window_native_hwnd(window);
+    if hwnd == 0 {
+        return;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+    let dark_val: i32 = if light { 0 } else { 1 };
+    let corner_val: u32 = DWMWCP_ROUND;
+    // COLORREF = 0x00BBGGRR: 深色 #1F293B -> 0x003B291F, 浅色 #C7D2E2 -> 0x00E2D2C7
+    let border_colorref: u32 = if light { 0x00E2_D2C7 } else { 0x003B_291F };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_val as *const i32).cast(),
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner_val as *const u32).cast(),
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_colorref as *const u32).cast(),
+            4,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_win11_window_chrome(_window: &winit::window::Window, _light: bool) {}
 
 #[cfg(windows)]
 fn window_native_hwnd(window: &winit::window::Window) -> isize {
@@ -66,6 +120,40 @@ fn window_native_hwnd(_window: &winit::window::Window) -> isize {
 }
 
 const APP_TITLE: &str = "Lucidesk 澄屏 · 跨平台 4:4:4 P2P 远程桌面";
+
+fn session_top_inset_px(window: &winit::window::Window, is_connected: bool) -> u32 {
+    if is_connected && window.fullscreen().is_none() {
+        (chrome::SESSION_BAR_H * window.scale_factor() as f32).round() as u32
+    } else {
+        0
+    }
+}
+
+fn remote_viewport_size(window: &winit::window::Window, is_connected: bool) -> PhysicalSize<u32> {
+    let sz = window.inner_size();
+    let inset = session_top_inset_px(window, is_connected);
+    PhysicalSize::new(sz.width, sz.height.saturating_sub(inset).max(1))
+}
+
+fn map_window_cursor_to_remote(
+    cursor_px: (f64, f64),
+    window: &winit::window::Window,
+    desktop: (u32, u32),
+    scale_mode: ScaleMode,
+    pan_origin: [i32; 2],
+) -> Option<(i32, i32)> {
+    let inset = session_top_inset_px(window, true) as f64;
+    if cursor_px.1 < inset {
+        return None;
+    }
+    renderer::map_window_px_to_remote(
+        (cursor_px.0, cursor_px.1 - inset),
+        remote_viewport_size(window, true),
+        desktop,
+        scale_mode,
+        pan_origin,
+    )
+}
 
 pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> {
     // Windows 单实例保护：若后台托盘已存在运行中的 GUI 实例，则直接唤醒它并优雅退出当前进程
@@ -191,22 +279,25 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
     ui_state.focused = window_visible && window.has_focus();
     ui_state.system_dark = !matches!(window.theme(), Some(winit::window::Theme::Light));
     let mut applied_window_theme = ui_state.theme_mode;
-    let sync_window_theme = |w: &winit::window::Window, mode: state::ThemeMode| {
+    let mut applied_effective_light = ui_state.effective_light();
+    let sync_window_theme = |w: &winit::window::Window, mode: state::ThemeMode, light: bool| {
         let target = match mode {
             state::ThemeMode::Dark => Some(winit::window::Theme::Dark),
             state::ThemeMode::Light => Some(winit::window::Theme::Light),
             state::ThemeMode::System => None,
         };
         w.set_theme(target);
+        apply_win11_window_chrome(w, light);
     };
-    sync_window_theme(&window, applied_window_theme);
-    theme::apply_kind(
+    sync_window_theme(&window, applied_window_theme, applied_effective_light);
+    theme::apply_appearance(
         &egui_ctx,
         if ui_state.effective_light() {
             theme::ThemeKind::Light
         } else {
             theme::ThemeKind::Dark
         },
+        ui_state.accent,
     );
     let mut modifiers = ModifiersState::empty();
     renderer.set_scale_mode(ui_state.scale_mode);
@@ -315,7 +406,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                         ScaleMode::Stretch | ScaleMode::CustomPercent(_) => ScaleMode::Fit,
                     };
                     if !renderer::can_pan_viewport(
-                        window.inner_size(),
+                        remote_viewport_size(&window, true),
                         info.desktop_size,
                         ui_state.scale_mode,
                     ) {
@@ -324,7 +415,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                     renderer::clamp_pan_origin(
                         &mut ui_state.pan_origin,
                         info.desktop_size,
-                        window.inner_size(),
+                        remote_viewport_size(&window, true),
                         ui_state.scale_mode,
                     );
                     renderer.set_scale_mode(ui_state.scale_mode);
@@ -356,7 +447,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 let snap = engine.snapshot();
                 if let SessionStatus::Connected(info) = &snap.session_status {
                     if renderer::can_pan_viewport(
-                        window.inner_size(),
+                        remote_viewport_size(&window, true),
                         info.desktop_size,
                         ui_state.scale_mode,
                     ) {
@@ -424,7 +515,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             renderer::clamp_pan_origin(
                                 &mut ui_state.pan_origin,
                                 info.desktop_size,
-                                size,
+                                remote_viewport_size(&window, true),
                                 ui_state.scale_mode,
                             );
                             renderer.pan(
@@ -460,7 +551,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             ui_state.show_modal_password = false;
                         }
 
-                        // 检测连接/断开状态转换
+                        // 检测连接/断开状态转换（全程保持一体化无边框窗口，窗口化远控顶部呈现 36px 自绘状态条）
                         if is_connected && !ui_state.was_connected {
                             ui_state.was_connected = true;
                             ui_state.scale_mode = snap.config.default_scale_mode;
@@ -471,9 +562,6 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             ui_state.password_focused_once = false;
                             renderer.set_scale_mode(ui_state.scale_mode);
                             renderer.pan(0, 0);
-                            // 远控画面铺满整个客户区：窗口化远控时临时恢复系统标题栏（显示实时链路信息、可拖动）
-                            #[cfg(not(target_os = "macos"))]
-                            window.set_decorations(true);
                         } else if !is_connected && ui_state.was_connected {
                             ui_state.was_connected = false;
                             ui_state.pan_mode = false;
@@ -481,14 +569,13 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             ui_state.hud.dragging = false;
                             ui_state.custom_cursor_tex = None;
                             renderer.clear_desktop();
+                            renderer.set_top_inset_px(0);
                             if window.fullscreen().is_some() {
                                 window.set_fullscreen(None);
                             }
                             window.set_title(APP_TITLE);
-                            // 回到工作台：重新启用一体化自绘标题栏
-                            #[cfg(not(target_os = "macos"))]
-                            window.set_decorations(false);
                         }
+                        renderer.set_top_inset_px(session_top_inset_px(&window, is_connected));
 
                         // 若处于远控连接中，按 NV12 硬件视频层 + 4:4:4 多脏区无损层增量上传 GPU
                         if is_connected {
@@ -500,7 +587,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                         renderer::clamp_pan_origin(
                                             &mut ui_state.pan_origin,
                                             fb.desktop_size,
-                                            window.inner_size(),
+                                            remote_viewport_size(&window, true),
                                             ui_state.scale_mode,
                                         );
                                         renderer.pan(
@@ -555,14 +642,16 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             .map(|m| (m.size().width, m.size().height));
                         let prev_scale_mode = ui_state.scale_mode;
                         ui_state.window_maximized = window.is_maximized();
-                        theme::apply_kind(
+                        theme::apply_appearance(
                             &egui_ctx,
                             if ui_state.effective_light() {
                                 theme::ThemeKind::Light
                             } else {
                                 theme::ThemeKind::Dark
                             },
+                            ui_state.accent,
                         );
+                        let viewport_px = remote_viewport_size(&window, is_connected);
                         let full_output = egui_ctx.run(raw_input, |ctx| {
                             render_ui(
                                 ctx,
@@ -571,7 +660,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                 &engine,
                                 is_fullscreen,
                                 local_monitor_px,
-                                window.inner_size(),
+                                viewport_px,
                             );
                         });
                         egui_state.handle_platform_output(
@@ -595,9 +684,17 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                         }
 
                         // 应用 UI 触发的窗口/渲染动作
-                        if ui_state.theme_mode != applied_window_theme {
+                        let cur_light = ui_state.effective_light();
+                        if ui_state.theme_mode != applied_window_theme
+                            || cur_light != applied_effective_light
+                        {
                             applied_window_theme = ui_state.theme_mode;
-                            sync_window_theme(&window, applied_window_theme);
+                            applied_effective_light = cur_light;
+                            sync_window_theme(
+                                &window,
+                                applied_window_theme,
+                                applied_effective_light,
+                            );
                         }
                         if let Some(cmd) = ui_state.window_cmd.take() {
                             match cmd {
@@ -656,10 +753,11 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                         renderer.set_scale_mode(ui_state.scale_mode);
                         if ui_state.scale_mode != prev_scale_mode {
                             if let SessionStatus::Connected(info) = &snap.session_status {
+                                let vp = remote_viewport_size(&window, true);
                                 renderer::clamp_pan_origin(
                                     &mut ui_state.pan_origin,
                                     info.desktop_size,
-                                    window.inner_size(),
+                                    vp,
                                     ui_state.scale_mode,
                                 );
                                 renderer.pan(
@@ -667,7 +765,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                     ui_state.pan_origin[1] as u32,
                                 );
                                 if !renderer::can_pan_viewport(
-                                    window.inner_size(),
+                                    vp,
                                     info.desktop_size,
                                     ui_state.scale_mode,
                                 ) {
@@ -690,26 +788,6 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                 window.set_fullscreen(None);
                             }
                         }
-                        if ui_state.request_relaunch_admin {
-                            ui_state.request_relaunch_admin = false;
-                            // 先释放单实例互斥体，防止提权重启的新实例被误判为重复打开
-                            let _ = single_instance_guard.take();
-                            match relaunch_as_admin() {
-                                Ok(()) => {
-                                    if let Some(hook) = &kbd_hook {
-                                        hook.set_active(false);
-                                    }
-                                    engine.send(EngineCommand::Shutdown);
-                                    target.exit();
-                                    return;
-                                }
-                                Err(e) => {
-                                    single_instance_guard = acquire_single_instance_or_wake();
-                                    engine.state.lock().unwrap().toast =
-                                        Some((format!("管理员提权未完成: {e:#}"), true));
-                                }
-                            }
-                        }
 
                         // 同步 Windows 低级键盘钩子激活状态（确保只读/平移/隐藏托盘/关闭热键透传/断连时立即放行本机按键）
                         if let Some(hook) = &kbd_hook {
@@ -722,7 +800,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                         && ui_state.capture_hotkeys
                                         && !egui_ctx.wants_keyboard_input(),
                                     renderer::can_pan_viewport(
-                                        window.inner_size(),
+                                        remote_viewport_size(&window, true),
                                         info.desktop_size,
                                         ui_state.scale_mode,
                                     ),
@@ -788,7 +866,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                         }
                                     };
                                     if !renderer::can_pan_viewport(
-                                        window.inner_size(),
+                                        remote_viewport_size(&window, true),
                                         info.desktop_size,
                                         ui_state.scale_mode,
                                     ) {
@@ -797,7 +875,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                     renderer::clamp_pan_origin(
                                         &mut ui_state.pan_origin,
                                         info.desktop_size,
-                                        window.inner_size(),
+                                        remote_viewport_size(&window, true),
                                         ui_state.scale_mode,
                                     );
                                     renderer.set_scale_mode(ui_state.scale_mode);
@@ -811,7 +889,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             }
                             if event.physical_key == PhysicalKey::Code(KeyCode::ScrollLock)
                                 && renderer::can_pan_viewport(
-                                    window.inner_size(),
+                                    remote_viewport_size(&window, true),
                                     info.desktop_size,
                                     ui_state.scale_mode,
                                 )
@@ -843,7 +921,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                     renderer::clamp_pan_origin(
                                         &mut ui_state.pan_origin,
                                         info.desktop_size,
-                                        window.inner_size(),
+                                        remote_viewport_size(&window, true),
                                         ui_state.scale_mode,
                                     );
                                     renderer.pan(
@@ -892,7 +970,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                     renderer::clamp_pan_origin(
                                         &mut ui_state.pan_origin,
                                         info.desktop_size,
-                                        window.inner_size(),
+                                        remote_viewport_size(&window, true),
                                         ui_state.scale_mode,
                                     );
                                     renderer.pan(
@@ -919,9 +997,9 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                 && !egui_ctx.is_pointer_over_area()
                                 && !egui_ctx.wants_pointer_input()
                             {
-                                if let Some((x, y)) = renderer::map_window_px_to_remote(
+                                if let Some((x, y)) = map_window_cursor_to_remote(
                                     cur,
-                                    window.inner_size(),
+                                    &window,
                                     info.desktop_size,
                                     ui_state.scale_mode,
                                     ui_state.pan_origin,
@@ -964,9 +1042,9 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                 let Some(pt) = ui_state.pointer_px else {
                                     return;
                                 };
-                                let Some((x, y)) = renderer::map_window_px_to_remote(
+                                let Some((x, y)) = map_window_cursor_to_remote(
                                     pt,
-                                    window.inner_size(),
+                                    &window,
                                     info.desktop_size,
                                     ui_state.scale_mode,
                                     ui_state.pan_origin,
@@ -1003,9 +1081,9 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                 return;
                             }
                             if let Some(pt) = ui_state.pointer_px {
-                                if let Some((x, y)) = renderer::map_window_px_to_remote(
+                                if let Some((x, y)) = map_window_cursor_to_remote(
                                     pt,
-                                    window.inner_size(),
+                                    &window,
                                     info.desktop_size,
                                     ui_state.scale_mode,
                                     ui_state.pan_origin,
@@ -1063,6 +1141,7 @@ fn render_ui(
     window_px: PhysicalSize<u32>,
 ) {
     if let SessionStatus::Connected(info) = &snap.session_status {
+        chrome::render_session_bar(ctx, info, ui_state, is_fullscreen);
         let can_pan = renderer::can_pan_viewport(window_px, info.desktop_size, ui_state.scale_mode);
         hud::render_remote_hud(
             ctx,
@@ -1073,6 +1152,7 @@ fn render_ui(
             local_monitor_px,
             can_pan,
         );
+        chrome::resize_edges(ctx, ui_state, is_fullscreen, true);
         return;
     }
 
@@ -1083,14 +1163,19 @@ fn render_ui(
         .frame(
             Frame::none()
                 .fill(theme::CANVAS())
-                .inner_margin(Margin { left: 26.0, right: 26.0, top: 9.0, bottom: 22.0 }),
+                .inner_margin(Margin {
+                    left: 28.0,
+                    right: 28.0,
+                    top: 0.0,
+                    bottom: 22.0,
+                }),
         )
         .show(ctx, |ui| {
             // 页头所在的 52px 标题行即窗口拖拽区（按钮等控件后登记，优先响应点击）
             let max = ui.max_rect();
             let drag_rect = egui::Rect::from_min_max(
-                egui::pos2(max.left() - 26.0, max.top() - 9.0),
-                egui::pos2(max.right() + 26.0, max.top() - 9.0 + chrome::TITLEBAR_H),
+                egui::pos2(max.left() - 28.0, max.top()),
+                egui::pos2(max.right() + 28.0, max.top() + chrome::TITLEBAR_H),
             );
             chrome::drag_region(ui, drag_rect, "central", ui_state);
 
@@ -1149,5 +1234,5 @@ fn render_ui(
 
     // 窗口按钮最后绘制，保证始终位于遮罩与弹窗之上；边缘缩放热区在其后判定，永不劫持按钮点击
     chrome::window_controls(ctx, ui_state);
-    chrome::resize_edges(ctx, ui_state, is_fullscreen);
+    chrome::resize_edges(ctx, ui_state, is_fullscreen, false);
 }

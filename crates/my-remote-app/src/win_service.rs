@@ -1,26 +1,9 @@
-//! Windows `LocalSystem` 无人值守系统服务 + 交互会话 `SYSTEM` 被控助手
-//!
-//! 架构（与 RustDesk / UU远程 / Parsec 一致）：
-//! 1. **Session 0 守护服务 (`service-daemon`)**：
-//!    - 以 `NT AUTHORITY\SYSTEM` 身份开机自启，无需登录桌面即可上线；
-//!    - 负责维护进程内嵌加固版 EasyTier P2P 组网（Wintun 零 UAC 弹窗），并将在线节点写入 `service_status.json`；
-//!    - 监听控制台会话切换 (`WTSGetActiveConsoleSessionId` + `SERVICE_CONTROL_SESSIONCHANGE`)，
-//!      通过 `OpenProcessToken` → `DuplicateTokenEx(TokenPrimary)` → `SetTokenInformation(TokenSessionId)` →
-//!      `CreateProcessAsUserW(..., "winsta0\\default")` 在当前交互控制台会话内拉起 `SYSTEM` 权限被控助手。
-//! 2. **交互控制台会话 `SYSTEM` 助手 (`service-host-worker`)**：
-//!    - 拥有 `NT AUTHORITY\SYSTEM` 特权并位于 `WinSta0`，可自由通过 `SetThreadDesktop` 切入 `Winlogon` 安全桌面；
-//!    - 锁屏 (`Win+L`)、开机登录页、UAC 管理员提权弹窗均可直接查看、键鼠操作，并支持 `sas.dll!SendSAS` 发送 `Ctrl+Alt+Del`。
+//! 跨平台系统守护服务：
+//! - **Windows**：`LocalSystem` 无人值守系统服务 (`MyRemoteService`) + 交互会话 `SYSTEM` 被控助手（支持锁屏解锁、UAC 与开机直连）
+//! - **macOS**：root `LaunchDaemon` (`io.github.l1ear.my-remote.daemon`) 独占 EasyTier + `utun` 虚拟网卡，桌面 GUI 以当前用户运行（保留屏幕录制/辅助功能 TCC、剪贴板与托盘）
+//! - **Linux**：root `systemd` 服务 (`my-remote.service`) 独占 EasyTier + `tun` 虚拟网卡，桌面 GUI 以当前桌面用户运行（兼容 X11 / Wayland 采集与键鼠注入）
 
-#[cfg(not(windows))]
-use crate::config::AppConfig;
-#[cfg(not(windows))]
-use anyhow::Result;
-#[cfg(not(windows))]
-use std::net::SocketAddr;
-#[cfg(not(windows))]
-use std::path::PathBuf;
-
-/// Windows 系统服务运行状态（全平台共用枚举，非 Windows 恒返回 `Unsupported`）
+/// 跨平台系统守护服务运行状态（保留 `WindowsServiceState` 类型名以兼容既有快照与测试）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsServiceState {
     Unsupported,
@@ -41,47 +24,733 @@ impl WindowsServiceState {
     }
 }
 
-#[cfg(not(windows))]
-pub fn query_service_state() -> WindowsServiceState {
-    WindowsServiceState::Unsupported
+/// 系统服务本身是否接管被控端桌面捕获（Windows `SYSTEM` 助手接管锁屏/UAC；macOS/Linux 由用户态 GUI 在图形会话中捕获）
+pub fn service_manages_desktop_host() -> bool {
+    cfg!(windows)
 }
 
-#[cfg(not(windows))]
-pub fn install_and_start_service(_cfg: &AppConfig) -> Result<()> {
-    anyhow::bail!("仅 Windows 平台支持安装 Windows SYSTEM 系统服务")
+/// 当前平台系统守护服务的展示名称
+pub fn platform_service_label() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Windows LocalSystem 系统服务"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS LaunchDaemon 系统服务"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "Linux systemd 系统服务"
+    }
 }
 
-#[cfg(not(windows))]
-pub fn uninstall_service() -> Result<()> {
-    anyhow::bail!("仅 Windows 平台支持卸载 Windows SYSTEM 系统服务")
+/// 当前平台系统守护服务运行中徽章文案
+pub fn platform_service_short_badge() -> &'static str {
+    #[cfg(windows)]
+    {
+        "已运行 (SYSTEM)"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "已运行 (LaunchDaemon)"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "已运行 (systemd)"
+    }
 }
 
-#[cfg(not(windows))]
-pub fn run_service_daemon() -> Result<()> {
-    anyhow::bail!("service-daemon 仅用于 Windows SCM 调度")
+// ============================================================================
+// Unix 原生实现（macOS LaunchDaemon / Linux systemd）
+// ============================================================================
+#[cfg(unix)]
+mod unix_imp {
+    use super::WindowsServiceState;
+    #[cfg(feature = "embedded-easytier")]
+    use crate::config::guess_os_from_hostname;
+    use crate::config::{local_hostname, AppConfig, ServiceLiveStatus, ServicePeerSnapshot};
+    use crate::engine::{detect_external_easytier_ip, is_process_elevated};
+    #[cfg(not(target_os = "macos"))]
+    use anyhow::anyhow;
+    use anyhow::{ensure, Context, Result};
+    #[cfg(feature = "embedded-easytier")]
+    use my_remote_net::bootstrap_pool::BootstrapNodeStatus;
+    #[cfg(feature = "embedded-easytier")]
+    use my_remote_net::mesh::embedded::EmbeddedEasyTierMesh;
+    #[cfg(feature = "embedded-easytier")]
+    use my_remote_net::mesh::{render_hardened_easytier_toml, MeshLaunchOptions};
+    #[cfg(feature = "embedded-easytier")]
+    use my_remote_net::run_network_doctor;
+    use std::net::SocketAddr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    #[cfg(feature = "embedded-easytier")]
+    use std::sync::Arc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    #[cfg(target_os = "macos")]
+    const MAC_DAEMON_LABEL: &str = "io.github.l1ear.my-remote.daemon";
+    #[cfg(target_os = "macos")]
+    const MAC_PLIST_PATH: &str = "/Library/LaunchDaemons/io.github.l1ear.my-remote.daemon.plist";
+
+    #[cfg(not(target_os = "macos"))]
+    const LINUX_UNIT_NAME: &str = "my-remote.service";
+    #[cfg(not(target_os = "macos"))]
+    const LINUX_UNIT_PATH: &str = "/etc/systemd/system/my-remote.service";
+
+    fn now_unix_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn escape_posix_sh(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn escape_applescript_str(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    /// 将配置同步到机器级服务目录，并赋予普通桌面用户可写权限（避免每次改设置弹密码框）
+    fn prepare_service_config_as_root(cfg: &AppConfig) -> Result<()> {
+        let dir = AppConfig::service_data_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建系统服务目录失败: {}", dir.display()))?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+
+        let svc_cfg_path = AppConfig::service_config_path();
+        let existing = AppConfig::load_from(&svc_cfg_path);
+        let should_write =
+            !svc_cfg_path.exists() || cfg.has_network_credentials() || !existing.has_network_credentials();
+        if should_write {
+            cfg.save_to(&svc_cfg_path)
+                .with_context(|| format!("写入机器级服务配置失败: {}", svc_cfg_path.display()))?;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // macOS 普通用户均属于 staff 组；root:staff 0664 允许桌面 GUI 直接保存热重载配置
+            let _ = Command::new("/usr/sbin/chown")
+                .args(["root:staff", &svc_cfg_path.to_string_lossy()])
+                .status();
+            let _ = std::fs::set_permissions(&svc_cfg_path, std::fs::Permissions::from_mode(0o664));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = std::fs::set_permissions(&svc_cfg_path, std::fs::Permissions::from_mode(0o666));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_macos_plist(exe_path: &Path) -> Result<()> {
+        let log_path = AppConfig::service_log_path();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>service-daemon</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+            label = MAC_DAEMON_LABEL,
+            exe = xml_escape(&exe_path.to_string_lossy()),
+            log = xml_escape(&log_path.to_string_lossy()),
+        );
+        std::fs::write(MAC_PLIST_PATH, plist)
+            .with_context(|| format!("写入 LaunchDaemon 配置失败: {MAC_PLIST_PATH}"))?;
+        let _ = Command::new("/usr/sbin/chown")
+            .args(["root:wheel", MAC_PLIST_PATH])
+            .status();
+        let _ = std::fs::set_permissions(MAC_PLIST_PATH, std::fs::Permissions::from_mode(0o644));
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn write_linux_unit(exe_path: &Path) -> Result<()> {
+        let unit = format!(
+            "[Unit]\n\
+             Description=my_Remote 4:4:4 P2P Remote Desktop Mesh Daemon\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\n\
+             [Service]\n\
+             Type=simple\n\
+             ExecStart=\"{exe}\" service-daemon\n\
+             Restart=always\n\
+             RestartSec=3\n\
+             LimitNOFILE=65536\n\n\
+             [Install]\n\
+             WantedBy=multi-user.target\n",
+            exe = exe_path.display()
+        );
+        std::fs::write(LINUX_UNIT_PATH, unit)
+            .with_context(|| format!("写入 systemd 服务配置失败: {LINUX_UNIT_PATH}"))?;
+        let _ = std::fs::set_permissions(LINUX_UNIT_PATH, std::fs::Permissions::from_mode(0o644));
+        Ok(())
+    }
+
+    /// 只读查询系统守护服务状态（普通桌面用户可直接调用）
+    pub fn query_service_state() -> WindowsServiceState {
+        #[cfg(target_os = "macos")]
+        {
+            if !Path::new(MAC_PLIST_PATH).exists() {
+                return WindowsServiceState::NotInstalled;
+            }
+            if ServiceLiveStatus::load_fresh(12).is_some() {
+                return WindowsServiceState::Running;
+            }
+            let target = format!("system/{MAC_DAEMON_LABEL}");
+            if let Ok(out) = Command::new("/bin/launchctl")
+                .args(["print", &target])
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if stdout.contains("state = running") {
+                        return WindowsServiceState::Running;
+                    }
+                    if stdout.contains("state = spawning") {
+                        return WindowsServiceState::Starting;
+                    }
+                }
+            }
+            WindowsServiceState::Stopped
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let installed = Path::new(LINUX_UNIT_PATH).exists()
+                || Path::new("/lib/systemd/system/my-remote.service").exists();
+            if !installed {
+                return WindowsServiceState::NotInstalled;
+            }
+            if let Ok(out) = Command::new("systemctl")
+                .args(["is-active", LINUX_UNIT_NAME])
+                .output()
+            {
+                let status = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return match status.as_str() {
+                    "active" => WindowsServiceState::Running,
+                    "activating" | "reloading" => WindowsServiceState::Starting,
+                    "deactivating" => WindowsServiceState::Stopping,
+                    _ => WindowsServiceState::Stopped,
+                };
+            }
+            if ServiceLiveStatus::load_fresh(12).is_some() {
+                WindowsServiceState::Running
+            } else {
+                WindowsServiceState::Stopped
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_elevated_self_cmd(args: &[String]) -> Result<()> {
+        let exe = std::env::current_exe().context("无法获取当前程序路径")?;
+        let mut cmd_parts = vec![escape_posix_sh(&exe.to_string_lossy())];
+        for a in args {
+            cmd_parts.push(escape_posix_sh(a));
+        }
+        let sh_cmd = cmd_parts.join(" ");
+        let script = format!(
+            "do shell script \"{}\" with administrator privileges",
+            escape_applescript_str(&sh_cmd)
+        );
+        let out = Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()
+            .context("调用 macOS 管理员授权失败")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("macOS 管理员授权取消或执行失败: {}", stderr.trim());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn run_elevated_self_cmd(args: &[String]) -> Result<()> {
+        let exe = std::env::current_exe().context("无法获取当前程序路径")?;
+        let out = Command::new("pkexec")
+            .arg(&exe)
+            .args(args)
+            .output()
+            .map_err(|e| {
+                anyhow!(
+                    "调用 pkexec 提权失败（可改为在终端运行 `sudo {} {}`）: {e}",
+                    exe.display(),
+                    args.join(" ")
+                )
+            })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("Linux 管理员授权取消或执行失败: {}", stderr.trim());
+        }
+        Ok(())
+    }
+
+    /// 安装（或更新）并启动系统守护服务；非 root 调用时仅对短暂的安装命令提权，GUI 始终保持普通用户运行
+    pub fn install_and_start_service(cfg: &AppConfig) -> Result<()> {
+        if !is_process_elevated() {
+            let tmp_cfg = std::env::temp_dir().join(format!(
+                "my_remote_install_cfg_{}.json",
+                std::process::id()
+            ));
+            cfg.save_to(&tmp_cfg)?;
+            let res = run_elevated_self_cmd(&[
+                "install-service".to_string(),
+                "--from-config".to_string(),
+                tmp_cfg.to_string_lossy().to_string(),
+            ]);
+            let _ = std::fs::remove_file(&tmp_cfg);
+            res?;
+            return Ok(());
+        }
+
+        let exe = std::env::current_exe().context("无法获取当前程序路径")?;
+        prepare_service_config_as_root(cfg)?;
+
+        #[cfg(target_os = "macos")]
+        {
+            write_macos_plist(&exe)?;
+            let target = format!("system/{MAC_DAEMON_LABEL}");
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootout", &target])
+                .output();
+            std::thread::sleep(Duration::from_millis(250));
+            let boot = Command::new("/bin/launchctl")
+                .args(["bootstrap", "system", MAC_PLIST_PATH])
+                .output()
+                .context("调用 launchctl bootstrap 失败")?;
+            if !boot.status.success() {
+                // 兼容已加载场景
+                let _ = Command::new("/bin/launchctl")
+                    .args(["enable", &target])
+                    .output();
+            }
+            let kick = Command::new("/bin/launchctl")
+                .args(["kickstart", "-k", &target])
+                .output()
+                .context("调用 launchctl kickstart 失败")?;
+            ensure!(
+                kick.status.success(),
+                "启动 macOS LaunchDaemon 失败: {}",
+                String::from_utf8_lossy(&kick.stderr).trim()
+            );
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            write_linux_unit(&exe)?;
+            let reload = Command::new("systemctl")
+                .args(["daemon-reload"])
+                .output()
+                .context("调用 systemctl daemon-reload 失败")?;
+            ensure!(
+                reload.status.success(),
+                "systemctl daemon-reload 失败: {}",
+                String::from_utf8_lossy(&reload.stderr).trim()
+            );
+            let en = Command::new("systemctl")
+                .args(["enable", "--now", LINUX_UNIT_NAME])
+                .output()
+                .context("调用 systemctl enable --now 失败")?;
+            ensure!(
+                en.status.success(),
+                "启用并启动 systemd 服务失败: {}",
+                String::from_utf8_lossy(&en.stderr).trim()
+            );
+            let _ = Command::new("systemctl")
+                .args(["restart", LINUX_UNIT_NAME])
+                .output();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if query_service_state().is_active() {
+                tracing::info!("系统守护服务已安装并启动 ({})", exe.display());
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        anyhow::bail!(
+            "系统守护服务已注册但未在预期时间内启动，请查看日志: {}",
+            AppConfig::service_log_path().display()
+        )
+    }
+
+    /// 停止并卸载系统守护服务
+    pub fn uninstall_service() -> Result<()> {
+        if !is_process_elevated() {
+            return run_elevated_self_cmd(&["uninstall-service".to_string()]);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let target = format!("system/{MAC_DAEMON_LABEL}");
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootout", &target])
+                .output();
+            let _ = std::fs::remove_file(MAC_PLIST_PATH);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = Command::new("systemctl")
+                .args(["disable", "--now", LINUX_UNIT_NAME])
+                .output();
+            let _ = std::fs::remove_file(LINUX_UNIT_PATH);
+            let _ = Command::new("systemctl").args(["daemon-reload"]).output();
+        }
+
+        let _ = std::fs::remove_file(AppConfig::service_status_path());
+        let _ = std::fs::remove_file(AppConfig::service_config_path());
+        tracing::info!("系统守护服务已停止并卸载");
+        Ok(())
+    }
+
+    pub fn stop_service_for_update() -> Result<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            if !Path::new(MAC_PLIST_PATH).exists() {
+                return Ok(false);
+            }
+            let target = format!("system/{MAC_DAEMON_LABEL}");
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootout", &target])
+                .output();
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(true)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !query_service_state().is_installed() {
+                return Ok(false);
+            }
+            let _ = Command::new("systemctl")
+                .args(["stop", LINUX_UNIT_NAME])
+                .output();
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(true)
+        }
+    }
+
+    pub fn start_service_at_exe_and_verify(
+        exe_path: &Path,
+        health_wait: Duration,
+    ) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            write_macos_plist(exe_path)?;
+            let target = format!("system/{MAC_DAEMON_LABEL}");
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootout", &target])
+                .output();
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootstrap", "system", MAC_PLIST_PATH])
+                .output();
+            let kick = Command::new("/bin/launchctl")
+                .args(["kickstart", "-k", &target])
+                .output()
+                .context("重启 macOS LaunchDaemon 失败")?;
+            ensure!(
+                kick.status.success(),
+                "重启 macOS LaunchDaemon 失败: {}",
+                String::from_utf8_lossy(&kick.stderr).trim()
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            write_linux_unit(exe_path)?;
+            let _ = Command::new("systemctl").args(["daemon-reload"]).output();
+            let st = Command::new("systemctl")
+                .args(["start", LINUX_UNIT_NAME])
+                .output()
+                .context("重启 Linux systemd 服务失败")?;
+            ensure!(
+                st.status.success(),
+                "重启 Linux systemd 服务失败: {}",
+                String::from_utf8_lossy(&st.stderr).trim()
+            );
+        }
+
+        let start_deadline = Instant::now() + Duration::from_secs(10);
+        let mut running = false;
+        while Instant::now() < start_deadline {
+            if query_service_state().is_active() {
+                running = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if running && !health_wait.is_zero() {
+            let health_deadline = Instant::now() + health_wait;
+            while Instant::now() < health_deadline {
+                std::thread::sleep(Duration::from_millis(350));
+                if !query_service_state().is_active() {
+                    running = false;
+                    break;
+                }
+            }
+        }
+        ensure!(running, "新版本系统守护服务启动后未能保持稳定运行");
+        Ok(())
+    }
+
+    pub fn run_service_host_worker(
+        _bind: SocketAddr,
+        _config_path: PathBuf,
+        _stop_event: Option<String>,
+    ) -> Result<()> {
+        anyhow::bail!("service-host-worker 仅用于 Windows 交互会话 SYSTEM 助手")
+    }
+
+    #[cfg(feature = "embedded-easytier")]
+    fn network_key(cfg: &AppConfig) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            cfg.network_name.trim(),
+            cfg.network_secret.trim(),
+            cfg.virtual_ipv4.trim(),
+            cfg.bootstrap_peers.join(","),
+            cfg.always_on_mesh
+        )
+    }
+
+    /// Unix root 后台守护主循环：负责维护 EasyTier P2P 虚拟网卡并将在线设备/IP 写入共享状态文件
+    pub fn run_service_daemon() -> Result<()> {
+        ensure!(
+            is_process_elevated(),
+            "service-daemon 必须由 root 权限运行（请通过系统服务 launchd / systemd 启动）"
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("初始化守护进程 Tokio 运行时失败")?;
+        rt.block_on(unix_daemon_loop())
+    }
+
+    async fn unix_daemon_loop() -> Result<()> {
+        tracing::info!("my_Remote Unix root 系统守护服务已启动");
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut sigint =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+
+        #[cfg(feature = "embedded-easytier")]
+        let mut active_mesh: Option<(String, Arc<EmbeddedEasyTierMesh>)> = None;
+        #[allow(unused_mut)]
+        let mut last_error: Option<String> = None;
+
+        loop {
+            let cfg = AppConfig::load_from(&AppConfig::service_config_path());
+            let want_mesh = cfg.has_network_credentials();
+
+            #[cfg(feature = "embedded-easytier")]
+            {
+                let want_key = network_key(&cfg);
+                let need_restart = match &active_mesh {
+                    Some((k, m)) => !want_mesh || *k != want_key || !m.is_running(),
+                    None => false,
+                };
+                if need_restart {
+                    active_mesh = None;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+                if want_mesh && active_mesh.is_none() {
+                    let peers_cfg = if cfg.bootstrap_peers.is_empty() {
+                        vec!["tcp://dreamlife.indevs.in:11010".to_string()]
+                    } else {
+                        cfg.bootstrap_peers.clone()
+                    };
+                    let report = run_network_doctor(&peers_cfg).await.ok();
+                    let mut healthy_nodes: Vec<BootstrapNodeStatus> = report
+                        .as_ref()
+                        .map(|r| r.bootstrap_nodes.clone())
+                        .unwrap_or_default();
+                    if !healthy_nodes.iter().any(|n| n.reachable) {
+                        healthy_nodes = peers_cfg
+                            .iter()
+                            .map(|uri| BootstrapNodeStatus {
+                                original_uri: uri.clone(),
+                                resolved_uri: Some(uri.clone()),
+                                reachable: true,
+                                rtt_ms: None,
+                                error: None,
+                            })
+                            .collect();
+                    }
+                    let ipv4_opt = {
+                        let s = cfg.virtual_ipv4.trim();
+                        if s.is_empty() {
+                            None
+                        } else if s.contains('/') {
+                            Some(s.to_string())
+                        } else {
+                            Some(format!("{s}/24"))
+                        }
+                    };
+                    let opts = MeshLaunchOptions {
+                        instance_name: "my_remote_svc".to_string(),
+                        network_name: cfg.network_name.trim().to_string(),
+                        network_secret: cfg.network_secret.trim().to_string(),
+                        ipv4_opt,
+                        p2p_only: false,
+                        lazy_p2p: !cfg.always_on_mesh,
+                        private_mode: true,
+                        bind_physical_device: true,
+                        no_tun: false,
+                    };
+                    let toml = render_hardened_easytier_toml(&opts, &healthy_nodes);
+                    match EmbeddedEasyTierMesh::start_from_toml(&toml) {
+                        Ok(m) => {
+                            tracing::info!("Unix 系统服务已拉起内嵌 EasyTier 组网");
+                            active_mesh = Some((want_key, Arc::new(m)));
+                            last_error = None;
+                        }
+                        Err(e) => {
+                            let msg = format!("拉起组网失败: {e:#}");
+                            tracing::warn!("{msg}");
+                            last_error = Some(msg);
+                        }
+                    }
+                } else if !want_mesh {
+                    last_error = None;
+                }
+            }
+            #[cfg(not(feature = "embedded-easytier"))]
+            let _ = want_mesh;
+
+            let mut virtual_ipv4: Option<String> = None;
+            #[allow(unused_mut)]
+            let mut nat_type = String::new();
+            #[allow(unused_mut)]
+            let mut my_hostname = local_hostname();
+            #[allow(unused_mut)]
+            let mut peers: Vec<ServicePeerSnapshot> = Vec::new();
+
+            #[cfg(feature = "embedded-easytier")]
+            if let Some((_, mesh)) = &active_mesh {
+                if let Ok(snap) = mesh.snapshot().await {
+                    virtual_ipv4 = snap.my_virtual_ipv4.clone();
+                    nat_type = snap.my_nat_type.clone();
+                    if !snap.my_hostname.is_empty() {
+                        my_hostname = snap.my_hostname.clone();
+                    }
+                    if let Some(err) = snap.error_msg {
+                        last_error = Some(err);
+                    } else if virtual_ipv4.is_some() {
+                        last_error = None;
+                    }
+                    for p in &snap.peers {
+                        if p.is_public_server {
+                            continue;
+                        }
+                        let Some(ip) = p.virtual_ipv4.clone() else {
+                            continue;
+                        };
+                        if snap.my_virtual_ipv4.as_deref() == Some(ip.as_str()) {
+                            continue;
+                        }
+                        let host = if p.hostname.is_empty() {
+                            ip.clone()
+                        } else {
+                            p.hostname.clone()
+                        };
+                        peers.push(ServicePeerSnapshot {
+                            os_hint: guess_os_from_hostname(&host).to_string(),
+                            hostname: host,
+                            virtual_ipv4: ip,
+                            link_mode: p.link_mode.clone(),
+                            rtt_ms: p.rtt_ms,
+                            nat_type: p.nat_type.clone(),
+                            protos: p.protos.clone(),
+                        });
+                    }
+                }
+            }
+
+            if virtual_ipv4.is_none() && want_mesh {
+                virtual_ipv4 = detect_external_easytier_ip();
+            }
+
+            ServiceLiveStatus {
+                updated_unix_secs: now_unix_secs(),
+                virtual_ipv4,
+                nat_type,
+                my_hostname,
+                lazy_p2p: !cfg.always_on_mesh,
+                allow_incoming: cfg.allow_incoming,
+                require_access_password: cfg.require_access_password,
+                host_addr: None,
+                active_console_session: None,
+                peers,
+                last_error: last_error.clone(),
+            }
+            .save();
+            let _ = std::fs::set_permissions(
+                AppConfig::service_status_path(),
+                std::fs::Permissions::from_mode(0o644),
+            );
+
+            tokio::select! {
+                _ = sigterm.recv() => {
+                    tracing::info!("收到 SIGTERM，正在优雅关闭 Unix 系统守护服务...");
+                    break;
+                }
+                _ = sigint.recv() => {
+                    tracing::info!("收到 SIGINT，正在优雅关闭 Unix 系统守护服务...");
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+            }
+        }
+
+        #[cfg(feature = "embedded-easytier")]
+        {
+            drop(active_mesh);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let _ = std::fs::remove_file(AppConfig::service_status_path());
+        Ok(())
+    }
 }
 
-#[cfg(not(windows))]
-pub fn run_service_host_worker(
-    _bind: SocketAddr,
-    _config_path: PathBuf,
-    _stop_event: Option<String>,
-) -> Result<()> {
-    anyhow::bail!("service-host-worker 仅用于 Windows 系统服务")
-}
-
-#[cfg(not(windows))]
-pub fn stop_service_for_update() -> Result<bool> {
-    Ok(false)
-}
-
-#[cfg(not(windows))]
-pub fn start_service_at_exe_and_verify(
-    _exe_path: &std::path::Path,
-    _health_wait: std::time::Duration,
-) -> Result<()> {
-    Ok(())
-}
+#[cfg(unix)]
+pub use unix_imp::{
+    install_and_start_service, query_service_state, run_service_daemon, run_service_host_worker,
+    start_service_at_exe_and_verify, stop_service_for_update, uninstall_service,
+};
 
 // ============================================================================
 // Windows 原生实现
@@ -189,16 +858,98 @@ mod imp {
         }
     }
 
+    /// 为 `%ProgramData%\my_Remote` 授予本地 Users (`*S-1-5-32-545`) 修改权限，
+    /// 确保普通非管理员桌面 GUI 保存网络设置时可直接同步到系统服务配置而无需 UAC。
+    fn ensure_programdata_writable_by_users() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+        let dir = AppConfig::service_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("icacls")
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .args([
+                &dir.to_string_lossy().to_string(),
+                "/grant",
+                "*S-1-5-32-545:(OI)(CI)M",
+                "/T",
+                "/C",
+                "/Q",
+            ])
+            .output();
+    }
+
+    /// 非管理员桌面 GUI 触发服务安装/卸载时，仅对短暂的 CLI 助手发起一次 UAC 提权，不重启整个 GUI
+    fn run_elevated_win_helper(params: &str) -> Result<()> {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        let exe = std::env::current_exe().context("无法获取当前程序路径")?;
+        let verb = to_wide("runas");
+        let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let params_w = to_wide(params);
+        let dir_w: Option<Vec<u16>> = exe
+            .parent()
+            .map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect());
+        let rc = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(exe_w.as_ptr()),
+                PCWSTR(params_w.as_ptr()),
+                dir_w
+                    .as_ref()
+                    .map(|v| PCWSTR(v.as_ptr()))
+                    .unwrap_or(PCWSTR::null()),
+                SW_HIDE,
+            )
+        };
+        anyhow::ensure!(
+            (rc.0 as isize) > 32,
+            "管理员授权已取消或失败 (code={})",
+            rc.0 as isize
+        );
+        Ok(())
+    }
+
     /// 一键同步配置到 ProgramData、安装（或更新）并启动 `MyRemoteService`
     pub fn install_and_start_service(cfg: &AppConfig) -> Result<()> {
-        anyhow::ensure!(
-            cfg.has_network_credentials(),
-            "请先在设置页填写私人网络名称与密钥，再安装 Windows 系统服务"
-        );
-        // 1. 先同步机器级配置到 %ProgramData%\my_Remote\config.json
+        if !crate::engine::is_process_elevated() {
+            let tmp_cfg = std::env::temp_dir().join(format!(
+                "my_remote_install_cfg_{}.json",
+                std::process::id()
+            ));
+            cfg.save_to(&tmp_cfg)?;
+            let params = format!("install-service --from-config \"{}\"", tmp_cfg.display());
+            run_elevated_win_helper(&params)?;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut active = false;
+            while Instant::now() < deadline {
+                if query_service_state().is_active() {
+                    active = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let _ = std::fs::remove_file(&tmp_cfg);
+            if !active {
+                anyhow::bail!(
+                    "系统服务安装或启动超时，请查看日志: {}",
+                    AppConfig::service_log_path().display()
+                );
+            }
+            return Ok(());
+        }
+
+        // 1. 准备机器级共享目录权限并同步配置（保留已存在的有效网络凭据，不被空默认配置覆盖）
+        ensure_programdata_writable_by_users();
         let svc_cfg_path = AppConfig::service_config_path();
-        cfg.save_to(&svc_cfg_path)
-            .with_context(|| format!("写入机器级服务配置失败: {}", svc_cfg_path.display()))?;
+        let existing = AppConfig::load_from(&svc_cfg_path);
+        let should_write =
+            !svc_cfg_path.exists() || cfg.has_network_credentials() || !existing.has_network_credentials();
+        if should_write {
+            cfg.save_to(&svc_cfg_path)
+                .with_context(|| format!("写入机器级服务配置失败: {}", svc_cfg_path.display()))?;
+            ensure_programdata_writable_by_users();
+        }
 
         let exe = std::env::current_exe().context("无法获取当前程序路径")?;
         let bin_cmd = format!("\"{}\" service-daemon", exe.display());
@@ -251,7 +1002,7 @@ mod imp {
                             std::thread::sleep(Duration::from_millis(200));
                         }
                     }
-                    // 同步更新最新可执行文件路径与开机自启配置（便携包升级换路径也能自动对齐）
+                    // 同步更新最新可执行文件路径与开机自启配置
                     ChangeServiceConfigW(
                         h,
                         SERVICE_WIN32_OWN_PROCESS,
@@ -353,6 +1104,17 @@ mod imp {
 
     /// 停止并彻底卸载 `MyRemoteService`
     pub fn uninstall_service() -> Result<()> {
+        if !crate::engine::is_process_elevated() {
+            run_elevated_win_helper("uninstall-service")?;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                if !query_service_state().is_installed() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            anyhow::bail!("等待 Windows 系统服务卸载超时");
+        }
         let name_w = to_wide(SERVICE_NAME);
         unsafe {
             let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
@@ -692,8 +1454,9 @@ mod imp {
 
         while !signals().stop_flag.load(Ordering::Relaxed) {
             let cfg = AppConfig::load_from(&AppConfig::service_config_path());
-            let want_mesh =
-                cfg.has_network_credentials() && (cfg.allow_incoming || cfg.always_on_mesh);
+            // 只要已配置私人网络凭据，守护服务即保持 EasyTier 组网就绪（常驻关闭时为 0 打洞 lazy_p2p 待机），
+            // 确保即使关闭「允许被控」，普通桌面 GUI 仍可随时一键远控其他设备。
+            let want_mesh = cfg.has_network_credentials();
 
             // 1. 维护内嵌 EasyTier 组网
             #[cfg(feature = "embedded-easytier")]
@@ -794,6 +1557,8 @@ mod imp {
                     }
                     if let Some(err) = snap.error_msg {
                         last_error = Some(err);
+                    } else if virtual_ipv4.is_some() {
+                        last_error = None;
                     }
                     for p in &snap.peers {
                         if p.is_public_server {
@@ -816,6 +1581,8 @@ mod imp {
                             virtual_ipv4: ip,
                             link_mode: p.link_mode.clone(),
                             rtt_ms: p.rtt_ms,
+                            nat_type: p.nat_type.clone(),
+                            protos: p.protos.clone(),
                         });
                     }
                 }
