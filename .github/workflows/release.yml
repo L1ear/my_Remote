@@ -270,6 +270,19 @@ jobs:
           name: release-signer-cli
           path: signer-bin
 
+      - name: Install Linux runtime libs for signer CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev \
+            libxfixes-dev \
+            libxtst-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libasound2-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev
+
       - name: Verify signing pubkey & generate signed latest.json
         env:
           MY_REMOTE_SIGNING_KEY: ${{ secrets.MY_REMOTE_SIGNING_KEY }}
