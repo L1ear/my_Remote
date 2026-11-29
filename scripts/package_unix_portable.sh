@@ -42,7 +42,7 @@ my_Remote macOS / Linux 原生全功能便携版（原生 GPU 桌面端 + 自研
 EOF
 
 mkdir -p "$(dirname "${OUT_ARCHIVE}")"
-tar -C "${STAGE_DIR}" -czf "${OUT_ARCHIVE}" .
+COPYFILE_DISABLE=1 tar -C "${STAGE_DIR}" -czf "${OUT_ARCHIVE}" .
 
 echo "[完成] Unix 便携包已生成: ${OUT_ARCHIVE}"
 ls -lh "${OUT_ARCHIVE}"

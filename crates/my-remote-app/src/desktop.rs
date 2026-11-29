@@ -30,7 +30,7 @@ use my_remote_input::{DryRunInjector, InputInjector};
 use my_remote_media::macos_capture::MacOsCapturer;
 #[cfg(target_os = "linux")]
 use my_remote_media::linux_capture::LinuxX11Capturer;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use my_remote_media::SyntheticCodeCapturer;
 
 pub const WRONG_PASSWORD_MARKER: &str = "WRONG_PASSWORD";

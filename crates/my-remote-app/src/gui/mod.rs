@@ -78,9 +78,11 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
         None,
     );
 
-    let proxy = event_loop.create_proxy();
+    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let wake_fn: Arc<dyn Fn(GuiWake) + Send + Sync> = Arc::new(move |ev| {
-        let _ = proxy.send_event(ev);
+        if let Ok(p) = proxy.lock() {
+            let _ = p.send_event(ev);
+        }
     });
     let engine = spawn_engine(&rt, wake_fn);
 

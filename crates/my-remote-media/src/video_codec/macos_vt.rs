@@ -7,13 +7,12 @@ use super::{
     annex_b_contains_idr, bgra_to_nv12, compute_encode_dimensions, split_annex_b_nals,
     EncodedH264Frame, Nv12Frame, VideoDecoder, VideoEncoder, VideoEncoderConfig,
 };
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{ensure, Result};
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 type OSStatus = i32;
-type Boolean = u8;
 type CFTypeRef = *const c_void;
 type CFAllocatorRef = *const c_void;
 type CFStringRef = *const c_void;

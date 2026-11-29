@@ -252,6 +252,7 @@ pub async fn connect(
             let _ = input_proxy.send_event(Update::Disconnected(format!("{e:#}")));
         }
     });
+    let net_proxy = Mutex::new(proxy);
     let network = tokio::spawn(async move {
         let video = async {
             let mut stream = net_conn.accept_uni().await?;
@@ -286,7 +287,9 @@ pub async fn connect(
                             frames.pending_nv12 = Some((nv12, hints));
                             frames.bytes += pkt_bytes;
                             if wake {
-                                proxy
+                                net_proxy
+                                    .lock()
+                                    .unwrap()
                                     .send_event(Update::Frame)
                                     .map_err(|_| anyhow!("查看窗口已关闭"))?;
                             }
@@ -306,7 +309,9 @@ pub async fn connect(
                         }
                         frames.bytes += pkt_bytes;
                         if wake && !decoded.is_empty() {
-                            proxy
+                            net_proxy
+                                .lock()
+                                .unwrap()
                                 .send_event(Update::Frame)
                                 .map_err(|_| anyhow!("查看窗口已关闭"))?;
                         }
@@ -324,7 +329,9 @@ pub async fn connect(
                         }
                         frames.bytes += pkt_bytes;
                         if wake && !decoded.is_empty() {
-                            proxy
+                            net_proxy
+                                .lock()
+                                .unwrap()
                                 .send_event(Update::Frame)
                                 .map_err(|_| anyhow!("查看窗口已关闭"))?;
                         }
@@ -341,7 +348,9 @@ pub async fn connect(
             let message = net_conn
                 .close_reason()
                 .map_or_else(|| format!("{e:#}"), |r| r.to_string());
-            let _ = proxy.send_event(Update::Disconnected(message));
+            if let Ok(p) = net_proxy.lock() {
+                let _ = p.send_event(Update::Disconnected(message));
+            }
         }
     });
     println!(

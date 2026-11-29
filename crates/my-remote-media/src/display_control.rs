@@ -721,6 +721,7 @@ mod macos_disp {
             options: CFDictionaryRef,
         ) -> i32;
         fn CGDisplayModeGetWidth(mode: CGDisplayModeRef) -> usize;
+        #[allow(dead_code)]
         fn CGDisplayModeGetHeight(mode: CGDisplayModeRef) -> usize;
         fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
         fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;

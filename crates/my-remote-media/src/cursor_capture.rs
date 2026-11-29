@@ -321,6 +321,7 @@ enum SampledCursor {
     Unchanged,
     Hidden,
     Standard(StandardCursor),
+    #[cfg_attr(not(windows), allow(dead_code))]
     CustomRgba {
         width: u16,
         height: u16,
