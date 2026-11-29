@@ -344,6 +344,32 @@ pub fn render_settings_tab(
                             }
                         });
                     });
+
+                    #[cfg(windows)]
+                    {
+                        ui.add_space(10.0);
+                        form_row(
+                            ui,
+                            "关闭按钮行为",
+                            "隐藏到托盘时暂停 GPU 渲染并保持后台常驻",
+                            |ui, fw| {
+                                let seg_w = fw.min(380.0);
+                                if widgets::segmented(
+                                    ui,
+                                    "seg_close_to_tray",
+                                    &mut ui_state.draft.close_to_tray,
+                                    &[
+                                        (true, Some(Icon::EyeOff), "隐藏到系统托盘（推荐）"),
+                                        (false, Some(Icon::Power), "直接退出程序"),
+                                    ],
+                                    seg_w,
+                                    34.0,
+                                ) {
+                                    ui_state.draft.dirty = true;
+                                }
+                            },
+                        );
+                    }
                 });
             });
 

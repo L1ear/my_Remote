@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use my_remote_input::{DryRunInjector, InputInjector};
@@ -19,6 +21,7 @@ mod config;
 mod desktop;
 mod engine;
 mod gui;
+mod tray;
 mod updater;
 mod viewer;
 mod win_service;
@@ -30,6 +33,10 @@ mod win_service;
     about = "跨平台 2K/4K 4:4:4 P2P 远程桌面 (默认双击启动原生图形界面，亦支持全部 CLI 子命令)"
 )]
 struct Cli {
+    /// 启动后直接隐藏至系统托盘后台常驻（适合开机自启）
+    #[arg(long, default_value_t = false)]
+    minimized: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -37,7 +44,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// 启动原生跨平台图形界面（双击程序时的默认模式）
-    Gui,
+    Gui {
+        /// 启动后直接隐藏至系统托盘后台常驻
+        #[arg(long, default_value_t = false)]
+        minimized: bool,
+    },
     /// 共享当前主机主显示器，输出本次启动的桌面配对码（CLI 兼容模式）
     DesktopHost {
         /// 本机 EasyTier IP:端口；默认仅本机环回
@@ -234,7 +245,26 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    // 仅当存在 CLI 子命令/标志（排除无参双击或 --minimized 静默进托盘）时才挂载父终端控制台，
+    // 确保双击启动 GUI 与后台服务 0 黑框，同时完整保留 PowerShell/CMD 下的 CLI 输出。
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_gui_launch =
+        args.is_empty() || args.iter().all(|a| a == "gui" || a == "--minimized");
+    if !is_gui_launch {
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
+
     let cli = Cli::parse();
     let is_service_proc = matches!(
         cli.command,
@@ -349,10 +379,15 @@ fn main() -> Result<()> {
         .build()?;
 
     match cli.command {
-        None | Some(Commands::Gui) => {
+        None => {
             let _ = desktop::physical_pixels();
             updater::schedule_post_update_cleanup();
-            gui::run_gui(rt.handle().clone())
+            gui::run_gui(rt.handle().clone(), cli.minimized)
+        }
+        Some(Commands::Gui { minimized }) => {
+            let _ = desktop::physical_pixels();
+            updater::schedule_post_update_cleanup();
+            gui::run_gui(rt.handle().clone(), cli.minimized || minimized)
         }
         Some(Commands::CheckUpdate { repo, mirror }) => {
             let cfg = config::AppConfig::load();

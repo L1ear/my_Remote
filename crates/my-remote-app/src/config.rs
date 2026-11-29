@@ -79,6 +79,9 @@ pub struct AppConfig {
     /// 可选国内下载加速镜像前缀（如 `https://gh-proxy.com/`；留空时直连 GitHub）
     #[serde(default)]
     pub update_mirror_prefix: String,
+    /// 点击窗口右上角关闭按钮时最小化隐藏到系统托盘（默认 true，保持后台待机常驻）
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
 }
 
 impl Default for AppConfig {
@@ -98,6 +101,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             update_repo: String::new(),
             update_mirror_prefix: String::new(),
+            close_to_tray: true,
         }
     }
 }

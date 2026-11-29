@@ -25,6 +25,7 @@ use crate::engine::{
     relaunch_as_admin, spawn_engine, EngineCommand, EngineHandle, EngineUiSnapshot, GuiWake,
     SessionStatus,
 };
+use crate::tray::{acquire_single_instance_or_wake, SystemTrayHandle, TrayAction};
 use crate::viewer::renderer;
 use anyhow::Result;
 use egui::{Frame, Margin};
@@ -37,9 +38,21 @@ use winit::event::{ElementState, Event, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use winit::window::{Fullscreen, WindowBuilder};
+use winit::window::{Fullscreen, Icon as WinitIcon, WindowBuilder};
 
-pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
+const APP_ICON_32_RGBA: &[u8] = include_bytes!("../../../../assets/icon_32.rgba");
+
+fn load_window_icon() -> Option<WinitIcon> {
+    WinitIcon::from_rgba(APP_ICON_32_RGBA.to_vec(), 32, 32).ok()
+}
+
+pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> {
+    // Windows 单实例保护：若后台托盘已存在运行中的 GUI 实例，则直接唤醒它并优雅退出当前进程
+    let mut single_instance_guard = match acquire_single_instance_or_wake() {
+        Some(guard) => Some(guard),
+        None => return Ok(()),
+    };
+
     let event_loop = EventLoopBuilder::<GuiWake>::with_user_event().build()?;
 
     let initial_logical = LogicalSize::new(1180.0, 740.0);
@@ -47,6 +60,12 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
         .with_title("my_Remote · 跨平台 4:4:4 P2P 远程桌面")
         .with_inner_size(initial_logical)
         .with_min_inner_size(LogicalSize::new(880.0, 560.0));
+    if let Some(icon) = load_window_icon() {
+        wb = wb.with_window_icon(Some(icon));
+    }
+    if start_minimized && cfg!(windows) {
+        wb = wb.with_visible(false);
+    }
 
     if let Some(monitor) = event_loop.primary_monitor() {
         let sf = monitor.scale_factor();
@@ -84,18 +103,37 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
             let _ = p.send_event(ev);
         }
     });
-    let engine = spawn_engine(&rt, wake_fn);
+    let engine = spawn_engine(&rt, wake_fn.clone());
 
     let initial_cfg = engine.snapshot().config;
+    let tray_wake = wake_fn.clone();
+    let tray_handle = SystemTrayHandle::start(
+        initial_cfg.allow_incoming,
+        Arc::new(move |action| {
+            let ev = match action {
+                TrayAction::ShowWindow => GuiWake::ShowWindow,
+                TrayAction::ToggleAllowIncoming => GuiWake::TrayToggleAllowIncoming,
+                TrayAction::QuitApp => GuiWake::QuitApp,
+            };
+            (tray_wake)(ev);
+        }),
+    );
+
+    let mut window_visible = !(start_minimized && tray_handle.is_some());
+    if start_minimized && tray_handle.is_none() {
+        window.set_visible(true);
+    }
+
     let mut ui_state = UiLocalState::new(&initial_cfg);
-    ui_state.focused = window.has_focus();
+    ui_state.focused = window_visible && window.has_focus();
     renderer.set_scale_mode(ui_state.scale_mode);
 
     let mut last_title_update = Instant::now();
     let mut next_repaint: Option<Instant> = None;
 
     event_loop.run(move |event, target| {
-        let idle_deadline = Instant::now() + Duration::from_millis(250);
+        let idle_deadline = Instant::now()
+            + Duration::from_millis(if window_visible { 250 } else { 1500 });
         let wait_until = next_repaint
             .map(|t| t.min(idle_deadline))
             .unwrap_or(idle_deadline);
@@ -103,19 +141,72 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
 
         match event {
             Event::UserEvent(GuiWake::StateChanged | GuiWake::VideoFrame) => {
+                let snap = engine.snapshot();
+                if let Some(tray) = &tray_handle {
+                    tray.set_allow_incoming(snap.config.allow_incoming);
+                }
+                if snap.exit_for_update {
+                    let _ = single_instance_guard.take();
+                    engine.send(EngineCommand::Shutdown);
+                    target.exit();
+                    return;
+                }
+                if window_visible {
+                    window.request_redraw();
+                }
+            }
+            Event::UserEvent(GuiWake::ShowWindow) => {
+                window_visible = true;
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.focus_window();
+                ui_state.focused = true;
                 window.request_redraw();
+            }
+            Event::UserEvent(GuiWake::TrayToggleAllowIncoming) => {
+                let cur = engine.snapshot().config.allow_incoming;
+                let next = !cur;
+                if let Some(tray) = &tray_handle {
+                    tray.set_allow_incoming(next);
+                }
+                engine.send(EngineCommand::ToggleAllowIncoming(next));
+                if window_visible {
+                    window.request_redraw();
+                }
+            }
+            Event::UserEvent(GuiWake::QuitApp) => {
+                let _ = single_instance_guard.take();
+                engine.send(EngineCommand::Shutdown);
+                target.exit();
             }
             Event::WindowEvent { event, .. } => {
                 // 先让 egui 处理界面交互（按钮、输入框、悬浮控制胶囊与统计浮层）
                 let egui_resp = egui_state.on_window_event(&window, &event);
-                if egui_resp.repaint {
+                if egui_resp.repaint && window_visible {
                     window.request_redraw();
                 }
 
                 match event {
                     WindowEvent::CloseRequested => {
-                        engine.send(EngineCommand::Shutdown);
-                        target.exit();
+                        let snap = engine.snapshot();
+                        if tray_handle.is_some() && snap.config.close_to_tray {
+                            if !matches!(snap.session_status, SessionStatus::Idle) {
+                                engine.send(EngineCommand::CancelOrDisconnect);
+                            }
+                            if window.fullscreen().is_some() {
+                                window.set_fullscreen(None);
+                            }
+                            window.set_visible(false);
+                            window_visible = false;
+                            ui_state.focused = false;
+                            ui_state.middle_dragging = false;
+                            ui_state.hud.dragging = false;
+                            next_repaint = None;
+                        } else {
+                            let _ = single_instance_guard.take();
+                            engine.send(EngineCommand::Shutdown);
+                            target.exit();
+                        }
                     }
                     WindowEvent::Focused(f) => {
                         ui_state.focused = f;
@@ -149,8 +240,12 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                     WindowEvent::RedrawRequested => {
                         let snap = engine.snapshot();
                         if snap.exit_for_update {
+                            let _ = single_instance_guard.take();
                             engine.send(EngineCommand::Shutdown);
                             target.exit();
+                            return;
+                        }
+                        if !window_visible {
                             return;
                         }
                         let is_connected =
@@ -320,6 +415,8 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                         }
                         if ui_state.request_relaunch_admin {
                             ui_state.request_relaunch_admin = false;
+                            // 先释放单实例互斥体，防止提权重启的新实例被误判为重复打开
+                            let _ = single_instance_guard.take();
                             match relaunch_as_admin() {
                                 Ok(()) => {
                                     engine.send(EngineCommand::Shutdown);
@@ -327,6 +424,7 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                                     return;
                                 }
                                 Err(e) => {
+                                    single_instance_guard = acquire_single_instance_or_wake();
                                     engine.state.lock().unwrap().toast =
                                         Some((format!("管理员提权未完成: {e:#}"), true));
                                 }
@@ -617,6 +715,9 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                 }
             }
             Event::AboutToWait => {
+                if !window_visible {
+                    return;
+                }
                 let due = next_repaint
                     .map(|t| Instant::now() >= t)
                     .unwrap_or(false);

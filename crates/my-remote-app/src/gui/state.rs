@@ -25,6 +25,7 @@ pub struct SettingsDraft {
     pub auto_check_updates: bool,
     pub update_repo: String,
     pub update_mirror_prefix: String,
+    pub close_to_tray: bool,
     pub dirty: bool,
 }
 
@@ -44,6 +45,7 @@ impl SettingsDraft {
             auto_check_updates: cfg.auto_check_updates,
             update_repo: cfg.update_repo.clone(),
             update_mirror_prefix: cfg.update_mirror_prefix.clone(),
+            close_to_tray: cfg.close_to_tray,
             dirty: false,
         }
     }
@@ -75,6 +77,7 @@ impl SettingsDraft {
         out.auto_check_updates = self.auto_check_updates;
         out.update_repo = self.update_repo.trim().to_string();
         out.update_mirror_prefix = self.update_mirror_prefix.trim().to_string();
+        out.close_to_tray = self.close_to_tray;
         out
     }
 
