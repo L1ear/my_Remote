@@ -1,0 +1,15 @@
+/target
+/dist
+vendor/easytier/target
+**/*.rs.bk
+*.pdb
+*.running.exe
+*.prev.exe
+*.old.*.exe
+*.broken.exe
+.DS_Store
+Thumbs.db
+*.log
+*.bak*
+.env
+local_config.toml

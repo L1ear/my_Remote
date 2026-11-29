@@ -1,0 +1,56 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug my-remote doctor (本机网络与打洞诊断)",
+      "cargo": {
+        "args": ["build", "--bin=my-remote-app", "--package=my-remote-app"],
+        "filter": {
+          "name": "my-remote-app",
+          "kind": "bin"
+        }
+      },
+      "args": ["doctor", "--preview-config"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_LOG": "info,my_remote_net=debug"
+      }
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug my-remote host (QUIC 4:4:4 服务端)",
+      "cargo": {
+        "args": ["build", "--bin=my-remote-app", "--package=my-remote-app"],
+        "filter": {
+          "name": "my-remote-app",
+          "kind": "bin"
+        }
+      },
+      "args": ["host", "--bind", "0.0.0.0:21180"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_LOG": "info,my_remote_net=debug"
+      }
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug my-remote connect (连接本机环回压测)",
+      "cargo": {
+        "args": ["build", "--bin=my-remote-app", "--package=my-remote-app"],
+        "filter": {
+          "name": "my-remote-app",
+          "kind": "bin"
+        }
+      },
+      "args": ["connect", "--addr", "127.0.0.1:21180", "--frames", "60"],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "RUST_LOG": "info"
+      }
+    }
+  ]
+}

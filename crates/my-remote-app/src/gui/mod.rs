@@ -1,0 +1,710 @@
+//! 跨平台原生桌面 GUI（egui + wgpu + winit，Windows DX12 / macOS Metal / Linux Vulkan）
+//!
+//! 模块拆分：
+//! - `theme`: 分层暗色色板、字体族（常规/粗体/等宽）与全局 egui Visuals
+//! - `icons`: 纯 Painter 矢量图标库与品牌 Logo / 信号强度柱
+//! - `widgets`: 自绘按钮、动画胶囊开关、分段控件、状态徽章、聚焦发光输入框与进度环
+//! - `sidebar`: 左侧 248px 导航栏与底部「本机节点」状态控制卡片
+//! - `hub`: 我的设备工作台、网络摘要芯片、诊断横幅、快捷直连栏与 Parsec × UU 设备卡片网格
+//! - `settings`: 网络与安全设置页（结构化卡片 + 分段控件 + 底部固定保存栏）
+//! - `modals`: 3 阶段 P2P 连接管线弹窗与固定短密码验证弹窗
+//! - `hud`: 远控桌面悬浮控制胶囊（自由拖拽、双形态、智能自动淡化、实时性能统计与延迟曲线）
+
+mod hub;
+mod hud;
+mod icons;
+mod modals;
+mod settings;
+mod sidebar;
+mod state;
+mod theme;
+mod widgets;
+
+use crate::config::ScaleMode;
+use crate::engine::{
+    relaunch_as_admin, spawn_engine, EngineCommand, EngineHandle, EngineUiSnapshot, GuiWake,
+    SessionStatus,
+};
+use crate::viewer::renderer;
+use anyhow::Result;
+use egui::{Frame, Margin};
+use my_remote_proto::{InputEvent, LogicalKey, MouseButton};
+use state::{NavTab, UiLocalState};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Event, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ControlFlow, EventLoopBuilder};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::scancode::PhysicalKeyExtScancode;
+use winit::window::{Fullscreen, WindowBuilder};
+
+pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
+    let event_loop = EventLoopBuilder::<GuiWake>::with_user_event().build()?;
+
+    let initial_logical = LogicalSize::new(1180.0, 740.0);
+    let mut wb = WindowBuilder::new()
+        .with_title("my_Remote · 跨平台 4:4:4 P2P 远程桌面")
+        .with_inner_size(initial_logical)
+        .with_min_inner_size(LogicalSize::new(880.0, 560.0));
+
+    if let Some(monitor) = event_loop.primary_monitor() {
+        let sf = monitor.scale_factor();
+        let phys_w = (initial_logical.width * sf).round() as u32;
+        let phys_h = (initial_logical.height * sf).round() as u32;
+        let ms = monitor.size();
+        let clamped_w = phys_w.min(((ms.width as f64) * 0.88) as u32).max(800);
+        let clamped_h = phys_h.min(((ms.height as f64) * 0.86) as u32).max(520);
+        let pos = monitor.position();
+        let cx = pos.x + ((ms.width.saturating_sub(clamped_w)) / 2) as i32;
+        let cy = pos.y + ((ms.height.saturating_sub(clamped_h)) / 2) as i32;
+        wb = wb
+            .with_inner_size(PhysicalSize::new(clamped_w, clamped_h))
+            .with_position(PhysicalPosition::new(cx, cy));
+    }
+
+    let window = Arc::new(wb.build(&event_loop)?);
+    let mut renderer = rt.block_on(renderer::Renderer::new_shell(window.clone()))?;
+
+    let egui_ctx = egui::Context::default();
+    theme::configure_fonts(&egui_ctx);
+    theme::configure_theme(&egui_ctx);
+
+    let mut egui_state = egui_winit::State::new(
+        egui_ctx.clone(),
+        egui::ViewportId::ROOT,
+        &window,
+        Some(window.scale_factor() as f32),
+        None,
+    );
+
+    let proxy = event_loop.create_proxy();
+    let wake_fn: Arc<dyn Fn(GuiWake) + Send + Sync> = Arc::new(move |ev| {
+        let _ = proxy.send_event(ev);
+    });
+    let engine = spawn_engine(&rt, wake_fn);
+
+    let initial_cfg = engine.snapshot().config;
+    let mut ui_state = UiLocalState::new(&initial_cfg);
+    ui_state.focused = window.has_focus();
+    renderer.set_scale_mode(ui_state.scale_mode);
+
+    let mut last_title_update = Instant::now();
+    let mut next_repaint: Option<Instant> = None;
+
+    event_loop.run(move |event, target| {
+        let idle_deadline = Instant::now() + Duration::from_millis(250);
+        let wait_until = next_repaint
+            .map(|t| t.min(idle_deadline))
+            .unwrap_or(idle_deadline);
+        target.set_control_flow(ControlFlow::WaitUntil(wait_until));
+
+        match event {
+            Event::UserEvent(GuiWake::StateChanged | GuiWake::VideoFrame) => {
+                window.request_redraw();
+            }
+            Event::WindowEvent { event, .. } => {
+                // 先让 egui 处理界面交互（按钮、输入框、悬浮控制胶囊与统计浮层）
+                let egui_resp = egui_state.on_window_event(&window, &event);
+                if egui_resp.repaint {
+                    window.request_redraw();
+                }
+
+                match event {
+                    WindowEvent::CloseRequested => {
+                        engine.send(EngineCommand::Shutdown);
+                        target.exit();
+                    }
+                    WindowEvent::Focused(f) => {
+                        ui_state.focused = f;
+                        if !f {
+                            ui_state.middle_dragging = false;
+                            ui_state.hud.dragging = false;
+                            engine.send_input(InputEvent::ReleaseAll);
+                        }
+                    }
+                    WindowEvent::Resized(size) => {
+                        renderer.resize(size);
+                        let snap = engine.snapshot();
+                        if let SessionStatus::Connected(info) = &snap.session_status {
+                            renderer::clamp_pan_origin(
+                                &mut ui_state.pan_origin,
+                                info.desktop_size,
+                                size,
+                                ui_state.scale_mode,
+                            );
+                            renderer.pan(
+                                ui_state.pan_origin[0] as u32,
+                                ui_state.pan_origin[1] as u32,
+                            );
+                        }
+                        window.request_redraw();
+                    }
+                    WindowEvent::ScaleFactorChanged { .. } => {
+                        renderer.resize(window.inner_size());
+                        window.request_redraw();
+                    }
+                    WindowEvent::RedrawRequested => {
+                        let snap = engine.snapshot();
+                        if snap.exit_for_update {
+                            engine.send(EngineCommand::Shutdown);
+                            target.exit();
+                            return;
+                        }
+                        let is_connected =
+                            matches!(snap.session_status, SessionStatus::Connected(_));
+
+                        if !matches!(snap.session_status, SessionStatus::NeedPassword { .. }) {
+                            ui_state.password_focused_once = false;
+                            ui_state.show_modal_password = false;
+                        }
+
+                        // 检测连接/断开状态转换
+                        if is_connected && !ui_state.was_connected {
+                            ui_state.was_connected = true;
+                            ui_state.scale_mode = snap.config.default_scale_mode;
+                            ui_state.pan_mode = false;
+                            ui_state.pan_origin = [0, 0];
+                            ui_state.hud.reset_for_session();
+                            ui_state.password_input.clear();
+                            ui_state.password_focused_once = false;
+                            renderer.set_scale_mode(ui_state.scale_mode);
+                            renderer.pan(0, 0);
+                        } else if !is_connected && ui_state.was_connected {
+                            ui_state.was_connected = false;
+                            ui_state.pan_mode = false;
+                            ui_state.middle_dragging = false;
+                            ui_state.hud.dragging = false;
+                            ui_state.custom_cursor_tex = None;
+                            renderer.clear_desktop();
+                            if window.fullscreen().is_some() {
+                                window.set_fullscreen(None);
+                            }
+                            window.set_title("my_Remote · 跨平台 4:4:4 P2P 远程桌面");
+                        }
+
+                        // 若处于远控连接中，按 NV12 硬件视频层 + 4:4:4 多脏区无损层增量上传 GPU
+                        if is_connected {
+                            let mut fb = engine.frames.lock().unwrap();
+                            if fb.desktop_size.0 > 0 && fb.desktop_size.1 > 0 {
+                                if fb.generation != ui_state.synced_generation {
+                                    if renderer.set_desktop_size(fb.desktop_size).is_ok() {
+                                        ui_state.synced_generation = fb.generation;
+                                        renderer::clamp_pan_origin(
+                                            &mut ui_state.pan_origin,
+                                            fb.desktop_size,
+                                            window.inner_size(),
+                                            ui_state.scale_mode,
+                                        );
+                                        renderer.pan(
+                                            ui_state.pan_origin[0] as u32,
+                                            ui_state.pan_origin[1] as u32,
+                                        );
+                                    }
+                                }
+                                let pending_nv12 = fb.pending_nv12.take();
+                                let pending_rects = if fb.pending_lossless_rects.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    std::mem::take(&mut fb.pending_lossless_rects)
+                                };
+                                if let Some((nv12, hints)) = pending_nv12 {
+                                    renderer.upload_nv12(&nv12, &hints);
+                                }
+                                if !pending_rects.is_empty() {
+                                    let bgra = fb.decoder.framebuffer_bgra();
+                                    if !bgra.is_empty() {
+                                        renderer.upload_lossless_rects(bgra, &pending_rects);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 更新窗口标题（每秒最多刷新一次）
+                        if let SessionStatus::Connected(info) = &snap.session_status {
+                            if last_title_update.elapsed() >= Duration::from_secs(1) {
+                                last_title_update = Instant::now();
+                                let mode_str = ui_state.scale_mode.short_label();
+                                window.set_title(&format!(
+                                    "{} ({}) · {}×{} {} · {:.1}ms · {:.0} FPS · {:.2} Mbps",
+                                    info.host_name,
+                                    info.host_ip,
+                                    info.desktop_size.0,
+                                    info.desktop_size.1,
+                                    mode_str,
+                                    info.rtt_ms,
+                                    info.fps,
+                                    info.mbps
+                                ));
+                            }
+                        }
+
+                        // 运行 egui 布局（主工作台或远控悬浮控制胶囊）
+                        let raw_input = egui_state.take_egui_input(&window);
+                        let is_fullscreen = window.fullscreen().is_some();
+                        let local_monitor_px = window
+                            .current_monitor()
+                            .or_else(|| window.primary_monitor())
+                            .map(|m| (m.size().width, m.size().height));
+                        let prev_scale_mode = ui_state.scale_mode;
+                        let full_output = egui_ctx.run(raw_input, |ctx| {
+                            render_ui(
+                                ctx,
+                                &snap,
+                                &mut ui_state,
+                                &engine,
+                                is_fullscreen,
+                                local_monitor_px,
+                                window.inner_size(),
+                            );
+                        });
+                        egui_state.handle_platform_output(
+                            &window,
+                            full_output.platform_output.clone(),
+                        );
+
+                        // 根据 egui 动画需求调度精准重绘（确保开关/滑块/进度环/悬浮窗淡入淡出顺滑无卡顿）
+                        let repaint_delay = full_output
+                            .viewport_output
+                            .get(&egui::ViewportId::ROOT)
+                            .map(|v| v.repaint_delay)
+                            .unwrap_or(Duration::MAX);
+                        if repaint_delay.is_zero() {
+                            next_repaint = None;
+                            window.request_redraw();
+                        } else if repaint_delay < Duration::from_secs(2) {
+                            next_repaint = Some(Instant::now() + repaint_delay);
+                        } else {
+                            next_repaint = None;
+                        }
+
+                        // 应用 UI 触发的窗口/渲染动作
+                        renderer.set_scale_mode(ui_state.scale_mode);
+                        if ui_state.scale_mode != prev_scale_mode {
+                            if let SessionStatus::Connected(info) = &snap.session_status {
+                                renderer::clamp_pan_origin(
+                                    &mut ui_state.pan_origin,
+                                    info.desktop_size,
+                                    window.inner_size(),
+                                    ui_state.scale_mode,
+                                );
+                                renderer.pan(
+                                    ui_state.pan_origin[0] as u32,
+                                    ui_state.pan_origin[1] as u32,
+                                );
+                                if !renderer::can_pan_viewport(
+                                    window.inner_size(),
+                                    info.desktop_size,
+                                    ui_state.scale_mode,
+                                ) {
+                                    ui_state.pan_mode = false;
+                                }
+                            }
+                        }
+                        if ui_state.request_toggle_fullscreen {
+                            ui_state.request_toggle_fullscreen = false;
+                            if window.fullscreen().is_some() {
+                                window.set_fullscreen(None);
+                            } else {
+                                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                            }
+                            engine.send_input(InputEvent::ReleaseAll);
+                        }
+                        if ui_state.request_exit_fullscreen {
+                            ui_state.request_exit_fullscreen = false;
+                            if window.fullscreen().is_some() {
+                                window.set_fullscreen(None);
+                            }
+                        }
+                        if ui_state.request_relaunch_admin {
+                            ui_state.request_relaunch_admin = false;
+                            match relaunch_as_admin() {
+                                Ok(()) => {
+                                    engine.send(EngineCommand::Shutdown);
+                                    target.exit();
+                                    return;
+                                }
+                                Err(e) => {
+                                    engine.state.lock().unwrap().toast =
+                                        Some((format!("管理员提权未完成: {e:#}"), true));
+                                }
+                            }
+                        }
+
+                        let ppp = full_output.pixels_per_point;
+                        if let Ok(false) =
+                            renderer.render_with_egui(is_connected, &egui_ctx, full_output, ppp)
+                        {
+                            window.request_redraw();
+                        }
+                    }
+                    WindowEvent::KeyboardInput {
+                        event,
+                        is_synthetic: false,
+                        ..
+                    } => {
+                        let snap = engine.snapshot();
+                        if let SessionStatus::Connected(info) = &snap.session_status {
+                            if !ui_state.focused || egui_ctx.wants_keyboard_input() {
+                                return;
+                            }
+                            let pressed = event.state == ElementState::Pressed;
+                            // 本地快捷键：F11 全屏、F10 切换自适应/1:1、ScrollLock 1:1 平移
+                            if event.physical_key == PhysicalKey::Code(KeyCode::F11)
+                                && pressed
+                                && !event.repeat
+                            {
+                                if window.fullscreen().is_some() {
+                                    window.set_fullscreen(None);
+                                } else {
+                                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                                }
+                                engine.send_input(InputEvent::ReleaseAll);
+                                return;
+                            }
+                            if event.physical_key == PhysicalKey::Code(KeyCode::F10)
+                                && pressed
+                                && !event.repeat
+                            {
+                                ui_state.scale_mode = match ui_state.scale_mode {
+                                    ScaleMode::Fit => ScaleMode::OneToOne,
+                                    ScaleMode::OneToOne => ScaleMode::Stretch,
+                                    ScaleMode::Stretch | ScaleMode::CustomPercent(_) => {
+                                        ScaleMode::Fit
+                                    }
+                                };
+                                if !renderer::can_pan_viewport(
+                                    window.inner_size(),
+                                    info.desktop_size,
+                                    ui_state.scale_mode,
+                                ) {
+                                    ui_state.pan_mode = false;
+                                }
+                                renderer::clamp_pan_origin(
+                                    &mut ui_state.pan_origin,
+                                    info.desktop_size,
+                                    window.inner_size(),
+                                    ui_state.scale_mode,
+                                );
+                                renderer.set_scale_mode(ui_state.scale_mode);
+                                renderer.pan(
+                                    ui_state.pan_origin[0] as u32,
+                                    ui_state.pan_origin[1] as u32,
+                                );
+                                window.request_redraw();
+                                return;
+                            }
+                            if event.physical_key == PhysicalKey::Code(KeyCode::ScrollLock)
+                                && pressed
+                                && !event.repeat
+                                && renderer::can_pan_viewport(
+                                    window.inner_size(),
+                                    info.desktop_size,
+                                    ui_state.scale_mode,
+                                )
+                            {
+                                ui_state.pan_mode = !ui_state.pan_mode;
+                                engine.send_input(InputEvent::ReleaseAll);
+                                window.request_redraw();
+                                return;
+                            }
+                            if ui_state.pan_mode {
+                                if pressed {
+                                    match event.physical_key {
+                                        PhysicalKey::Code(KeyCode::ArrowLeft) => {
+                                            ui_state.pan_origin[0] -= 128
+                                        }
+                                        PhysicalKey::Code(KeyCode::ArrowRight) => {
+                                            ui_state.pan_origin[0] += 128
+                                        }
+                                        PhysicalKey::Code(KeyCode::ArrowUp) => {
+                                            ui_state.pan_origin[1] -= 128
+                                        }
+                                        PhysicalKey::Code(KeyCode::ArrowDown) => {
+                                            ui_state.pan_origin[1] += 128
+                                        }
+                                        _ => return,
+                                    }
+                                    renderer::clamp_pan_origin(
+                                        &mut ui_state.pan_origin,
+                                        info.desktop_size,
+                                        window.inner_size(),
+                                        ui_state.scale_mode,
+                                    );
+                                    renderer.pan(
+                                        ui_state.pan_origin[0] as u32,
+                                        ui_state.pan_origin[1] as u32,
+                                    );
+                                    window.request_redraw();
+                                }
+                                return;
+                            }
+                            if !info.view_only {
+                                if let Some(scan) = event.physical_key.to_scancode() {
+                                    engine.send_input(InputEvent::Key {
+                                        key: LogicalKey::Raw(scan),
+                                        pressed,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    WindowEvent::CursorLeft { .. } => {
+                        ui_state.pointer_px = None;
+                        ui_state.middle_dragging = false;
+                        if ui_state.custom_cursor_tex.is_some() {
+                            window.request_redraw();
+                        }
+                    }
+                    WindowEvent::CursorMoved { position, .. } => {
+                        let cur = (position.x, position.y);
+                        let prev = ui_state.pointer_px;
+                        ui_state.pointer_px = Some(cur);
+
+                        let snap = engine.snapshot();
+                        if let SessionStatus::Connected(info) = &snap.session_status {
+                            // 正在拖拽悬浮控制条时绝对不穿透到远端
+                            if ui_state.hud.dragging {
+                                return;
+                            }
+
+                            // 1:1 或自由放大模式下支持按住鼠标中键平滑拖拽画布
+                            if ui_state.middle_dragging && ui_state.scale_mode.supports_pan() {
+                                if let Some(last) = ui_state.last_drag_pos.or(prev) {
+                                    let dx = (last.0 - cur.0).round() as i32;
+                                    let dy = (last.1 - cur.1).round() as i32;
+                                    ui_state.pan_origin[0] += dx;
+                                    ui_state.pan_origin[1] += dy;
+                                    renderer::clamp_pan_origin(
+                                        &mut ui_state.pan_origin,
+                                        info.desktop_size,
+                                        window.inner_size(),
+                                        ui_state.scale_mode,
+                                    );
+                                    renderer.pan(
+                                        ui_state.pan_origin[0] as u32,
+                                        ui_state.pan_origin[1] as u32,
+                                    );
+                                    ui_state.last_drag_pos = Some(cur);
+                                    window.request_redraw();
+                                }
+                                return;
+                            }
+
+                            // 自定义 RGBA 光标叠加层需要跟随本机鼠标实时重绘，保持 0ms 本地跟手度
+                            if matches!(
+                                info.remote_cursor,
+                                my_remote_media::cursor_capture::ResolvedCursor::Custom(_)
+                            ) {
+                                window.request_redraw();
+                            }
+
+                            if ui_state.focused
+                                && !info.view_only
+                                && !ui_state.pan_mode
+                                && !egui_ctx.is_pointer_over_area()
+                                && !egui_ctx.wants_pointer_input()
+                            {
+                                if let Some((x, y)) = renderer::map_window_px_to_remote(
+                                    cur,
+                                    window.inner_size(),
+                                    info.desktop_size,
+                                    ui_state.scale_mode,
+                                    ui_state.pan_origin,
+                                ) {
+                                    engine.send_input(InputEvent::MouseMoveAbs { x, y });
+                                }
+                            }
+                        }
+                    }
+                    WindowEvent::MouseInput { state, button, .. } => {
+                        let snap = engine.snapshot();
+                        if let SessionStatus::Connected(info) = &snap.session_status {
+                            let pressed = state == ElementState::Pressed;
+                            // 悬浮控制条与统计浮层上的点击绝对不穿透到远端桌面
+                            if egui_ctx.is_pointer_over_area()
+                                || egui_ctx.wants_pointer_input()
+                                || ui_state.hud.dragging
+                            {
+                                if !pressed {
+                                    ui_state.middle_dragging = false;
+                                }
+                                return;
+                            }
+
+                            // 1:1 或自由放大且开启平移模式时，按住中键直接拖拽画面
+                            if button == winit::event::MouseButton::Middle
+                                && ui_state.scale_mode.supports_pan()
+                                && ui_state.pan_mode
+                            {
+                                ui_state.middle_dragging = pressed;
+                                ui_state.last_drag_pos =
+                                    if pressed { ui_state.pointer_px } else { None };
+                                return;
+                            }
+
+                            if !ui_state.focused || info.view_only || ui_state.pan_mode {
+                                return;
+                            }
+                            if pressed {
+                                let Some(pt) = ui_state.pointer_px else {
+                                    return;
+                                };
+                                let Some((x, y)) = renderer::map_window_px_to_remote(
+                                    pt,
+                                    window.inner_size(),
+                                    info.desktop_size,
+                                    ui_state.scale_mode,
+                                    ui_state.pan_origin,
+                                ) else {
+                                    return;
+                                };
+                                engine.send_input(InputEvent::MouseMoveAbs { x, y });
+                            }
+                            use winit::event::MouseButton as B;
+                            let btn = match button {
+                                B::Left => MouseButton::Left,
+                                B::Right => MouseButton::Right,
+                                B::Middle => MouseButton::Middle,
+                                B::Back => MouseButton::Back,
+                                B::Forward => MouseButton::Forward,
+                                _ => return,
+                            };
+                            engine.send_input(InputEvent::MouseButton {
+                                button: btn,
+                                pressed,
+                            });
+                        }
+                    }
+                    WindowEvent::MouseWheel { delta, .. } => {
+                        let snap = engine.snapshot();
+                        if let SessionStatus::Connected(info) = &snap.session_status {
+                            if !ui_state.focused
+                                || info.view_only
+                                || ui_state.pan_mode
+                                || ui_state.hud.dragging
+                                || egui_ctx.is_pointer_over_area()
+                                || egui_ctx.wants_pointer_input()
+                            {
+                                return;
+                            }
+                            if let Some(pt) = ui_state.pointer_px {
+                                if let Some((x, y)) = renderer::map_window_px_to_remote(
+                                    pt,
+                                    window.inner_size(),
+                                    info.desktop_size,
+                                    ui_state.scale_mode,
+                                    ui_state.pan_origin,
+                                ) {
+                                    engine.send_input(InputEvent::MouseMoveAbs { x, y });
+                                    let (dx, dy) = match delta {
+                                        MouseScrollDelta::LineDelta(x, y) => {
+                                            (x as f64 * 120.0, y as f64 * 120.0)
+                                        }
+                                        MouseScrollDelta::PixelDelta(p) => (p.x * 3.0, p.y * 3.0),
+                                    };
+                                    engine.send_input(InputEvent::MouseWheel {
+                                        dx: -dx.round() as i32,
+                                        dy: dy.round() as i32,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::AboutToWait => {
+                let due = next_repaint
+                    .map(|t| Instant::now() >= t)
+                    .unwrap_or(false);
+                if due {
+                    next_repaint = None;
+                    window.request_redraw();
+                    return;
+                }
+                let snap = engine.snapshot();
+                if matches!(snap.session_status, SessionStatus::Connecting { .. }) {
+                    window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    })?;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_ui(
+    ctx: &egui::Context,
+    snap: &EngineUiSnapshot,
+    ui_state: &mut UiLocalState,
+    engine: &EngineHandle,
+    is_fullscreen: bool,
+    local_monitor_px: Option<(u32, u32)>,
+    window_px: PhysicalSize<u32>,
+) {
+    if let SessionStatus::Connected(info) = &snap.session_status {
+        let can_pan = renderer::can_pan_viewport(window_px, info.desktop_size, ui_state.scale_mode);
+        hud::render_remote_hud(
+            ctx,
+            info,
+            ui_state,
+            engine,
+            is_fullscreen,
+            local_monitor_px,
+            can_pan,
+        );
+        return;
+    }
+
+    // ── 主窗口工作台布局 ──
+    sidebar::render_sidebar(ctx, snap, ui_state, engine);
+
+    egui::CentralPanel::default()
+        .frame(
+            Frame::none()
+                .fill(theme::CANVAS)
+                .inner_margin(Margin::symmetric(26.0, 22.0)),
+        )
+        .show(ctx, |ui| {
+            if let Some((msg, is_err)) = &snap.toast {
+                hub::render_toast(ui, msg, *is_err, engine);
+            }
+
+            match ui_state.tab {
+                NavTab::Devices => hub::render_devices_tab(ui, snap, ui_state, engine),
+                NavTab::Settings => settings::render_settings_tab(ui, snap, ui_state, engine),
+            }
+        });
+
+    // ── 3 阶段连接管线弹窗 ──
+    if let SessionStatus::Connecting {
+        target_name,
+        target_ip,
+        stage,
+    } = &snap.session_status
+    {
+        modals::render_connecting_modal(ctx, target_name, target_ip, stage, engine);
+    }
+
+    // ── 可选 6~8 位固定访问密码弹窗 ──
+    if let SessionStatus::NeedPassword {
+        target_name,
+        target_ip,
+        view_only,
+        error,
+    } = &snap.session_status
+    {
+        modals::render_password_modal(
+            ctx,
+            target_name,
+            target_ip,
+            *view_only,
+            error.as_deref(),
+            ui_state,
+            engine,
+        );
+    }
+}

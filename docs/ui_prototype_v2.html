@@ -1,0 +1,1221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>my_Remote v2 商业级交互原型（对标 UU 远程 × Parsec）</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    .app-shell {
+      --shell-bg: #0c0e14;
+      --shell-sidebar: #11141d;
+      --shell-surface: #161a26;
+      --shell-surface-hover: #1d2333;
+      --shell-border: rgba(255, 255, 255, 0.08);
+      --shell-border-strong: rgba(255, 255, 255, 0.16);
+      --shell-text: #f3f5f9;
+      --shell-muted: #8b95ab;
+      --shell-accent: #3b82f6;
+      --shell-accent-glow: rgba(59, 130, 246, 0.28);
+      --shell-green: #22c55e;
+      --shell-amber: #f59e0b;
+      --shell-red: #ef4444;
+      --glass-bg: rgba(17, 20, 30, 0.82);
+      --glass-popover: rgba(18, 22, 33, 0.94);
+    }
+    .app-shell.theme-light {
+      --shell-bg: #f4f6fa;
+      --shell-sidebar: #ffffff;
+      --shell-surface: #ffffff;
+      --shell-surface-hover: #f8fafc;
+      --shell-border: rgba(15, 23, 42, 0.08);
+      --shell-border-strong: rgba(15, 23, 42, 0.15);
+      --shell-text: #0f172a;
+      --shell-muted: #64748b;
+      --shell-accent: #2563eb;
+      --shell-accent-glow: rgba(37, 99, 235, 0.22);
+      --shell-green: #16a34a;
+      --shell-amber: #d97706;
+      --shell-red: #dc2626;
+      --glass-bg: rgba(20, 24, 34, 0.80);
+      --glass-popover: rgba(20, 24, 34, 0.94);
+    }
+    .glass {
+      backdrop-filter: blur(22px) saturate(160%);
+      -webkit-backdrop-filter: blur(22px) saturate(160%);
+    }
+    .device-card:hover .device-thumb {
+      transform: scale(1.045);
+    }
+    .device-card:hover .device-actions {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .device-thumb {
+      transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .device-actions {
+      opacity: 0;
+      transform: translateY(6px);
+      transition: all 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .toolbar-slide {
+      transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
+    }
+    .toolbar-collapsed {
+      transform: translate(-50%, -84%);
+      opacity: 0.72;
+    }
+    .toolbar-collapsed:hover {
+      transform: translate(-50%, 0);
+      opacity: 1;
+    }
+    .blur-420 {
+      filter: blur(0.65px) saturate(0.78);
+      text-shadow: 0.9px 0 0 rgba(255, 68, 68, 0.42), -0.9px 0 0 rgba(56, 152, 255, 0.42);
+    }
+    .pulse-dot {
+      box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55);
+      animation: pulseRing 2.2s infinite;
+    }
+    @keyframes pulseRing {
+      0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55); }
+      70% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+    }
+    .float-ball {
+      transition: left 240ms cubic-bezier(0.22, 1, 0.36, 1), top 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease, transform 180ms ease;
+    }
+    .float-ball.dragging {
+      transition: none !important;
+      cursor: grabbing !important;
+    }
+    .mini-transition {
+      transition: all 340ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4">
+  <div class="max-w-[1160px] mx-auto space-y-3">
+    <!-- Minimal Prototype Guide Strip -->
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)] px-1">
+      <div class="flex items-center gap-2">
+        <span class="font-semibold text-[var(--foreground)]">my_Remote v2 商业级设计原型</span>
+        <span>·</span>
+        <span>对标 网易 UU 远程（扁平一级悬浮条 / 悬浮球 / Alt+G 小窗） × Parsec（桌面缩略图卡片 / 实时延迟曲线 HUD）</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button onclick="openScreen('home')" class="px-2.5 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)] cursor-pointer">
+          主窗口（设备工作台）
+        </button>
+        <button onclick="enterSession('MacBook Pro · M4 Max', '10.126.126.1', 'macOS', '2880 × 1800', 4.2)" class="px-2.5 py-1 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] cursor-pointer">
+          体验远控会话（UU 悬浮菜单）
+        </button>
+      </div>
+    </div>
+
+    <!-- ================================================================== -->
+    <!-- REALISTIC NATIVE DESKTOP WINDOW FRAME                              -->
+    <!-- ================================================================== -->
+    <div id="app-shell" class="app-shell rounded-2xl overflow-hidden shadow-2xl border relative"
+         style="background: var(--shell-bg); border-color: var(--shell-border-strong); color: var(--shell-text); height: 660px;">
+
+      <!-- Toast inside app window -->
+      <div id="app-toast" class="hidden absolute bottom-10 left-1/2 -translate-x-1/2 z-50 glass px-3.5 py-2 rounded-full border text-xs flex items-center gap-2 shadow-xl"
+           style="background: rgba(15, 19, 28, 0.92); border-color: rgba(255,255,255,0.14); color: #f8fafc;">
+        <span class="w-1.5 h-1.5 rounded-full" style="background: #22c55e;"></span>
+        <span id="app-toast-text">已切换</span>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- SCREEN 1: HOME WORKSPACE (UU 远程清爽布局 + Parsec 缩略图卡片)  -->
+      <!-- ============================================================== -->
+      <div id="screen-home" class="w-full h-full flex flex-col">
+        <!-- Frameless Native Titlebar -->
+        <div class="h-12 px-4 flex items-center justify-between border-b shrink-0"
+             style="background: var(--shell-sidebar); border-color: var(--shell-border);">
+          <div class="flex items-center gap-3">
+            <!-- macOS/Win Window Controls look -->
+            <div class="flex items-center gap-1.5">
+              <span class="w-3 h-3 rounded-full" style="background: #ff5f57;"></span>
+              <span class="w-3 h-3 rounded-full" style="background: #febc2e;"></span>
+              <span class="w-3 h-3 rounded-full" style="background: #28c840;"></span>
+            </div>
+            <div class="h-4 w-px mx-1" style="background: var(--shell-border-strong);"></div>
+            <!-- Brand Logo -->
+            <div class="flex items-center gap-2">
+              <div class="w-6 h-6 rounded-lg flex items-center justify-center"
+                   style="background: linear-gradient(135deg, #3b82f6 0%, #06b6d4 100%);">
+                <svg class="w-3.5 h-3.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+                  <rect x="3" y="4" width="18" height="12" rx="2.5"></rect>
+                  <path d="M8 20h8M12 16v4"></path>
+                </svg>
+              </div>
+              <span class="text-sm font-semibold tracking-tight">my_Remote</span>
+              <span class="text-xs px-1.5 py-0.5 rounded font-mono" style="background: var(--shell-surface); color: var(--shell-muted);">v0.1</span>
+            </div>
+          </div>
+
+          <!-- Center Quick Connect Input (Raycast/UU feel) -->
+          <div class="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-xl border w-80"
+               style="background: var(--shell-bg); border-color: var(--shell-border);">
+            <svg class="w-3.5 h-3.5 shrink-0" style="color: var(--shell-muted);" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path>
+            </svg>
+            <input id="quick-search" type="text" placeholder="搜索设备或输入虚拟 IP 直连 (⌘K)"
+                   oninput="filterDevices(this.value)"
+                   class="bg-transparent outline-none text-xs w-full" style="color: var(--shell-text);" />
+          </div>
+
+          <!-- Right: Local Host Status Pill + Theme Toggle -->
+          <div class="flex items-center gap-2">
+            <button onclick="toast('已复制本机地址 10.126.126.2:21180 与会话令牌')"
+                    class="flex items-center gap-2 px-2.5 py-1 rounded-full border text-xs cursor-pointer transition"
+                    style="background: var(--shell-surface); border-color: var(--shell-border);">
+              <span class="w-2 h-2 rounded-full pulse-dot" style="background: var(--shell-green);"></span>
+              <span class="font-medium">被控就绪</span>
+              <span class="font-mono" style="color: var(--shell-muted);">10.126.126.2</span>
+            </button>
+            <button onclick="toggleAppTheme()" title="切换深色极客 / 浅色商务皮肤"
+                    class="w-8 h-8 rounded-xl border flex items-center justify-center cursor-pointer transition"
+                    style="background: var(--shell-surface); border-color: var(--shell-border); color: var(--shell-muted);">
+              <svg id="theme-icon" class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Main Body: Slim Icon Rail + Content -->
+        <div class="flex-1 flex min-h-0">
+          <!-- Slim 60px Icon Navigation Rail -->
+          <aside class="w-[62px] border-r py-3 flex flex-col items-center justify-between shrink-0"
+                 style="background: var(--shell-sidebar); border-color: var(--shell-border);">
+            <div class="flex flex-col items-center gap-2">
+              <button id="rail-devices" onclick="setHomePanel('devices')" title="我的设备"
+                      class="w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer transition"
+                      style="background: var(--shell-accent-glow); color: var(--shell-accent);">
+                <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <rect x="2" y="3" width="20" height="14" rx="2.5"></rect>
+                  <path d="M8 21h8M12 17v4"></path>
+                </svg>
+              </button>
+              <button id="rail-mesh" onclick="setHomePanel('mesh')" title="P2P 组网与打洞诊断"
+                      class="w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer transition"
+                      style="color: var(--shell-muted);">
+                <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <circle cx="12" cy="5" r="2.5"></circle>
+                  <circle cx="5" cy="19" r="2.5"></circle>
+                  <circle cx="19" cy="19" r="2.5"></circle>
+                  <path d="M10.7 7.2 6.3 16.8M13.3 7.2l4.4 9.6M7.5 19h9"></path>
+                </svg>
+              </button>
+              <button onclick="toast('文件直传中心：支持拖拽大文件经由 QUIC 独立流点对点高速互传')" title="文件直传"
+                      class="w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer transition"
+                      style="color: var(--shell-muted);">
+                <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                  <path d="M14 2v6h6M9 15h6M12 12v6"></path>
+                </svg>
+              </button>
+            </div>
+
+            <button onclick="toast('快捷键预设：Alt+G 切换小窗 · Ctrl+Alt+→ 切换多屏 · Ctrl+Alt+H 显隐控制条')" title="设置与快捷键"
+                    class="w-10 h-10 rounded-xl flex items-center justify-center cursor-pointer transition"
+                    style="color: var(--shell-muted);">
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"></path>
+              </svg>
+            </button>
+          </aside>
+
+          <!-- Right Content Area -->
+          <main class="flex-1 flex flex-col min-w-0">
+            <!-- Panel 1A: Device Cards Grid (Parsec + UU Style) -->
+            <div id="home-panel-devices" class="flex-1 p-6 overflow-y-auto space-y-5">
+              <div class="flex items-end justify-between">
+                <div>
+                  <h2 class="text-lg font-semibold tracking-tight">我的设备</h2>
+                  <p class="text-xs mt-0.5" style="color: var(--shell-muted);">
+                    EasyTier 私有网自动发现 · 悬停卡片一键进入 2K/4K 4:4:4 远程桌面（以下为示例三端展示）
+                  </p>
+                </div>
+                <div class="flex items-center gap-2 text-xs">
+                  <span class="px-2.5 py-1 rounded-lg border font-mono" style="background: var(--shell-surface); border-color: var(--shell-border); color: var(--shell-muted);">
+                    3 台在线 · 全部 P2P 直连
+                  </span>
+                </div>
+              </div>
+
+              <!-- Visual Wallpaper Preview Cards -->
+              <div id="device-grid" class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <!-- Card 1: macOS -->
+                <div class="device-card group rounded-2xl overflow-hidden border flex flex-col cursor-pointer transition"
+                     data-search="macbook macos 10.126.126.1"
+                     style="background: var(--shell-surface); border-color: var(--shell-border);"
+                     onclick="enterSession('MacBook Pro · 开发本', '10.126.126.1', 'macOS', '2880 × 1800', 4.2)">
+                  <!-- Live Desktop Thumbnail Preview -->
+                  <div class="relative h-36 overflow-hidden">
+                    <div class="device-thumb w-full h-full relative"
+                         style="background: radial-gradient(circle at 20% 20%, #3b82f6 0%, #1e1b4b 45%, #0f172a 100%);">
+                      <!-- Mini simulated macOS desktop windows -->
+                      <div class="absolute top-3 left-3 right-3 h-20 rounded-lg border p-2 space-y-1.5 shadow-lg"
+                           style="background: rgba(15, 20, 32, 0.85); border-color: rgba(255,255,255,0.14);">
+                        <div class="flex gap-1"><span class="w-1.5 h-1.5 rounded-full bg-red-400"></span><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span></div>
+                        <div class="h-1.5 w-3/4 rounded" style="background: rgba(96,165,250,0.45);"></div>
+                        <div class="h-1.5 w-1/2 rounded" style="background: rgba(248,113,113,0.45);"></div>
+                        <div class="h-1.5 w-2/3 rounded" style="background: rgba(134,239,172,0.35);"></div>
+                      </div>
+                      <div class="absolute bottom-2 left-1/2 -translate-x-1/2 h-3 w-20 rounded-full" style="background: rgba(255,255,255,0.22);"></div>
+                    </div>
+                    <!-- Top Overlay Badges -->
+                    <div class="absolute top-2.5 left-2.5 glass px-2 py-0.5 rounded-full text-xs font-medium text-white flex items-center gap-1.5"
+                         style="background: rgba(0,0,0,0.48);">
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> macOS
+                    </div>
+                    <div class="absolute top-2.5 right-2.5 glass px-2 py-0.5 rounded-full text-xs font-mono text-emerald-300"
+                         style="background: rgba(0,0,0,0.52);">
+                      ⚡ P2P 4.2ms
+                    </div>
+                    <!-- Hover Overlay Action Bar -->
+                    <div class="device-actions absolute inset-0 flex items-center justify-center gap-2"
+                         style="background: linear-gradient(to top, rgba(10,14,24,0.86), rgba(10,14,24,0.35));">
+                      <span class="px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-lg"
+                            style="background: linear-gradient(135deg, #3b82f6, #2563eb);">
+                        立即控制
+                      </span>
+                      <button onclick="event.stopPropagation(); toast('打开 MacBook Pro 文件直传')"
+                              class="p-2 rounded-xl glass text-white border border-white/20 hover:bg-white/20 cursor-pointer" title="文件直传">
+                        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <!-- Card Footer Metadata -->
+                  <div class="p-3.5 space-y-1.5">
+                    <div class="flex items-center justify-between">
+                      <span class="text-sm font-semibold truncate">MacBook Pro · 开发本</span>
+                      <span class="text-xs font-mono px-1.5 py-0.5 rounded" style="background: var(--shell-bg); color: var(--shell-accent);">4:4:4</span>
+                    </div>
+                    <div class="flex items-center justify-between text-xs font-mono" style="color: var(--shell-muted);">
+                      <span>10.126.126.1</span>
+                      <span>2880×1800 · 60Hz</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Card 2: Windows Peer -->
+                <div class="device-card group rounded-2xl overflow-hidden border flex flex-col cursor-pointer transition"
+                     data-search="windows 主机 10.126.126.3"
+                     style="background: var(--shell-surface); border-color: var(--shell-border);"
+                     onclick="enterSession('Win-Studio · 台式主机', '10.126.126.3', 'Windows 11', '2560 × 1440', 7.0)">
+                  <div class="relative h-36 overflow-hidden">
+                    <div class="device-thumb w-full h-full relative"
+                         style="background: radial-gradient(circle at 75% 25%, #0ea5e9 0%, #0f2942 52%, #090d16 100%);">
+                      <div class="absolute top-3 left-3 right-3 h-20 rounded-lg border p-2 space-y-1.5 shadow-lg"
+                           style="background: rgba(13, 18, 28, 0.86); border-color: rgba(255,255,255,0.14);">
+                        <div class="flex justify-between items-center"><span class="h-1.5 w-12 rounded bg-sky-400/50"></span><span class="h-1.5 w-6 rounded bg-white/20"></span></div>
+                        <div class="grid grid-cols-2 gap-1.5 pt-1">
+                          <div class="h-10 rounded bg-white/5 border border-white/10"></div>
+                          <div class="h-10 rounded bg-white/5 border border-white/10"></div>
+                        </div>
+                      </div>
+                      <div class="absolute bottom-0 inset-x-0 h-3" style="background: rgba(0,0,0,0.45);"></div>
+                    </div>
+                    <div class="absolute top-2.5 left-2.5 glass px-2 py-0.5 rounded-full text-xs font-medium text-white flex items-center gap-1.5"
+                         style="background: rgba(0,0,0,0.48);">
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Windows
+                    </div>
+                    <div class="absolute top-2.5 right-2.5 glass px-2 py-0.5 rounded-full text-xs font-mono text-emerald-300"
+                         style="background: rgba(0,0,0,0.52);">
+                      ⚡ P2P 7.0ms
+                    </div>
+                    <div class="device-actions absolute inset-0 flex items-center justify-center gap-2"
+                         style="background: linear-gradient(to top, rgba(10,14,24,0.86), rgba(10,14,24,0.35));">
+                      <span class="px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-lg"
+                            style="background: linear-gradient(135deg, #3b82f6, #2563eb);">
+                        立即控制
+                      </span>
+                      <button onclick="event.stopPropagation(); toast('打开 Win-Studio 文件直传')"
+                              class="p-2 rounded-xl glass text-white border border-white/20 hover:bg-white/20 cursor-pointer" title="文件直传">
+                        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="p-3.5 space-y-1.5">
+                    <div class="flex items-center justify-between">
+                      <span class="text-sm font-semibold truncate">Win-Studio · 台式主机</span>
+                      <span class="text-xs font-mono px-1.5 py-0.5 rounded" style="background: var(--shell-bg); color: var(--shell-accent);">4:4:4</span>
+                    </div>
+                    <div class="flex items-center justify-between text-xs font-mono" style="color: var(--shell-muted);">
+                      <span>10.126.126.3</span>
+                      <span>2560×1440 · 双屏</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Card 3: Linux Workstation -->
+                <div class="device-card group rounded-2xl overflow-hidden border flex flex-col cursor-pointer transition"
+                     data-search="linux ubuntu 编译机 10.126.126.4"
+                     style="background: var(--shell-surface); border-color: var(--shell-border);"
+                     onclick="enterSession('Ubuntu-Dev · 工作站', '10.126.126.4', 'Linux Wayland', '3840 × 2160', 8.4)">
+                  <div class="relative h-36 overflow-hidden">
+                    <div class="device-thumb w-full h-full relative"
+                         style="background: radial-gradient(circle at 30% 75%, #f97316 0%, #4c1d95 50%, #111827 100%);">
+                      <div class="absolute top-3 left-3 right-3 h-20 rounded-lg border p-2 font-mono text-[10px] leading-tight shadow-lg overflow-hidden"
+                           style="background: rgba(12, 14, 20, 0.88); border-color: rgba(255,255,255,0.14); color: #86efac;">
+                        <div>$ cargo build --release</div>
+                        <div style="color:#93c5fd;">Compiling my-remote-net...</div>
+                        <div style="color:#e5e7eb;">Finished in 2.41s</div>
+                      </div>
+                    </div>
+                    <div class="absolute top-2.5 left-2.5 glass px-2 py-0.5 rounded-full text-xs font-medium text-white flex items-center gap-1.5"
+                         style="background: rgba(0,0,0,0.48);">
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Linux
+                    </div>
+                    <div class="absolute top-2.5 right-2.5 glass px-2 py-0.5 rounded-full text-xs font-mono text-emerald-300"
+                         style="background: rgba(0,0,0,0.52);">
+                      ⚡ P2P 8.4ms
+                    </div>
+                    <div class="device-actions absolute inset-0 flex items-center justify-center gap-2"
+                         style="background: linear-gradient(to top, rgba(10,14,24,0.86), rgba(10,14,24,0.35));">
+                      <span class="px-4 py-2 rounded-xl text-xs font-semibold text-white shadow-lg"
+                            style="background: linear-gradient(135deg, #3b82f6, #2563eb);">
+                        立即控制
+                      </span>
+                      <button onclick="event.stopPropagation(); toast('直连 Ubuntu-Dev 远程终端')"
+                              class="p-2 rounded-xl glass text-white border border-white/20 hover:bg-white/20 cursor-pointer" title="快捷终端">
+                        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="p-3.5 space-y-1.5">
+                    <div class="flex items-center justify-between">
+                      <span class="text-sm font-semibold truncate">Ubuntu-Dev · 工作站</span>
+                      <span class="text-xs font-mono px-1.5 py-0.5 rounded" style="background: var(--shell-bg); color: var(--shell-accent);">4K 4:4:4</span>
+                    </div>
+                    <div class="flex items-center justify-between text-xs font-mono" style="color: var(--shell-muted);">
+                      <span>10.126.126.4</span>
+                      <span>3840×2160 · PipeWire</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Quick Feature Strip (Clean, no clutter) -->
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+                <div class="p-3.5 rounded-2xl border flex items-center justify-between"
+                     style="background: var(--shell-surface); border-color: var(--shell-border);">
+                  <div class="space-y-0.5">
+                    <div class="text-xs font-semibold">默认写代码画质</div>
+                    <div class="text-xs" style="color: var(--shell-muted);">4:4:4 脏区无损 · 静止 0 流量</div>
+                  </div>
+                  <span class="text-xs font-mono px-2 py-0.5 rounded-md" style="background: var(--shell-accent-glow); color: var(--shell-accent);">已启用</span>
+                </div>
+                <div class="p-3.5 rounded-2xl border flex items-center justify-between"
+                     style="background: var(--shell-surface); border-color: var(--shell-border);">
+                  <div class="space-y-0.5">
+                    <div class="text-xs font-semibold">物理网卡防代理劫持</div>
+                    <div class="text-xs" style="color: var(--shell-muted);">自动过滤 Clash / VPN 虚拟网卡</div>
+                  </div>
+                  <span class="text-xs font-mono px-2 py-0.5 rounded-md" style="background: rgba(34,197,94,0.16); color: var(--shell-green);">以太网 2</span>
+                </div>
+                <div class="p-3.5 rounded-2xl border flex items-center justify-between cursor-pointer"
+                     onclick="setHomePanel('mesh')"
+                     style="background: var(--shell-surface); border-color: var(--shell-border);">
+                  <div class="space-y-0.5">
+                    <div class="text-xs font-semibold">P2P 组网健康度</div>
+                    <div class="text-xs" style="color: var(--shell-muted);">NAT 步长检测 · 节点池优选</div>
+                  </div>
+                  <span class="text-xs font-medium" style="color: var(--shell-accent);">查看拓扑 →</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 1B: P2P Mesh & NAT Topology Panel -->
+            <div id="home-panel-mesh" class="hidden flex-1 p-6 overflow-y-auto space-y-4">
+              <div class="flex items-center justify-between">
+                <div>
+                  <h2 class="text-lg font-semibold">EasyTier 内嵌组网与打洞诊断</h2>
+                  <p class="text-xs mt-0.5" style="color: var(--shell-muted);">源码级修复物理网卡绑定 + DoH 反 Fake-IP，让 P2P 状态完全透明</p>
+                </div>
+                <button onclick="setHomePanel('devices')" class="px-3 py-1.5 rounded-xl border text-xs cursor-pointer"
+                        style="background: var(--shell-surface); border-color: var(--shell-border);">
+                  ← 返回设备列表
+                </button>
+              </div>
+
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div class="p-4 rounded-2xl border space-y-3" style="background: var(--shell-surface); border-color: var(--shell-border);">
+                  <div class="flex items-center justify-between">
+                    <span class="text-sm font-semibold">物理出口绑定（抗代理 TUN）</span>
+                    <span class="font-mono" style="color: var(--shell-green);">IP_UNICAST_IF 已锁定</span>
+                  </div>
+                  <div class="space-y-2">
+                    <div class="p-2.5 rounded-xl border flex justify-between items-center" style="background: var(--shell-bg); border-color: rgba(34,197,94,0.4);">
+                      <div><div class="font-semibold">以太网 2 · Realtek 2.5GbE</div><div class="font-mono" style="color: var(--shell-muted);">172.16.10.169 (ifIndex=17)</div></div>
+                      <span style="color: var(--shell-green);">物理主出口</span>
+                    </div>
+                    <div class="p-2.5 rounded-xl border flex justify-between items-center opacity-60" style="background: var(--shell-bg); border-color: var(--shell-border);">
+                      <div><div>Meta · Clash Verge TUN</div><div class="font-mono" style="color: var(--shell-muted);">198.18.0.1 · Fake-IP 网段</div></div>
+                      <span style="color: var(--shell-amber);">已屏蔽</span>
+                    </div>
+                    <div class="p-2.5 rounded-xl border flex justify-between items-center opacity-60" style="background: var(--shell-bg); border-color: var(--shell-border);">
+                      <div><div>Sangfor VPN / Tailscale / Hyper-V</div><div class="font-mono" style="color: var(--shell-muted);">2.0.1.1 · 169.254.x.x</div></div>
+                      <span style="color: var(--shell-amber);">已屏蔽</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="p-4 rounded-2xl border space-y-3" style="background: var(--shell-surface); border-color: var(--shell-border);">
+                  <div class="flex items-center justify-between">
+                    <span class="text-sm font-semibold">NAT 类型 &amp; 引导节点池</span>
+                    <span class="font-mono" style="color: var(--shell-accent);">DoH 直连解析</span>
+                  </div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <div class="p-2.5 rounded-xl border" style="background: var(--shell-bg); border-color: var(--shell-border);">
+                      <div style="color: var(--shell-muted);">物理网关 NAT</div>
+                      <div class="font-mono font-semibold mt-0.5">Symmetric (+1)</div>
+                    </div>
+                    <div class="p-2.5 rounded-xl border" style="background: var(--shell-bg); border-color: var(--shell-border);">
+                      <div style="color: var(--shell-muted);">打洞算法</div>
+                      <div class="font-semibold mt-0.5" style="color: var(--shell-green);">Sym-to-Cone 预测</div>
+                    </div>
+                  </div>
+                  <div class="space-y-1.5 font-mono">
+                    <div class="p-2 rounded-lg border flex justify-between" style="background: var(--shell-bg); border-color: var(--shell-border);">
+                      <span>dreamlife.indevs.in:11010</span><span style="color: var(--shell-green);">主用 · 12.4ms</span>
+                    </div>
+                    <div class="p-2 rounded-lg border flex justify-between" style="background: var(--shell-bg); border-color: var(--shell-border);">
+                      <span>public.easytier.top:11010</span><span style="color: var(--shell-muted);">热备 · 28.1ms</span>
+                    </div>
+                    <div class="p-2 rounded-lg border flex justify-between opacity-55" style="background: var(--shell-bg); border-color: var(--shell-border);">
+                      <span>150.158.11.136:7910</span><span style="color: var(--shell-red);">已熔断</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Ultra-Slim Commercial Bottom Status Strip -->
+            <footer class="h-8 px-5 border-t flex items-center justify-between text-xs shrink-0"
+                    style="background: var(--shell-sidebar); border-color: var(--shell-border); color: var(--shell-muted);">
+              <div class="flex items-center gap-3 font-mono">
+                <span class="flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full" style="background: var(--shell-green);"></span> EasyTier 内嵌运行中</span>
+                <span>·</span>
+                <span>物理出口: 以太网 2</span>
+                <span>·</span>
+                <span>传输引擎: QUIC v1</span>
+              </div>
+              <button onclick="setHomePanel('mesh')" class="hover:underline cursor-pointer" style="color: var(--shell-accent);">
+                网络体检正常
+              </button>
+            </footer>
+          </main>
+        </div>
+      </div>
+
+      <!-- ============================================================== -->
+      <!-- SCREEN 2: IMMERSIVE REMOTE SESSION (UU 重构版控制条 + 悬浮球 + Alt+G 小窗) -->
+      <!-- ============================================================== -->
+      <div id="screen-session" class="hidden w-full h-full relative overflow-hidden select-none"
+           style="background: radial-gradient(circle at 18% 15%, #1e293b 0%, #090d16 65%);">
+
+        <!-- Local Desktop Backdrop (Only visible when UU Mini-Window Mode is active!) -->
+        <div id="local-desktop-backdrop" class="hidden absolute inset-0 p-6 flex flex-col justify-between pointer-events-none"
+             style="background: radial-gradient(circle at 80% 20%, #1d4ed8 0%, #0f172a 55%, #020617 100%);">
+          <div class="space-y-2 max-w-md pointer-events-auto">
+            <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full glass text-xs text-white border border-white/15" style="background: rgba(0,0,0,0.35);">
+              <span class="w-2 h-2 rounded-full bg-sky-400"></span>
+              UU 远程同款「桌面小窗模式 (Alt + G)」已激活
+            </div>
+            <h3 class="text-lg font-semibold text-white">此时你在处理本地桌面任务…</h3>
+            <p class="text-xs text-slate-300 leading-relaxed">
+              远控画面已平滑收缩固定在右下角画中画小窗，你可以一边在本地写文档/查资料，一边实时盯着远端编译进度；点击小窗右上角的「还原大屏」按钮即可秒切回全屏写代码。
+            </p>
+          </div>
+          <div class="text-xs text-slate-400 font-mono">本地 Windows 桌面环境（支持同时堆叠监控多台远端小窗）</div>
+        </div>
+
+        <!-- THE REMOTE VIEWPORT CONTAINER (Smoothly morphs between Fullscreen and Bottom-Right Mini Window!) -->
+        <div id="remote-viewport" class="mini-transition absolute inset-0 overflow-hidden shadow-2xl"
+             style="border-radius: 0px;">
+
+          <!-- Privacy Curtain Overlay -->
+          <div id="v2-privacy-mask" class="hidden absolute inset-0 z-20 flex items-center justify-center glass"
+               style="background: rgba(6, 9, 15, 0.88);">
+            <div class="text-center space-y-2 px-6 py-5 rounded-2xl border border-white/15 max-w-sm" style="background: rgba(18,22,33,0.92); color: #f1f5f9;">
+              <div class="w-10 h-10 rounded-full mx-auto flex items-center justify-center" style="background: rgba(59,130,246,0.18); color: #60a5fa;">
+                <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+              </div>
+              <div class="text-sm font-semibold">远端隐私防窥黑屏已生效</div>
+              <div class="text-xs text-slate-400">对方物理屏幕已熄灭保护隐私，你本地主控不受任何影响。</div>
+              <button onclick="togglePrivacyV2()" class="mt-1 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 text-white cursor-pointer">
+                关闭隐私黑屏
+              </button>
+            </div>
+          </div>
+
+          <!-- Mini-Window Hover Controls (Only visible in Mini Window mode) -->
+          <div id="mini-window-bar" class="hidden absolute top-0 inset-x-0 z-30 px-2.5 py-1.5 flex items-center justify-between glass border-b border-white/15 text-xs text-white"
+               style="background: rgba(15, 19, 28, 0.85);">
+            <div class="flex items-center gap-1.5 truncate">
+              <span class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
+              <span id="mini-title" class="font-medium truncate">MacBook Pro · 4.2ms</span>
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+              <button onclick="toggleMiniWindow()" title="还原大屏 (Alt+G)" class="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white cursor-pointer">还原</button>
+              <button onclick="openScreen('home')" title="断开连接" class="px-1.5 py-0.5 rounded bg-red-500/30 hover:bg-red-500/50 text-red-200 cursor-pointer">✕</button>
+            </div>
+          </div>
+
+          <!-- ========== UU REMOTE RECONSTRUCTED TOP FLOATING TOOLBAR (Flat 1st-Level Bar!) ========== -->
+          <div id="uu-top-bar" class="toolbar-slide absolute top-2.5 left-1/2 -translate-x-1/2 z-30 flex flex-col items-center">
+            <!-- Sleek Horizontal Flat 1st-Level Control Bar -->
+            <div class="glass flex items-center gap-1 px-2 py-1.5 rounded-2xl border shadow-2xl text-xs text-slate-100"
+                 style="background: var(--glass-bg); border-color: rgba(255,255,255,0.14);">
+
+              <!-- Auto-Hide Pin / Collapse Handle -->
+              <button onclick="toggleBarAutoHide()" id="btn-autohide" title="切换吸顶自动隐藏"
+                      class="w-7 h-7 rounded-xl hover:bg-white/10 flex items-center justify-center text-slate-400 hover:text-white cursor-pointer transition">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+              </button>
+
+              <div class="w-px h-4 bg-white/10 mx-0.5"></div>
+
+              <!-- 1. Multi-Screen (Promoted to 1st Level like UU Remote!) -->
+              <button onclick="openPopover('display')" id="tb-display" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-white/10 transition cursor-pointer">
+                <svg class="w-3.5 h-3.5 text-sky-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                <span id="tb-display-label">屏1</span>
+              </button>
+
+              <!-- 2. Quality & 4:4:4 -->
+              <button onclick="openPopover('quality')" id="tb-quality" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-white/10 transition cursor-pointer">
+                <svg class="w-3.5 h-3.5 text-blue-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z"/></svg>
+                <span id="tb-quality-label" class="font-medium text-blue-300">4:4:4 原画</span>
+              </button>
+
+              <!-- 3. Peripherals & Coder Keymap -->
+              <button onclick="openPopover('input')" id="tb-input" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-white/10 transition cursor-pointer">
+                <svg class="w-3.5 h-3.5 text-violet-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+                <span>外设</span>
+              </button>
+
+              <!-- 4. Tools (Files, Privacy, Screenshot, Terminal) -->
+              <button onclick="openPopover('tools')" id="tb-tools" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-white/10 transition cursor-pointer">
+                <svg class="w-3.5 h-3.5 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+                <span>工具</span>
+              </button>
+
+              <!-- 5. UU Signature Mini Window (Alt+G) -->
+              <button onclick="toggleMiniWindow()" title="UU 风格桌面小窗模式 (Alt+G)"
+                      class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-white/10 transition cursor-pointer">
+                <svg class="w-3.5 h-3.5 text-cyan-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><rect x="12" y="10" width="8" height="5" rx="1" fill="currentColor" fill-opacity="0.35"/></svg>
+                <span>小窗</span>
+              </button>
+
+              <div class="w-px h-4 bg-white/10 mx-0.5"></div>
+
+              <!-- 6. Parsec-style Live Network Telemetry Pill -->
+              <button onclick="openPopover('telemetry')" id="tb-telemetry"
+                      class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-white/10 transition cursor-pointer font-mono">
+                <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                <span id="tb-rtt" class="text-emerald-300">4.2ms</span>
+              </button>
+
+              <!-- 7. Switch to Draggable Floating Ball Mode -->
+              <button onclick="switchToFloatingBall()" title="收起为可拖拽吸边悬浮球"
+                      class="w-7 h-7 rounded-xl hover:bg-white/10 flex items-center justify-center text-slate-300 hover:text-white cursor-pointer transition">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/></svg>
+              </button>
+
+              <!-- 8. Disconnect -->
+              <button onclick="openScreen('home')" title="断开会话返回设备列表"
+                      class="w-7 h-7 rounded-xl hover:bg-red-500/30 flex items-center justify-center text-red-400 hover:text-red-200 cursor-pointer transition">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+              </button>
+            </div>
+
+            <!-- ========== LIGHTWEIGHT CONTEXTUAL POPOVER BELOW BAR ========== -->
+            <div id="uu-popover" class="hidden mt-2 glass rounded-2xl border shadow-2xl p-3.5 text-xs text-slate-100"
+                 style="background: var(--glass-popover); border-color: rgba(255,255,255,0.14); min-width: 340px; max-width: 480px;">
+
+              <!-- Popover 1: Visual Multi-Screen Picker -->
+              <div id="pop-display" class="hidden space-y-3">
+                <div class="flex items-center justify-between">
+                  <span class="font-semibold text-white">多显示器切换</span>
+                  <span class="font-mono text-slate-400">快捷键 Ctrl+Alt+→</span>
+                </div>
+                <div class="grid grid-cols-3 gap-2">
+                  <button onclick="selectDisplay(1, '屏1 · 2K 主屏')" id="disp-1" class="p-2.5 rounded-xl border text-left cursor-pointer transition" style="background: rgba(59,130,246,0.22); border-color: rgba(96,165,250,0.65);">
+                    <div class="h-10 rounded-md mb-1.5 flex items-center justify-center font-mono font-bold text-blue-300" style="background: rgba(15,23,42,0.8); border: 1px solid rgba(96,165,250,0.4);">1</div>
+                    <div class="font-medium text-white">主显示器</div>
+                    <div class="font-mono text-slate-400">2560×1440</div>
+                  </button>
+                  <button onclick="selectDisplay(2, '屏2 · 4K 副屏')" id="disp-2" class="p-2.5 rounded-xl border text-left cursor-pointer transition" style="background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.10);">
+                    <div class="h-10 rounded-md mb-1.5 flex items-center justify-center font-mono font-bold text-slate-400" style="background: rgba(15,23,42,0.8); border: 1px solid rgba(255,255,255,0.12);">2</div>
+                    <div class="font-medium text-white">扩展副屏</div>
+                    <div class="font-mono text-slate-400">3840×2160</div>
+                  </button>
+                  <button onclick="selectDisplay(3, '虚拟 4K 屏')" id="disp-3" class="p-2.5 rounded-xl border border-dashed text-left cursor-pointer transition" style="background: rgba(255,255,255,0.02); border-color: rgba(255,255,255,0.22);">
+                    <div class="h-10 rounded-md mb-1.5 flex items-center justify-center font-bold text-cyan-300" style="background: rgba(6,182,212,0.12);">+</div>
+                    <div class="font-medium text-white">虚拟无头屏</div>
+                    <div class="font-mono text-slate-400">匹配本机分辨率</div>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Popover 2: Quality & 4:4:4 Real-time Visual Toggle -->
+              <div id="pop-quality" class="hidden space-y-3">
+                <div class="flex items-center justify-between">
+                  <span class="font-semibold text-white">画质与 4:4:4 色彩（点击实时对比背景代码）</span>
+                </div>
+                <div class="grid grid-cols-3 gap-1.5 p-1 rounded-xl" style="background: rgba(255,255,255,0.06);">
+                  <button onclick="setQualityV2('444')" id="q-444" class="py-1.5 px-2 rounded-lg font-medium cursor-pointer" style="background: #2563eb; color: #fff;">4:4:4 无损</button>
+                  <button onclick="setQualityV2('btl')" id="q-btl" class="py-1.5 px-2 rounded-lg font-medium cursor-pointer text-slate-300">停帧锐化</button>
+                  <button onclick="setQualityV2('420')" id="q-420" class="py-1.5 px-2 rounded-lg font-medium cursor-pointer text-slate-300">4:2:0 省流</button>
+                </div>
+                <div class="flex items-center justify-between pt-1">
+                  <span class="text-slate-300">帧率上限</span>
+                  <div class="flex gap-1 font-mono">
+                    <button onclick="toast('帧率已切换：按需 VFR（写代码静止 0 fps，省 90% 流量）')" class="px-2 py-1 rounded-lg bg-blue-600/35 text-blue-200 border border-blue-400/40 cursor-pointer">VFR 智能</button>
+                    <button onclick="toast('帧率已切换：60 FPS')" class="px-2 py-1 rounded-lg bg-white/5 text-slate-300 hover:bg-white/10 cursor-pointer">60</button>
+                    <button onclick="toast('帧率已切换：120 FPS')" class="px-2 py-1 rounded-lg bg-white/5 text-slate-300 hover:bg-white/10 cursor-pointer">120</button>
+                  </div>
+                </div>
+                <div class="flex items-center justify-between pt-1 border-t border-white/10">
+                  <div>
+                    <div class="text-white font-medium">HiDPI 1:1 物理像素点对点</div>
+                    <div class="text-slate-400">禁止非整数模糊缩放，保证字体如本地屏幕般锐利</div>
+                  </div>
+                  <input type="checkbox" checked onchange="toast(this.checked ? '已开启 1:1 物理像素点对点渲染' : '已切换为自适应窗口缩放')" class="accent-blue-500 w-4 h-4 cursor-pointer" />
+                </div>
+              </div>
+
+              <!-- Popover 3: Peripherals & Coder Keymap -->
+              <div id="pop-input" class="hidden space-y-3">
+                <div class="font-semibold text-white">外设与程序员键位映射</div>
+                <div class="space-y-2">
+                  <label class="flex items-center justify-between p-2.5 rounded-xl border border-white/10 bg-white/5 cursor-pointer">
+                    <div>
+                      <div class="font-medium text-white">Mac ↔ Win/Linux 开发模式映射</div>
+                      <div class="text-slate-400">Cmd+C/V 自动转编辑快捷键，终端 Ctrl+C 原样保留</div>
+                    </div>
+                    <input type="checkbox" checked onchange="toast(this.checked ? '已启用程序员智能键位映射' : '已切回原生键位透传')" class="accent-blue-500 w-4 h-4" />
+                  </label>
+                  <label class="flex items-center justify-between p-2.5 rounded-xl border border-white/10 bg-white/5 cursor-pointer">
+                    <div>
+                      <div class="font-medium text-white">双向剪贴板同步</div>
+                      <div class="text-slate-400">纯文本与截图直接跨系统粘贴</div>
+                    </div>
+                    <input type="checkbox" checked onchange="toast('已切换双向剪贴板状态')" class="accent-blue-500 w-4 h-4" />
+                  </label>
+                </div>
+                <div class="flex flex-wrap gap-1.5 pt-1">
+                  <button onclick="toast('已向远端发送 Ctrl + Alt + Del')" class="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 font-mono cursor-pointer">Ctrl+Alt+Del</button>
+                  <button onclick="toast('已发送锁屏快捷键')" class="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 cursor-pointer">锁屏</button>
+                  <button onclick="toast('已发送任务管理器快捷键')" class="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 cursor-pointer">任务管理器</button>
+                </div>
+              </div>
+
+              <!-- Popover 4: Tools Grid -->
+              <div id="pop-tools" class="hidden space-y-2.5">
+                <div class="font-semibold text-white">高频工具</div>
+                <div class="grid grid-cols-2 gap-2">
+                  <button onclick="togglePrivacyV2(); closePopover()" class="p-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-left cursor-pointer">
+                    <div class="font-medium text-white">隐私防窥黑屏</div>
+                    <div class="text-slate-400 mt-0.5">熄灭远端物理屏幕</div>
+                  </button>
+                  <button onclick="toast('已打开 QUIC 高速文件直传弹窗'); closePopover()" class="p-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-left cursor-pointer">
+                    <div class="font-medium text-white">文件直传</div>
+                    <div class="text-slate-400 mt-0.5">独立流不卡顿画面</div>
+                  </button>
+                  <button onclick="toast('已保存 4:4:4 无损 PNG 截屏至本地剪贴板'); closePopover()" class="p-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-left cursor-pointer">
+                    <div class="font-medium text-white">无损截屏</div>
+                    <div class="text-slate-400 mt-0.5">原画保存至剪贴板</div>
+                  </button>
+                  <button onclick="toast('已呼出低延迟远程 Shell 终端'); closePopover()" class="p-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-left cursor-pointer">
+                    <div class="font-medium text-white">远程终端</div>
+                    <div class="text-slate-400 mt-0.5">原生命令行通道</div>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Popover 5: Parsec-Style Live Latency Sparkline HUD -->
+              <div id="pop-telemetry" class="hidden space-y-3" style="width: 390px;">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                    <span class="font-semibold text-white">实时链路遥测 (QUIC P2P)</span>
+                  </div>
+                  <span class="font-mono text-emerald-300">0.00% 丢包</span>
+                </div>
+                <div class="grid grid-cols-4 gap-1.5 font-mono text-center">
+                  <div class="p-2 rounded-xl bg-white/5 border border-white/10">
+                    <div class="text-slate-400">编码</div>
+                    <div class="text-sm font-semibold text-white mt-0.5">1.6ms</div>
+                  </div>
+                  <div class="p-2 rounded-xl bg-white/5 border border-white/10">
+                    <div class="text-slate-400">网络</div>
+                    <div id="hud-net-ms" class="text-sm font-semibold text-emerald-300 mt-0.5">4.2ms</div>
+                  </div>
+                  <div class="p-2 rounded-xl bg-white/5 border border-white/10">
+                    <div class="text-slate-400">解码</div>
+                    <div class="text-sm font-semibold text-white mt-0.5">1.2ms</div>
+                  </div>
+                  <div class="p-2 rounded-xl bg-white/5 border border-white/10">
+                    <div class="text-slate-400">码率</div>
+                    <div id="hud-kbps" class="text-sm font-semibold text-sky-300 mt-0.5">1.4M</div>
+                  </div>
+                </div>
+                <!-- Live Canvas Latency Sparkline -->
+                <div class="p-2 rounded-xl bg-black/40 border border-white/10">
+                  <canvas id="rtt-canvas" width="356" height="64" class="w-full h-16 block"></canvas>
+                </div>
+                <div class="flex items-center justify-between text-slate-400 font-mono">
+                  <span>出口: 以太网 2 (绕过 Clash)</span>
+                  <span>NAT: Sym(+1) ↔ Cone</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ========== DRAGGABLE EDGE-SNAPPING UU FLOATING BALL (Hidden until toggled) ========== -->
+          <div id="uu-float-ball"
+               title="按住可自由拖动，松手自动吸边；点击还原顶部控制条"
+               class="hidden float-ball absolute z-40 w-11 h-11 rounded-full glass border shadow-2xl flex items-center justify-center cursor-grab select-none"
+               style="right: 14px; top: 45%; background: rgba(20, 25, 38, 0.84); border-color: rgba(96,165,250,0.55); box-shadow: 0 8px 28px rgba(0,0,0,0.45);">
+            <div class="w-7 h-7 rounded-full flex items-center justify-center text-white font-bold text-xs"
+                 style="background: linear-gradient(135deg, #3b82f6, #06b6d4);">
+              mR
+            </div>
+            <span class="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-slate-900 bg-emerald-400"></span>
+          </div>
+
+          <!-- ========== HIGH-FIDELITY SIMULATED REMOTE DESKTOP CANVAS ========== -->
+          <div id="v2-desktop-canvas" class="w-full h-full flex flex-col justify-between p-4 pt-12 relative"
+               onclick="closePopover()">
+            <!-- Mock macOS / Modern Desktop Wallpaper Glow -->
+            <div class="absolute inset-0 pointer-events-none"
+                 style="background: radial-gradient(circle at 82% 18%, rgba(59,130,246,0.22), transparent 46%), radial-gradient(circle at 14% 85%, rgba(6,182,212,0.16), transparent 45%), #0c1018;"></div>
+
+            <!-- Simulated Remote OS Top Menubar -->
+            <div class="absolute top-0 inset-x-0 h-7 px-4 flex items-center justify-between text-xs pointer-events-none"
+                 style="background: rgba(12,16,24,0.68); color: rgba(255,255,255,0.75);">
+              <div class="flex items-center gap-3 font-medium">
+                <span id="remote-os-tag">macOS</span>
+                <span class="opacity-70">Cursor / VS Code</span>
+                <span class="opacity-50">File</span>
+                <span class="opacity-50">Edit</span>
+                <span class="opacity-50">Terminal</span>
+              </div>
+              <div class="flex items-center gap-3 font-mono opacity-75">
+                <span id="remote-res-tag">2880 × 1800</span>
+                <span>20:24</span>
+              </div>
+            </div>
+
+            <!-- Simulated Crisp IDE Window (Shows real 4:4:4 vs 4:2:0 text clarity difference!) -->
+            <div class="relative z-10 flex-1 my-2 rounded-xl overflow-hidden border shadow-2xl flex flex-col font-mono text-xs"
+                 style="background: #12151e; border-color: rgba(255,255,255,0.11); color: #d8dee9;">
+              <!-- IDE Tabs -->
+              <div class="h-9 px-3.5 flex items-center justify-between border-b" style="background: #171b26; border-color: rgba(255,255,255,0.07);">
+                <div class="flex items-center gap-2">
+                  <span class="w-2.5 h-2.5 rounded-full bg-red-400/80"></span>
+                  <span class="w-2.5 h-2.5 rounded-full bg-amber-400/80"></span>
+                  <span class="w-2.5 h-2.5 rounded-full bg-emerald-400/80"></span>
+                  <span class="ml-2 px-2.5 py-1 rounded-md text-sky-300" style="background: #1e2433;">tile_codec.rs</span>
+                  <span class="px-2 py-1 text-slate-500">quic_transport.rs</span>
+                  <span class="px-2 py-1 text-slate-500">network.rs (EasyTier Patch)</span>
+                </div>
+                <span id="ide-clarity-tag" class="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300">4:4:4 像素级锐利文字</span>
+              </div>
+
+              <!-- IDE Split: Explorer + Code -->
+              <div class="flex-1 flex min-h-0">
+                <div class="w-44 border-r p-3 space-y-1.5 hidden sm:block text-slate-400" style="background: #141822; border-color: rgba(255,255,255,0.06);">
+                  <div class="text-slate-500 font-semibold">EXPLORER</div>
+                  <div>▾ crates</div>
+                  <div class="pl-3">▸ my-remote-proto</div>
+                  <div class="pl-3">▾ my-remote-net</div>
+                  <div class="pl-6 text-sky-400">nic_filter.rs</div>
+                  <div class="pl-6 text-sky-400">stun_probe.rs</div>
+                  <div class="pl-3">▾ my-remote-media</div>
+                  <div class="pl-6 text-rose-400 font-semibold">tile_codec.rs</div>
+                  <div class="pl-3">▸ vendor/easytier</div>
+                </div>
+                <div class="flex-1 p-5 space-y-1.5 leading-relaxed overflow-hidden">
+                  <div><span class="text-slate-600 select-none mr-3">01</span><span style="color:#6a9955;">// 真实写代码体验测试：点击顶部「画质」切换 4:4:4 与 4:2:0 观察红/蓝字体锐利度</span></div>
+                  <div><span class="text-slate-600 select-none mr-3">02</span><span style="color:#f44747;">pub fn</span> <span style="color:#e5c07b;">encode_tile_bgra_444</span>(<span style="color:#9cdcfe;">bgra</span>: &amp;[<span style="color:#56b6c2;">u8</span>], <span style="color:#9cdcfe;">stride</span>: <span style="color:#56b6c2;">usize</span>) -&gt; <span style="color:#56b6c2;">Result</span>&lt;<span style="color:#56b6c2;">Vec</span>&lt;<span style="color:#56b6c2;">u8</span>&gt;&gt; {</div>
+                  <div><span class="text-slate-600 select-none mr-3">03</span>    <span style="color:#f44747;">let mut</span> <span style="color:#9cdcfe;">planar</span> = <span style="color:#e5c07b;">vec!</span>[<span style="color:#98c379;">0u8</span>; <span style="color:#9cdcfe;">pixel_count</span> * <span style="color:#98c379;">3</span>];</div>
+                  <div><span class="text-slate-600 select-none mr-3">04</span>    <span style="color:#f44747;">for</span> <span style="color:#9cdcfe;">px</span> <span style="color:#f44747;">in</span> <span style="color:#9cdcfe;">row</span>.<span style="color:#e5c07b;">chunks_exact</span>(<span style="color:#98c379;">4</span>) {</div>
+                  <div><span class="text-slate-600 select-none mr-3">05</span>        <span style="color:#f44747;">let</span> (<span style="color:#61afef;">b</span>, <span style="color:#98c379;">g</span>, <span style="color:#f44747;">r</span>) = (<span style="color:#9cdcfe;">px</span>[<span style="color:#98c379;">0</span>], <span style="color:#9cdcfe;">px</span>[<span style="color:#98c379;">1</span>], <span style="color:#9cdcfe;">px</span>[<span style="color:#98c379;">2</span>]);</div>
+                  <div><span class="text-slate-600 select-none mr-3">06</span>        <span style="color:#9cdcfe;">bg_plane</span>[<span style="color:#9cdcfe;">idx</span>] = <span style="color:#61afef;">b</span>.<span style="color:#e5c07b;">wrapping_sub</span>(<span style="color:#98c379;">g</span>); <span style="color:#6a9955;">// 可逆无损 4:4:4 色度去相关</span></div>
+                  <div><span class="text-slate-600 select-none mr-3">07</span>        <span style="color:#9cdcfe;">rg_plane</span>[<span style="color:#9cdcfe;">idx</span>] = <span style="color:#f44747;">r</span>.<span style="color:#e5c07b;">wrapping_sub</span>(<span style="color:#98c379;">g</span>);</div>
+                  <div><span class="text-slate-600 select-none mr-3">08</span>    }</div>
+                  <div><span class="text-slate-600 select-none mr-3">09</span>    <span style="color:#56b6c2;">Ok</span>(<span style="color:#9cdcfe;">zstd</span>::<span style="color:#9cdcfe;">bulk</span>::<span style="color:#e5c07b;">compress</span>(&amp;<span style="color:#9cdcfe;">planar</span>, <span style="color:#98c379;">3</span>)?)</div>
+                  <div><span class="text-slate-600 select-none mr-3">10</span>}</div>
+                  <div class="mt-4 pt-3 border-t border-white/10 space-y-1">
+                    <div><span class="text-emerald-400">➜ my_Remote</span> <span class="text-sky-400">main</span> <span class="text-slate-200">my-remote connect --addr 10.126.126.1:21180</span></div>
+                    <div class="text-emerald-300">[Viewer] QUIC P2P 直连成功 · 实测 RTT=4.2ms · 2K 4:4:4 首帧=182KB · 静止码率=0 Kbps</div>
+                    <div class="text-slate-400">提示：试试点击顶部工具栏的「小窗」「屏幕」「4.2ms 曲线」或右侧「悬浮球」图标体验完整交互！</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Simulated Remote OS Bottom Glass Dock -->
+            <div class="relative z-10 mx-auto glass px-3 py-1.5 rounded-2xl border border-white/15 flex items-center gap-2.5 pointer-events-none"
+                 style="background: rgba(255,255,255,0.08);">
+              <span class="w-6 h-6 rounded-lg" style="background: linear-gradient(135deg,#38bdf8,#2563eb);"></span>
+              <span class="w-6 h-6 rounded-lg" style="background: linear-gradient(135deg,#34d399,#059669);"></span>
+              <span class="w-6 h-6 rounded-lg" style="background: linear-gradient(135deg,#a78bfa,#6366f1);"></span>
+              <span class="w-6 h-6 rounded-lg" style="background: linear-gradient(135deg,#fb923c,#ea580c);"></span>
+              <span class="w-px h-5 bg-white/20"></span>
+              <span class="w-6 h-6 rounded-lg bg-slate-800 border border-white/20 flex items-center justify-center text-[10px] font-mono text-white">&gt;_</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    var currentPopover = null;
+    var barAutoHide = false;
+    var miniMode = false;
+    var privacyActive = false;
+    var rttSamples = [4.1, 4.3, 4.0, 4.2, 4.5, 4.1, 3.9, 4.2, 4.4, 4.1, 4.0, 4.2, 4.3, 4.1, 4.2, 4.0, 4.2, 4.4, 4.1, 4.2];
+    var baseRtt = 4.2;
+
+    function toast(msg) {
+      var box = document.getElementById('app-toast');
+      document.getElementById('app-toast-text').textContent = msg;
+      box.classList.remove('hidden');
+      clearTimeout(window._t);
+      window._t = setTimeout(function () { box.classList.add('hidden'); }, 2400);
+    }
+
+    function toggleAppTheme() {
+      var shell = document.getElementById('app-shell');
+      var isLight = shell.classList.toggle('theme-light');
+      toast(isLight ? '已切换至纯净浅色商务皮肤（UU 远程清爽风）' : '已切换至深邃暗黑极客皮肤（Parsec / Linear 风）');
+    }
+
+    function setHomePanel(panel) {
+      var pDev = document.getElementById('home-panel-devices');
+      var pMesh = document.getElementById('home-panel-mesh');
+      var rDev = document.getElementById('rail-devices');
+      var rMesh = document.getElementById('rail-mesh');
+      if (panel === 'devices') {
+        pDev.classList.remove('hidden');
+        pMesh.classList.add('hidden');
+        rDev.style.background = 'var(--shell-accent-glow)';
+        rDev.style.color = 'var(--shell-accent)';
+        rMesh.style.background = 'transparent';
+        rMesh.style.color = 'var(--shell-muted)';
+      } else {
+        pDev.classList.add('hidden');
+        pMesh.classList.remove('hidden');
+        rMesh.style.background = 'var(--shell-accent-glow)';
+        rMesh.style.color = 'var(--shell-accent)';
+        rDev.style.background = 'transparent';
+        rDev.style.color = 'var(--shell-muted)';
+      }
+    }
+
+    function filterDevices(q) {
+      q = (q || '').trim().toLowerCase();
+      var cards = document.querySelectorAll('#device-grid .device-card');
+      cards.forEach(function (c) {
+        var hay = c.getAttribute('data-search') || '';
+        c.style.display = (!q || hay.indexOf(q) !== -1) ? '' : 'none';
+      });
+    }
+
+    function openScreen(which) {
+      closePopover();
+      if (miniMode) toggleMiniWindow();
+      if (which === 'home') {
+        document.getElementById('screen-home').classList.remove('hidden');
+        document.getElementById('screen-session').classList.add('hidden');
+      } else {
+        document.getElementById('screen-home').classList.add('hidden');
+        document.getElementById('screen-session').classList.remove('hidden');
+      }
+    }
+
+    function enterSession(name, ip, os, res, rtt) {
+      baseRtt = rtt;
+      document.getElementById('remote-os-tag').textContent = os + ' · ' + name;
+      document.getElementById('remote-res-tag').textContent = res;
+      document.getElementById('tb-rtt').textContent = rtt.toFixed(1) + 'ms';
+      document.getElementById('hud-net-ms').textContent = rtt.toFixed(1) + 'ms';
+      document.getElementById('mini-title').textContent = name + ' · ' + rtt.toFixed(1) + 'ms';
+      openScreen('session');
+      restoreTopBar();
+      toast('QUIC P2P 已直连 ' + name + ' (' + rtt.toFixed(1) + 'ms)');
+    }
+
+    function openPopover(name) {
+      var pop = document.getElementById('uu-popover');
+      if (currentPopover === name) {
+        closePopover();
+        return;
+      }
+      currentPopover = name;
+      pop.classList.remove('hidden');
+      ['display', 'quality', 'input', 'tools', 'telemetry'].forEach(function (k) {
+        document.getElementById('pop-' + k).classList.toggle('hidden', k !== name);
+        var btn = document.getElementById('tb-' + k);
+        if (btn) btn.style.background = (k === name) ? 'rgba(255,255,255,0.14)' : '';
+      });
+      if (name === 'telemetry') drawSparkline();
+    }
+
+    function closePopover() {
+      currentPopover = null;
+      document.getElementById('uu-popover').classList.add('hidden');
+      ['display', 'quality', 'input', 'tools', 'telemetry'].forEach(function (k) {
+        var btn = document.getElementById('tb-' + k);
+        if (btn) btn.style.background = '';
+      });
+    }
+
+    function toggleBarAutoHide() {
+      barAutoHide = !barAutoHide;
+      var bar = document.getElementById('uu-top-bar');
+      var btn = document.getElementById('btn-autohide');
+      if (barAutoHide) {
+        closePopover();
+        bar.classList.add('toolbar-collapsed');
+        btn.style.color = '#60a5fa';
+        toast('控制条已设为吸顶隐藏（鼠标移到顶部边缘平滑滑出）');
+      } else {
+        bar.classList.remove('toolbar-collapsed');
+        btn.style.color = '';
+        toast('控制条已固定显示');
+      }
+    }
+
+    function switchToFloatingBall() {
+      closePopover();
+      document.getElementById('uu-top-bar').classList.add('hidden');
+      document.getElementById('uu-float-ball').classList.remove('hidden');
+      toast('已切换为悬浮球模式：可按住自由拖拽吸边，轻点还原顶部控制条');
+    }
+
+    function restoreTopBar() {
+      document.getElementById('uu-float-ball').classList.add('hidden');
+      document.getElementById('uu-top-bar').classList.remove('hidden');
+    }
+
+    function toggleMiniWindow() {
+      miniMode = !miniMode;
+      closePopover();
+      var vp = document.getElementById('remote-viewport');
+      var bg = document.getElementById('local-desktop-backdrop');
+      var bar = document.getElementById('uu-top-bar');
+      var ball = document.getElementById('uu-float-ball');
+      var miniBar = document.getElementById('mini-window-bar');
+
+      if (miniMode) {
+        bg.classList.remove('hidden');
+        bar.classList.add('hidden');
+        ball.classList.add('hidden');
+        miniBar.classList.remove('hidden');
+        vp.style.inset = 'auto 20px 20px auto';
+        vp.style.width = '400px';
+        vp.style.height = '248px';
+        vp.style.borderRadius = '16px';
+        vp.style.border = '1px solid rgba(255,255,255,0.22)';
+        toast('已进入 UU 风格小窗模式（Alt+G 可一键还原）');
+      } else {
+        bg.classList.add('hidden');
+        miniBar.classList.add('hidden');
+        bar.classList.remove('hidden');
+        vp.style.inset = '0';
+        vp.style.width = '';
+        vp.style.height = '';
+        vp.style.borderRadius = '0px';
+        vp.style.border = 'none';
+        toast('已还原大屏沉浸模式');
+      }
+    }
+
+    function selectDisplay(idx, label) {
+      [1, 2, 3].forEach(function (i) {
+        var el = document.getElementById('disp-' + i);
+        if (i === idx) {
+          el.style.background = 'rgba(59,130,246,0.22)';
+          el.style.borderColor = 'rgba(96,165,250,0.65)';
+        } else {
+          el.style.background = 'rgba(255,255,255,0.04)';
+          el.style.borderColor = 'rgba(255,255,255,0.10)';
+        }
+      });
+      document.getElementById('tb-display-label').textContent = '屏' + idx;
+      toast('已切换显示器：' + label);
+      closePopover();
+    }
+
+    function setQualityV2(mode) {
+      var canvas = document.getElementById('v2-desktop-canvas');
+      var tag = document.getElementById('ide-clarity-tag');
+      var lbl = document.getElementById('tb-quality-label');
+      ['444', 'btl', '420'].forEach(function (m) {
+        var b = document.getElementById('q-' + m);
+        if (m === mode) {
+          b.style.background = '#2563eb';
+          b.style.color = '#fff';
+        } else {
+          b.style.background = 'transparent';
+          b.style.color = '#cbd5e1';
+        }
+      });
+      if (mode === '444') {
+        canvas.classList.remove('blur-420');
+        lbl.textContent = '4:4:4 原画';
+        tag.textContent = '4:4:4 像素级锐利文字';
+        toast('4:4:4 原画无损：代码红蓝细字体 100% 锐利');
+      } else if (mode === 'btl') {
+        canvas.classList.remove('blur-420');
+        lbl.textContent = '停帧锐化';
+        tag.textContent = 'Build-to-Lossless · 滚屏60fps / 停帧无损';
+        toast('停帧无损锐化：兼顾流畅滚动与静止像素级无损');
+      } else {
+        canvas.classList.add('blur-420');
+        lbl.textContent = '4:2:0 省流';
+        tag.textContent = '4:2:0 压缩（注意红蓝文字边缘发虚）';
+        toast('已模拟 4:2:0 压缩效果：红蓝细文字出现色度模糊');
+      }
+    }
+
+    function togglePrivacyV2() {
+      privacyActive = !privacyActive;
+      document.getElementById('v2-privacy-mask').classList.toggle('hidden', !privacyActive);
+      toast(privacyActive ? '已开启被控端隐私防窥黑屏' : '已关闭隐私黑屏');
+    }
+
+    // Draggable & Edge-Snapping Floating Ball Physics
+    (function initBallDrag() {
+      var ball = document.getElementById('uu-float-ball');
+      var dragging = false;
+      var moved = false;
+      var startX = 0, startY = 0, origLeft = 0, origTop = 0;
+
+      ball.addEventListener('mousedown', function (e) {
+        var parent = ball.parentElement.getBoundingClientRect();
+        var rect = ball.getBoundingClientRect();
+        dragging = true;
+        moved = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        origLeft = rect.left - parent.left;
+        origTop = rect.top - parent.top;
+        ball.style.right = 'auto';
+        ball.style.left = origLeft + 'px';
+        ball.style.top = origTop + 'px';
+        ball.classList.add('dragging');
+      });
+
+      window.addEventListener('mousemove', function (e) {
+        if (!dragging) return;
+        var dx = e.clientX - startX;
+        var dy = e.clientY - startY;
+        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) moved = true;
+        var parent = ball.parentElement.getBoundingClientRect();
+        var nx = Math.max(8, Math.min(parent.width - 52, origLeft + dx));
+        var ny = Math.max(36, Math.min(parent.height - 52, origTop + dy));
+        ball.style.left = nx + 'px';
+        ball.style.top = ny + 'px';
+      });
+
+      window.addEventListener('mouseup', function () {
+        if (!dragging) return;
+        dragging = false;
+        ball.classList.remove('dragging');
+        if (!moved) {
+          restoreTopBar();
+          return;
+        }
+        // Snap smoothly to nearest left or right screen edge!
+        var parent = ball.parentElement.getBoundingClientRect();
+        var rect = ball.getBoundingClientRect();
+        var cx = (rect.left - parent.left) + rect.width / 2;
+        if (cx < parent.width / 2) {
+          ball.style.left = '12px';
+        } else {
+          ball.style.left = (parent.width - 56) + 'px';
+        }
+      });
+    })();
+
+    // Live Parsec-Style Latency Sparkline Animation
+    function drawSparkline() {
+      var c = document.getElementById('rtt-canvas');
+      if (!c) return;
+      var ctx = c.getContext('2d');
+      var w = c.width, h = c.height;
+      ctx.clearRect(0, 0, w, h);
+
+      // Subtle grid lines
+      ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+      ctx.lineWidth = 1;
+      for (var gy = 16; gy < h; gy += 16) {
+        ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
+      }
+
+      var maxV = Math.max(10, Math.max.apply(null, rttSamples) + 2);
+      var step = w / (rttSamples.length - 1);
+
+      var grad = ctx.createLinearGradient(0, 0, 0, h);
+      grad.addColorStop(0, 'rgba(34, 197, 94, 0.35)');
+      grad.addColorStop(1, 'rgba(34, 197, 94, 0.0)');
+
+      ctx.beginPath();
+      for (var i = 0; i < rttSamples.length; i++) {
+        var x = i * step;
+        var y = h - (rttSamples[i] / maxV) * (h - 10) - 5;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.lineTo(w, h);
+      ctx.lineTo(0, h);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
+
+    setInterval(function () {
+      var jitter = (Math.random() - 0.5) * 0.8;
+      var next = Math.max(1.5, Math.round((baseRtt + jitter) * 10) / 10);
+      rttSamples.shift();
+      rttSamples.push(next);
+      var rttEl = document.getElementById('tb-rtt');
+      var netEl = document.getElementById('hud-net-ms');
+      if (rttEl) rttEl.textContent = next.toFixed(1) + 'ms';
+      if (netEl) netEl.textContent = next.toFixed(1) + 'ms';
+      if (currentPopover === 'telemetry') drawSparkline();
+    }, 900);
+
+    // Keyboard shortcut: Alt+G toggles UU Mini Window when in session!
+    window.addEventListener('keydown', function (e) {
+      if (e.altKey && (e.key === 'g' || e.key === 'G')) {
+        if (!document.getElementById('screen-session').classList.contains('hidden')) {
+          e.preventDefault();
+          toggleMiniWindow();
+        }
+      }
+    });
+
+    // Open directly on the Home Device Workspace so the user sees both commercial-grade screens!
+    openScreen('home');
+  </script>
+</body>
+</html>

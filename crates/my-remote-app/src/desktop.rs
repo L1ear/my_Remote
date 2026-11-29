@@ -1,0 +1,1338 @@
+use crate::config::{local_hostname, NEED_PASSWORD_MARKER};
+use crate::now_us;
+use anyhow::{anyhow, ensure, Context, Result};
+use my_remote_media::cursor_capture::CursorMonitor;
+use my_remote_media::display_control::DisplaySessionController;
+use my_remote_media::tile_codec::{coalesce_tiles_to_rects, Tile444Encoder, DEFAULT_TILE_SIZE};
+use my_remote_media::video_codec::{create_video_encoder, VideoEncoderConfig};
+use my_remote_media::ScreenCapturer;
+use my_remote_net::quic_transport::{QuicConnection, QuicHostServer};
+use my_remote_proto::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+use std::{net::SocketAddr, sync::Arc};
+use tokio::{
+    sync::{mpsc, watch, Semaphore},
+    task::JoinSet,
+    time::timeout,
+};
+
+#[cfg(windows)]
+use my_remote_input::{win32::WindowsInjector, InputInjector};
+#[cfg(windows)]
+use my_remote_media::dxgi::DxgiCapturer;
+#[cfg(windows)]
+use windows::Win32::UI::HiDpi::*;
+
+#[cfg(not(windows))]
+use my_remote_input::{DryRunInjector, InputInjector};
+#[cfg(target_os = "macos")]
+use my_remote_media::macos_capture::MacOsCapturer;
+#[cfg(target_os = "linux")]
+use my_remote_media::linux_capture::LinuxX11Capturer;
+#[cfg(not(windows))]
+use my_remote_media::SyntheticCodeCapturer;
+
+pub const WRONG_PASSWORD_MARKER: &str = "WRONG_PASSWORD";
+
+/// 局部小改动（打字、悬浮卡片、右键菜单、通知等 <= 240 块 32×32 精细瓦片，约 2K 屏 6.6%）直接秒发共享字典 4:4:4 无损，完全不唤醒 H.264
+const DIRECT_LOSSLESS_TILE_THRESHOLD: usize = 240;
+/// 静态页面局部持续微动（网页加载图标/闪烁角标/小广告 <= 96 块 32×32 瓦片，约 2K 屏 2.6%）触发低动静态降帧的阈值
+const AMBIENT_IDLE_TILE_THRESHOLD: usize = 96;
+/// 远端用户无键鼠操作超过该时长（600ms）后，才对持续微动小区域启用自适应降帧，确保操作期间 100% 满帧响应
+const AMBIENT_IDLE_INPUT_QUIET_US: u64 = 600_000;
+/// 连续小微动帧数超过该值后进入低动静态降帧态
+const AMBIENT_IDLE_STREAK_TRIGGER: u32 = 6;
+/// 低动静态微动节流间隔（~15 FPS，省去 75% 无意义高频小动画流量；任意大变化或用户输入立即秒回 60 FPS）
+const AMBIENT_IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(66);
+/// 共享字典批量 Zstd 压缩等级：实时小改/切标签用 level 1（极速），停帧锐化用 level 3（极致压缩率）
+const BATCH_ZSTD_LIVE_LEVEL: i32 = 1;
+const BATCH_ZSTD_REFINE_LEVEL: i32 = 3;
+/// 单瓦片停稳后自动锐化回 100% 无损 4:4:4 的独立老化时长（ms），彻底避免局部小动画饿死周围静态文字锐化
+const REFINE_IDLE_DELAY_MS: u64 = 120;
+/// 每次 4:4:4 锐化补帧的最大 32×32 瓦片分片数（防 4K/5K 单包过大，用户再次滚动时可瞬间打断切回 60fps 硬编）
+const REFINE_CHUNK_MAX_TILES: usize = 1400;
+/// H.264 局部脏矩形提示上限（精细无吞并合并，避免静态文字被误划入 4:2:0 蒙版）
+const H264_DIRTY_HINTS_MAX: usize = 128;
+
+/// 被控端鉴权策略
+#[derive(Debug, Clone)]
+pub enum HostAuthPolicy {
+    /// CLI 传统模式：一次性随机配对码 + TLS 证书指纹锁定
+    PairingCode(String),
+    /// GUI 私人组网模式：同网络免密一键直连，或启用 6~8 位固定访问密码
+    MeshTrusted {
+        network_token: String,
+        password_token: Option<String>,
+    },
+}
+
+/// 被控端运行状态通知（供 GUI 显示当前是否被远端控制）
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum HostStatusEvent {
+    Listening(SocketAddr),
+    ClientConnected {
+        peer_addr: SocketAddr,
+        client_name: String,
+        desktop_size: (u32, u32),
+    },
+    ClientDisconnected {
+        peer_addr: SocketAddr,
+        reason: Option<String>,
+    },
+    Stopped,
+}
+
+fn color_mode_to_u8(m: ColorMode) -> u8 {
+    match m {
+        ColorMode::BuildToLossless444 => 0,
+        ColorMode::Yuv444 => 1,
+        ColorMode::Yuv420 => 2,
+    }
+}
+
+fn u8_to_color_mode(v: u8) -> ColorMode {
+    match v {
+        1 => ColorMode::Yuv444,
+        2 => ColorMode::Yuv420,
+        _ => ColorMode::BuildToLossless444,
+    }
+}
+
+#[cfg(windows)]
+pub fn physical_pixels() -> Result<()> {
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            ensure!(
+                GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())
+                    == DPI_AWARENESS_PER_MONITOR_AWARE,
+                "需要 Per-Monitor DPI 感知才能精确映射桌面坐标"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn physical_pixels() -> Result<()> {
+    Ok(())
+}
+
+/// CLI 命令行模式启动桌面被控端（保留原有行为与配对码打印）
+pub async fn host(bind: SocketAddr) -> Result<()> {
+    let server = QuicHostServer::bind(bind)?;
+    let token = format!("{:032x}", rand::random::<u128>());
+    println!("桌面共享 {}，按 Ctrl+C 停止。", server.local_addr());
+    println!("配对码 {}.{}", server.certificate_fingerprint(), token);
+
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = tx.send(true);
+    });
+
+    serve_with_server(server, HostAuthPolicy::PairingCode(token), rx, None).await
+}
+
+/// GUI 集成模式启动桌面被控端（支持优雅停止与状态回调）
+pub async fn run_host_server(
+    bind: SocketAddr,
+    auth: HostAuthPolicy,
+    shutdown: watch::Receiver<bool>,
+    on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
+) -> Result<()> {
+    let server = QuicHostServer::bind(bind)
+        .with_context(|| format!("监听桌面服务 {} 失败", bind))?;
+    serve_with_server(server, auth, shutdown, on_event).await
+}
+
+async fn serve_with_server(
+    server: QuicHostServer,
+    auth: HostAuthPolicy,
+    mut shutdown: watch::Receiver<bool>,
+    on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
+) -> Result<()> {
+    let local_addr = server.local_addr();
+    if let Some(cb) = &on_event {
+        cb(HostStatusEvent::Listening(local_addr));
+    }
+
+    let slot = Arc::new(Semaphore::new(1));
+    let mut sessions = JoinSet::new();
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            Some(result) = sessions.join_next(), if !sessions.is_empty() => {
+                if let Err(e) = result {
+                    tracing::warn!("桌面会话任务结束: {e}");
+                }
+            }
+            incoming = server.accept() => {
+                let Some(incoming) = incoming else { break };
+                let auth = auth.clone();
+                let slot = slot.clone();
+                let on_event_session = on_event.clone();
+                sessions.spawn(async move {
+                    if let Ok(conn) = incoming.await {
+                        let peer = conn.remote_address();
+                        let res = session(&conn, &auth, slot, on_event_session.clone()).await;
+                        match res {
+                            Ok(()) => {
+                                if let Some(cb) = &on_event_session {
+                                    cb(HostStatusEvent::ClientDisconnected {
+                                        peer_addr: peer,
+                                        reason: None,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                tracing::info!("桌面会话 {peer} 结束: {msg}");
+                                conn.close(1u32.into(), msg.as_bytes());
+                                if let Some(cb) = &on_event_session {
+                                    cb(HostStatusEvent::ClientDisconnected {
+                                        peer_addr: peer,
+                                        reason: Some(msg),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    sessions.shutdown().await;
+    if let Some(cb) = &on_event {
+        cb(HostStatusEvent::Stopped);
+    }
+    Ok(())
+}
+
+fn verify_auth(policy: &HostAuthPolicy, hello: &ClientHello) -> Result<()> {
+    ensure!(
+        hello.protocol_version == DESKTOP_PROTOCOL_VERSION,
+        "桌面协议版本不匹配 (主控端=v{}, 被控端=v{}，请同步升级两端程序)",
+        hello.protocol_version,
+        DESKTOP_PROTOCOL_VERSION
+    );
+    match policy {
+        HostAuthPolicy::PairingCode(token) => {
+            ensure!(hello.auth_token == *token, "配对码不匹配");
+            Ok(())
+        }
+        HostAuthPolicy::MeshTrusted {
+            network_token,
+            password_token,
+        } => match password_token {
+            None => {
+                ensure!(
+                    hello.auth_token == *network_token,
+                    "私人网络凭证不匹配，请确认双方使用相同的网络名称与密钥"
+                );
+                Ok(())
+            }
+            Some(pw_tok) => {
+                if hello.auth_token == *pw_tok {
+                    Ok(())
+                } else if hello.auth_token == *network_token {
+                    Err(anyhow!("{NEED_PASSWORD_MARKER}"))
+                } else {
+                    Err(anyhow!("{WRONG_PASSWORD_MARKER}"))
+                }
+            }
+        },
+    }
+}
+
+fn create_platform_capturer() -> Result<Box<dyn ScreenCapturer>> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(DxgiCapturer::new()?))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(MacOsCapturer::new()?))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match LinuxX11Capturer::new() {
+            Ok(cap) => Ok(Box::new(cap)),
+            Err(e) => {
+                tracing::warn!("Linux X11 桌面采集不可用，回退合成测试源: {e:#}");
+                Ok(Box::new(SyntheticCodeCapturer::new(1920, 1080)))
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        Ok(Box::new(SyntheticCodeCapturer::new(1920, 1080)))
+    }
+}
+
+async fn session(
+    conn: &QuicConnection,
+    auth: &HostAuthPolicy,
+    slot: Arc<Semaphore>,
+    on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
+) -> Result<()> {
+    let (mut ctrl_tx, mut ctrl_rx, hello) = timeout(Duration::from_secs(10), async {
+        let (tx, mut rx) = conn.accept_bi().await?;
+        let hello: ClientHello = read_framed_msg_limited(&mut rx, 4096).await?;
+        Ok::<_, anyhow::Error>((tx, rx, hello))
+    })
+    .await??;
+
+    let setup = async {
+        verify_auth(auth, &hello)?;
+        let permit = slot.try_acquire_owned().context("已有主控端连接")?;
+        let capture = tokio::task::spawn_blocking(|| {
+            #[cfg(windows)]
+            my_remote_input::win32::wake_display();
+            create_platform_capturer()
+        })
+        .await??;
+        Ok::<_, anyhow::Error>((permit, capture))
+    }
+    .await;
+
+    let (width, height) = setup
+        .as_ref()
+        .map(|(_, c)| c.display_size())
+        .unwrap_or_default();
+
+    let active_mode = hello.preferred_color_mode;
+    let welcome = HostWelcome {
+        accepted: setup.is_ok(),
+        reason: setup.as_ref().err().map(|e| format!("{e:#}")),
+        host_name: local_hostname(),
+        host_os: PlatformOs::current(),
+        display_width: width,
+        display_height: height,
+        active_color_mode: active_mode,
+    };
+    write_framed_msg(&mut ctrl_tx, &welcome).await?;
+    if !welcome.accepted {
+        ctrl_tx.finish()?;
+        let _ = timeout(Duration::from_secs(2), ctrl_tx.stopped()).await;
+    }
+    let (_permit, capture) = setup?;
+    #[cfg(windows)]
+    let _awake_guard = my_remote_input::win32::DisplayAwakeGuard::acquire();
+    let session_stop = Arc::new(AtomicBool::new(false));
+    let stop_for_cursor = session_stop.clone();
+
+    tracing::info!(
+        "已接受远控连接 {} ({})，共享主屏 {}×{}，画质模式={:?}",
+        hello.client_name,
+        conn.remote_address(),
+        width,
+        height,
+        active_mode
+    );
+    if let Some(cb) = &on_event {
+        cb(HostStatusEvent::ClientConnected {
+            peer_addr: conn.remote_address(),
+            client_name: hello.client_name.clone(),
+            desktop_size: (width, height),
+        });
+    }
+
+    let mode_atomic = Arc::new(AtomicU8::new(color_mode_to_u8(active_mode)));
+    let mode_for_ctrl = mode_atomic.clone();
+    let force_idr = Arc::new(AtomicBool::new(false));
+    let force_idr_ctrl = force_idr.clone();
+    let last_input_us = Arc::new(AtomicU64::new(now_us()));
+    let last_input_for_in = last_input_us.clone();
+    let left_button_down = Arc::new(AtomicBool::new(false));
+    let left_down_for_in = left_button_down.clone();
+    // 高 32 位为 width，低 32 位为 height，用于热切换分辨率时实时同步键鼠边界与状态查询
+    let active_desktop_size = Arc::new(AtomicU64::new(
+        ((width as u64) << 32) | (height as u64),
+    ));
+    let active_size_for_ctrl = active_desktop_size.clone();
+    let active_size_for_in = active_desktop_size.clone();
+    // 分辨率或 DPI 变更代次：每当显示模式热切换时递增，通知光标监听线程立即刷新标准句柄表并重采样
+    let display_epoch = Arc::new(AtomicU64::new(0));
+    let display_epoch_for_ctrl = display_epoch.clone();
+    let display_epoch_for_cursor = display_epoch.clone();
+    let display_epoch_for_video = display_epoch.clone();
+
+    // RAII 显示器会话控制器：记录原始分辨率与 DPI 缩放，断开连接 Drop 时自动还原
+    let display_ctrl = Arc::new(std::sync::Mutex::new(DisplaySessionController::new((
+        width, height,
+    ))));
+    let display_ctrl_for_ctrl = display_ctrl.clone();
+
+    // 控制流统一出站队列（避免在 select! 中途取消 ctrl_rx 读流，同时支持显示器状态与实时光标形态并发推送）
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(64);
+
+    // 握手成功后立刻推送一次远端显示器完整分辨率列表与当前 DPI 缩放，主控端悬浮窗秒开可用
+    {
+        let initial_snap = {
+            let guard = display_ctrl.lock().unwrap();
+            guard.snapshot((width, height))
+        };
+        let _ = ctrl_out_tx.try_send(ControlMsg::DisplayState(initial_snap));
+    }
+
+    let ctrl_writer = async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            write_framed_msg(&mut ctrl_tx, &msg).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let ctrl_out_for_reader = ctrl_out_tx.clone();
+    let control_reader = async move {
+        let current_fallback = || -> (u32, u32) {
+            let packed = active_size_for_ctrl.load(Ordering::Relaxed);
+            ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
+        };
+        loop {
+            match read_framed_msg_limited::<_, ControlMsg>(&mut ctrl_rx, 8192).await? {
+                ControlMsg::Ping { seq, client_ts_us } => {
+                    let _ = ctrl_out_for_reader
+                        .send(ControlMsg::Pong {
+                            seq,
+                            client_ts_us,
+                            host_ts_us: now_us(),
+                        })
+                        .await;
+                }
+                ControlMsg::SetColorMode(new_mode) => {
+                    tracing::info!("主控端切换画质模式 -> {:?}", new_mode);
+                    mode_for_ctrl.store(color_mode_to_u8(new_mode), Ordering::Relaxed);
+                    force_idr_ctrl.store(true, Ordering::Relaxed);
+                }
+                ControlMsg::RequestKeyFrame => {
+                    force_idr_ctrl.store(true, Ordering::Relaxed);
+                }
+                ControlMsg::QueryDisplayState => {
+                    let fb = current_fallback();
+                    let ctrl_ref = display_ctrl_for_ctrl.clone();
+                    let snap = tokio::task::spawn_blocking(move || {
+                        ctrl_ref.lock().unwrap().snapshot(fb)
+                    })
+                    .await?;
+                    let _ = ctrl_out_for_reader
+                        .send(ControlMsg::DisplayState(snap))
+                        .await;
+                }
+                ControlMsg::SetDisplayConfig {
+                    width: req_w,
+                    height: req_h,
+                    scale_percent,
+                    restore_on_disconnect,
+                    drag_wireframe,
+                } => {
+                    tracing::info!(
+                        "主控端请求显示配置: res={:?}x{:?}, scale={:?}%, restore_on_disconnect={:?}, drag_wireframe={:?}",
+                        req_w,
+                        req_h,
+                        scale_percent,
+                        restore_on_disconnect,
+                        drag_wireframe
+                    );
+                    let fb = current_fallback();
+                    let ctrl_ref = display_ctrl_for_ctrl.clone();
+                    let need_idr = req_w.is_some() || req_h.is_some() || scale_percent.is_some();
+                    let snap = tokio::task::spawn_blocking(move || {
+                        ctrl_ref.lock().unwrap().apply_config(
+                            req_w,
+                            req_h,
+                            scale_percent,
+                            restore_on_disconnect,
+                            drag_wireframe,
+                            fb,
+                        )
+                    })
+                    .await?;
+                    if need_idr {
+                        force_idr_ctrl.store(true, Ordering::Relaxed);
+                        display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = ctrl_out_for_reader
+                        .send(ControlMsg::DisplayState(snap))
+                        .await;
+                }
+                ControlMsg::RestoreOriginalDisplay => {
+                    tracing::info!("主控端请求一键恢复原始分辨率与 DPI 缩放");
+                    let fb = current_fallback();
+                    let ctrl_ref = display_ctrl_for_ctrl.clone();
+                    let snap = tokio::task::spawn_blocking(move || {
+                        ctrl_ref.lock().unwrap().restore_original(fb)
+                    })
+                    .await?;
+                    force_idr_ctrl.store(true, Ordering::Relaxed);
+                    display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
+                    let _ = ctrl_out_for_reader
+                        .send(ControlMsg::DisplayState(snap))
+                        .await;
+                }
+                ControlMsg::SendSecureAttentionSequence => {
+                    tracing::info!("主控端请求发送 Windows Ctrl+Alt+Del (SAS)");
+                    #[cfg(windows)]
+                    {
+                        let _ = tokio::task::spawn_blocking(|| {
+                            if let Err(e) = my_remote_input::win32::send_secure_attention_sequence()
+                            {
+                                tracing::warn!(
+                                    "发送 Ctrl+Alt+Del (SAS) 失败（需在 Windows 系统服务模式下运行）: {e:#}"
+                                );
+                            }
+                        })
+                        .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // 实时光标形态监听任务：固定在专用 OS 线程中轮询，确保 SetThreadDesktop 切入 Winlogon 锁屏桌面后持续生效！
+    let cursor_watcher = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut monitor = CursorMonitor::new();
+        let mut seen_display_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
+        while !stop_for_cursor.load(Ordering::Relaxed) && !ctrl_out_tx.is_closed() {
+            let cur_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
+            if cur_epoch != seen_display_epoch {
+                seen_display_epoch = cur_epoch;
+                monitor.invalidate_for_display_change();
+            }
+            if let Some(update) = monitor.poll_change() {
+                if ctrl_out_tx
+                    .blocking_send(ControlMsg::CursorShape(update))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    });
+
+    let input = async {
+        let mut stream = conn.accept_uni().await?;
+        let (ev_tx, mut ev_rx) = mpsc::channel::<InputEvent>(256);
+
+        let reader = tokio::spawn(async move {
+            loop {
+                let ev = read_framed_msg_limited::<_, InputEvent>(&mut stream, 128).await?;
+                if ev_tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+
+        // 将 WindowsInjector 固定在独立 OS 线程运行，使 SetThreadDesktop (Default <-> Winlogon) 100% 绑定到同一线程！
+        let keymap = hello.preferred_keymap;
+        let init_size = (width, height);
+        let injector_task = tokio::task::spawn_blocking(move || -> Result<()> {
+            #[cfg(windows)]
+            let mut injector = WindowsInjector::new(keymap, init_size);
+            #[cfg(not(windows))]
+            let mut injector = DryRunInjector::new(keymap);
+
+            let mut synced_size = init_size;
+            let mut last_warn: Option<Instant> = None;
+            let mut buffered_non_move: Option<InputEvent> = None;
+
+            while let Some(first_ev) = match buffered_non_move.take() {
+                Some(ev) => Some(ev),
+                None => ev_rx.blocking_recv(),
+            } {
+                // 若网络抖动导致多条 MouseMoveAbs 在同一批次突发到达，仅对最后一条最新坐标执行 SendInput，
+                // 彻底避免堆积的旧鼠标坐标反复触发 Electron/Chromium 重型窗口重排！
+                let ev = match first_ev {
+                    InputEvent::MouseMoveAbs { x, y } => {
+                        let mut latest = (x, y);
+                        while let Ok(next) = ev_rx.try_recv() {
+                            match next {
+                                InputEvent::MouseMoveAbs { x: nx, y: ny } => latest = (nx, ny),
+                                other => {
+                                    buffered_non_move = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        InputEvent::MouseMoveAbs {
+                            x: latest.0,
+                            y: latest.1,
+                        }
+                    }
+                    other => other,
+                };
+
+                // 任意远端键鼠事件立刻唤醒 60 FPS 全速响应，并同步左键拖拽状态（拖窗期间让路 60fps 硬编）
+                last_input_for_in.store(now_us(), Ordering::Relaxed);
+                match &ev {
+                    InputEvent::MouseButton {
+                        button: MouseButton::Left,
+                        pressed,
+                    } => left_down_for_in.store(*pressed, Ordering::Relaxed),
+                    InputEvent::ReleaseAll => left_down_for_in.store(false, Ordering::Relaxed),
+                    _ => {}
+                }
+                // 分辨率热切换后实时更新注入器合法坐标边界
+                let packed = active_size_for_in.load(Ordering::Relaxed);
+                let cur_size = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
+                if cur_size != synced_size && cur_size.0 > 0 && cur_size.1 > 0 {
+                    synced_size = cur_size;
+                    injector.set_display_size(cur_size);
+                }
+                if let Err(e) = injector.inject(ev) {
+                    let should_log = last_warn
+                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if should_log {
+                        tracing::warn!(
+                            "键鼠注入被系统拦截（若需控制锁屏/UAC/管理员窗口，请在设置页安装 Windows 系统服务）: {e:#}"
+                        );
+                        last_warn = Some(Instant::now());
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let _ = reader.await;
+        let _ = injector_task.await;
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let res = tokio::select! {
+        result = control_reader => result,
+        result = ctrl_writer => result,
+        result = cursor_watcher => match result {
+            Ok(inner) => inner,
+            Err(e) => Err(e.into()),
+        },
+        result = input => result,
+        result = video(conn, capture, mode_atomic, force_idr, last_input_us, left_button_down, active_desktop_size, display_epoch_for_video) => result,
+        _ = conn.closed() => Ok(()),
+    };
+    session_stop.store(true, Ordering::Relaxed);
+    drop(display_ctrl);
+    res
+}
+
+fn mark_rects_in_refine_map(
+    refine_at_ms: &mut [u64],
+    width: u32,
+    height: u32,
+    cols: u32,
+    rects: &[DirtyRect],
+    stamp_ms: u64,
+) {
+    if rects.is_empty() {
+        refine_at_ms.fill(stamp_ms);
+        return;
+    }
+    for rect in rects {
+        let right = rect.x.saturating_add(rect.width).min(width);
+        let bottom = rect.y.saturating_add(rect.height).min(height);
+        if right <= rect.x || bottom <= rect.y {
+            continue;
+        }
+        for row in rect.y / DEFAULT_TILE_SIZE..bottom.div_ceil(DEFAULT_TILE_SIZE) {
+            let base = (row * cols) as usize;
+            let c0 = (rect.x / DEFAULT_TILE_SIZE) as usize;
+            let c1 = right.div_ceil(DEFAULT_TILE_SIZE) as usize;
+            refine_at_ms[base + c0..base + c1].fill(stamp_ms);
+        }
+    }
+}
+
+fn clear_rects_in_refine_map(
+    refine_at_ms: &mut [u64],
+    width: u32,
+    height: u32,
+    cols: u32,
+    rects: &[DirtyRect],
+) {
+    for rect in rects {
+        let right = rect.x.saturating_add(rect.width).min(width);
+        let bottom = rect.y.saturating_add(rect.height).min(height);
+        if right <= rect.x || bottom <= rect.y {
+            continue;
+        }
+        for row in rect.y / DEFAULT_TILE_SIZE..bottom.div_ceil(DEFAULT_TILE_SIZE) {
+            let base = (row * cols) as usize;
+            let c0 = (rect.x / DEFAULT_TILE_SIZE) as usize;
+            let c1 = right.div_ceil(DEFAULT_TILE_SIZE) as usize;
+            refine_at_ms[base + c0..base + c1].fill(0);
+        }
+    }
+}
+
+/// 仅提取已经静止超过 `min_age_ms` 的成熟脏瓦片（逐瓦片独立老化，不因屏幕其他区域微动而被饿死）
+fn take_next_mature_refine_chunk(
+    refine_at_ms: &mut [u64],
+    width: u32,
+    height: u32,
+    cols: u32,
+    rows: u32,
+    now_ms: u64,
+    min_age_ms: u64,
+    max_tiles: usize,
+) -> (Vec<DirtyRect>, bool) {
+    let mut chunk = Vec::new();
+    let mut any_remaining = false;
+    for row in 0..rows {
+        let y = row * DEFAULT_TILE_SIZE;
+        let th = (height - y).min(DEFAULT_TILE_SIZE);
+        for col in 0..cols {
+            let idx = (row * cols + col) as usize;
+            let stamp = refine_at_ms[idx];
+            if stamp == 0 {
+                continue;
+            }
+            let mature = stamp == 1 || now_ms.saturating_sub(stamp) >= min_age_ms;
+            if mature && chunk.len() < max_tiles {
+                refine_at_ms[idx] = 0;
+                let x = col * DEFAULT_TILE_SIZE;
+                let tw = (width - x).min(DEFAULT_TILE_SIZE);
+                chunk.push(DirtyRect {
+                    x,
+                    y,
+                    width: tw,
+                    height: th,
+                });
+            } else {
+                any_remaining = true;
+            }
+        }
+    }
+    (chunk, any_remaining)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn video(
+    conn: &QuicConnection,
+    mut capture: Box<dyn ScreenCapturer>,
+    mode_atomic: Arc<AtomicU8>,
+    force_idr: Arc<AtomicBool>,
+    last_input_us: Arc<AtomicU64>,
+    left_button_down: Arc<AtomicBool>,
+    active_desktop_size: Arc<AtomicU64>,
+    display_epoch: Arc<AtomicU64>,
+) -> Result<()> {
+    let mut stream = conn.open_uni().await?;
+    let (tx, mut rx) = mpsc::channel::<VideoFramePacket>(4);
+
+    let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        let (mut width, mut height) = capture.display_size();
+        let mut cols = width.div_ceil(DEFAULT_TILE_SIZE).max(1);
+        let mut rows = height.div_ceil(DEFAULT_TILE_SIZE).max(1);
+        let mut tile_encoder = Tile444Encoder::new(DEFAULT_TILE_SIZE, BATCH_ZSTD_LIVE_LEVEL);
+
+        // 优先激活平台原生硬件 H.264 编码器（长 GOP + 质量优先码控）
+        let mut hw_encoder = match create_video_encoder(VideoEncoderConfig::for_display(width, height)) {
+            Ok(enc) => {
+                tracing::info!(
+                    "桌面串流已启用混合省流硬件引擎: {} ({}×{} -> 编码 {:?}) + 32×32 精细 4:4:4 + 8192-LRU 瓦片缓存",
+                    enc.backend_name(),
+                    width,
+                    height,
+                    enc.encode_dimensions()
+                );
+                Some(enc)
+            }
+            Err(e) => {
+                tracing::warn!("硬件 H.264 编码器暂不可用，自动使用共享字典 4:4:4 + LRU 无损引擎: {e:#}");
+                None
+            }
+        };
+
+        let session_start = Instant::now();
+        let elapsed_ms = || -> u64 { session_start.elapsed().as_millis() as u64 + 2 };
+
+        // 逐 32×32 瓦片独立锐化计时表：0=已是无损4:4:4，1=立即锐化，>1=进入NV12层的毫秒时间戳
+        let mut pending_refine_at_ms = vec![0u64; (cols * rows) as usize];
+        let mut has_pending_refine = false;
+        let mut has_captured_any = false;
+        let mut need_h264_idr = true;
+        let mut last_mode = u8_to_color_mode(mode_atomic.load(Ordering::Relaxed));
+        let mut id = 0u64;
+        let mut ambient_small_streak = 0u32;
+        let mut consecutive_h264_frames = 0u32;
+        let mut last_ambient_send_at = Instant::now() - AMBIENT_IDLE_FRAME_INTERVAL;
+
+        // 辅助闭包：对已静止 >= 120ms 的单瓦片使用共享字典 Zstd (level 3) + 8192-LRU 缓存补发 4:4:4 锐化分片
+        let try_emit_refine_chunk =
+            |capture: &dyn ScreenCapturer,
+             tile_encoder: &mut Tile444Encoder,
+             pending_refine_at_ms: &mut [u64],
+             has_pending_refine: &mut bool,
+             cur_mode: ColorMode,
+             now_ms: u64,
+             has_captured_any: bool,
+             width: u32,
+             height: u32,
+             cols: u32,
+             rows: u32,
+             id: &mut u64|
+             -> Result<bool> {
+                if !has_captured_any
+                    || !*has_pending_refine
+                    || !(cur_mode == ColorMode::BuildToLossless444 || cur_mode == ColorMode::Yuv444)
+                {
+                    return Ok(true);
+                }
+                let bgra = capture.latest_bgra();
+                if bgra.len() != (width as usize) * (height as usize) * 4 {
+                    return Ok(true);
+                }
+                let (chunk, more) = take_next_mature_refine_chunk(
+                    pending_refine_at_ms,
+                    width,
+                    height,
+                    cols,
+                    rows,
+                    now_ms,
+                    REFINE_IDLE_DELAY_MS,
+                    REFINE_CHUNK_MAX_TILES,
+                );
+                *has_pending_refine = more;
+                if chunk.is_empty() {
+                    return Ok(true);
+                }
+                if let Some((pkt, stats)) = tile_encoder.encode_batch_cached(
+                    *id,
+                    now_us(),
+                    width,
+                    height,
+                    bgra,
+                    true,
+                    &chunk,
+                    false,
+                    Some(BATCH_ZSTD_REFINE_LEVEL),
+                )? {
+                    tracing::debug!(
+                        "4:4:4 锐化补帧: tiles={} hits={} misses={} wire={:.1}KB",
+                        stats.total_tiles,
+                        stats.cache_hits,
+                        stats.cache_misses,
+                        stats.compressed_bytes as f64 / 1024.0
+                    );
+                    if tx.blocking_send(pkt).is_err() {
+                        return Ok(false);
+                    }
+                    *id += 1;
+                }
+                Ok(true)
+            };
+
+        while !tx.is_closed() {
+            let cur_mode = u8_to_color_mode(mode_atomic.load(Ordering::Relaxed));
+            if cur_mode != last_mode {
+                last_mode = cur_mode;
+                ambient_small_streak = 0;
+                if cur_mode == ColorMode::Yuv444 {
+                    // 切到纯无损 4:4:4 时标记 stamp=1 立即补发全屏锐利层（充分利用已预热的 8192-LRU 缓存）
+                    pending_refine_at_ms.fill(1);
+                    has_pending_refine = true;
+                } else {
+                    need_h264_idr = true;
+                }
+            }
+            if force_idr.swap(false, Ordering::Relaxed) {
+                need_h264_idr = true;
+                ambient_small_streak = 0;
+            }
+
+            // 16ms 捕获节拍：既有 60fps 极速响应，也能在局部静止 120ms 时及时触发 4:4:4 锐化补帧
+            let captured = capture.capture_in_place(16)?;
+            let tick_ms = elapsed_ms();
+
+            // 检测采集器分辨率热切换（来自远端切换分辨率或本机显示设置变更），无缝原地重建编码器！
+            let (cur_w, cur_h) = capture.display_size();
+            if cur_w > 0 && cur_h > 0 && (cur_w != width || cur_h != height) {
+                tracing::info!(
+                    "视频管线检测到分辨率热切换: {}×{} -> {}×{}，正在无缝重建编码器...",
+                    width,
+                    height,
+                    cur_w,
+                    cur_h
+                );
+                width = cur_w;
+                height = cur_h;
+                cols = width.div_ceil(DEFAULT_TILE_SIZE).max(1);
+                rows = height.div_ceil(DEFAULT_TILE_SIZE).max(1);
+                pending_refine_at_ms = vec![0u64; (cols * rows) as usize];
+                has_pending_refine = false;
+                has_captured_any = false;
+                need_h264_idr = true;
+                ambient_small_streak = 0;
+                tile_encoder.reset();
+                active_desktop_size
+                    .store(((width as u64) << 32) | (height as u64), Ordering::Relaxed);
+                display_epoch.fetch_add(1, Ordering::Relaxed);
+                hw_encoder = match create_video_encoder(VideoEncoderConfig::for_display(width, height)) {
+                    Ok(enc) => {
+                        tracing::info!(
+                            "已按新分辨率重建硬件 H.264 编码器: {} ({}×{} -> 编码 {:?})",
+                            enc.backend_name(),
+                            width,
+                            height,
+                            enc.encode_dimensions()
+                        );
+                        Some(enc)
+                    }
+                    Err(e) => {
+                        tracing::warn!("新分辨率下重建硬件编码器失败，切回 4:4:4 无损引擎: {e:#}");
+                        None
+                    }
+                };
+            }
+
+            match captured {
+                Some((timestamp_us, dirty_rects)) => {
+                    has_captured_any = true;
+                    let bgra = capture.latest_bgra();
+                    if bgra.len() != (width as usize) * (height as usize) * 4 {
+                        continue;
+                    }
+
+                    // 1. 像素级真实变更检测：首帧 / 强刷 IDR / 尚无参考帧时走全帧；其余帧精确比对像素差异
+                    let force_full =
+                        id == 0 || need_h264_idr || !tile_encoder.has_reference(width, height);
+                    let changed = if force_full {
+                        Vec::new()
+                    } else {
+                        tile_encoder.find_changed_tiles(width, height, bgra, &dirty_rects)
+                    };
+
+                    // 像素完全未变（DWM 幽灵重绘 / 虚拟屏空刷新）：0 字节跳过，并趁机推进待执行的 4:4:4 锐化！
+                    if !force_full && changed.is_empty() {
+                        consecutive_h264_frames = 0;
+                        if !try_emit_refine_chunk(
+                            capture.as_ref(),
+                            &mut tile_encoder,
+                            &mut pending_refine_at_ms,
+                            &mut has_pending_refine,
+                            cur_mode,
+                            tick_ms,
+                            has_captured_any,
+                            width,
+                            height,
+                            cols,
+                            rows,
+                            &mut id,
+                        )? {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // 2. 低动静态自适应降帧：用户 600ms 无键鼠操作且仅有极小区域持续闪烁（加载图标/小广告/时钟）
+                    //    自动降频至 ~15 FPS 省流 75%；一旦出现大变化或用户操作立即秒回 60 FPS！
+                    if !force_full {
+                        let input_recent = now_us()
+                            .saturating_sub(last_input_us.load(Ordering::Relaxed))
+                            < AMBIENT_IDLE_INPUT_QUIET_US;
+                        if !input_recent && changed.len() <= AMBIENT_IDLE_TILE_THRESHOLD {
+                            ambient_small_streak = ambient_small_streak.saturating_add(1);
+                            if ambient_small_streak >= AMBIENT_IDLE_STREAK_TRIGGER
+                                && last_ambient_send_at.elapsed() < AMBIENT_IDLE_FRAME_INTERVAL
+                            {
+                                if !try_emit_refine_chunk(
+                                    capture.as_ref(),
+                                    &mut tile_encoder,
+                                    &mut pending_refine_at_ms,
+                                    &mut has_pending_refine,
+                                    cur_mode,
+                                    tick_ms,
+                                    has_captured_any,
+                                    width,
+                                    height,
+                                    cols,
+                                    rows,
+                                    &mut id,
+                                )? {
+                                    break;
+                                }
+                                continue;
+                            }
+                            last_ambient_send_at = Instant::now();
+                        } else {
+                            ambient_small_streak = 0;
+                        }
+                    } else {
+                        ambient_small_streak = 0;
+                    }
+
+                    let use_hybrid = hw_encoder.is_some() && cur_mode != ColorMode::Yuv444;
+                    let is_dragging = left_button_down.load(Ordering::Relaxed);
+                    if use_hybrid {
+                        // 3. 混合模式快路径：
+                        //    A) 局部小变化（<= 240 块 32×32 瓦片，如打字/菜单/通知）直接秒发共享字典 4:4:4 + LRU，不唤醒 H.264；
+                        //    B) 切标签页 / Alt+Tab 切回已看过的静态界面（仅在静止首动且非拖窗态探测，避免连续拖窗每帧白做上千次哈希！）
+                        let direct_batch_444 = if !force_full
+                            && cur_mode == ColorMode::BuildToLossless444
+                        {
+                            if changed.len() <= DIRECT_LOSSLESS_TILE_THRESHOLD {
+                                true
+                            } else if consecutive_h264_frames == 0 && !is_dragging {
+                                let (hits, misses) =
+                                    tile_encoder.probe_cache_hits(width, height, bgra, &changed);
+                                hits * 4 >= changed.len() * 3 && misses <= 192
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+
+                        if direct_batch_444 {
+                            consecutive_h264_frames = 0;
+                            if let Some((pkt, _stats)) = tile_encoder.encode_batch_cached(
+                                id,
+                                timestamp_us,
+                                width,
+                                height,
+                                bgra,
+                                true,
+                                &changed,
+                                false,
+                                Some(BATCH_ZSTD_LIVE_LEVEL),
+                            )? {
+                                clear_rects_in_refine_map(
+                                    &mut pending_refine_at_ms,
+                                    width,
+                                    height,
+                                    cols,
+                                    &changed,
+                                );
+                                if tx.blocking_send(pkt).is_err() {
+                                    break;
+                                }
+                                id += 1;
+                            }
+                            // 局部微动后顺带推进其他已经停稳 >= 120ms 的旧模糊瓦片锐化，绝不被小动画饿死！
+                            if !try_emit_refine_chunk(
+                                capture.as_ref(),
+                                &mut tile_encoder,
+                                &mut pending_refine_at_ms,
+                                &mut has_pending_refine,
+                                cur_mode,
+                                tick_ms,
+                                has_captured_any,
+                                width,
+                                height,
+                                cols,
+                                rows,
+                                &mut id,
+                            )? {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        // 4. 动态大变化 / 首帧 / 滚动 / 拖窗 / 视频：走长 GOP 高质量硬件 H.264 60 FPS！
+                        let enc = hw_encoder.as_mut().unwrap();
+                        match enc.encode_bgra(bgra, width, height, timestamp_us, need_h264_idr) {
+                            Ok(Some(h264)) => {
+                                let was_full = force_full;
+                                need_h264_idr = false;
+                                // 将精确 32×32 像素差异瓦片做零静态吞并合并，确保周围未动文字永远保持 4:4:4！
+                                let dirty_hints = if was_full {
+                                    Vec::new()
+                                } else {
+                                    coalesce_tiles_to_rects(
+                                        &changed,
+                                        H264_DIRTY_HINTS_MAX,
+                                        width,
+                                        height,
+                                    )
+                                };
+
+                                let mut tiles = Vec::with_capacity(1 + dirty_hints.len());
+                                tiles.push(EncodedTile {
+                                    rect: DirtyRect {
+                                        x: 0,
+                                        y: 0,
+                                        width: h264.width,
+                                        height: h264.height,
+                                    },
+                                    data: h264.annex_b,
+                                });
+                                for &r in &dirty_hints {
+                                    tiles.push(EncodedTile {
+                                        rect: r,
+                                        data: Vec::new(),
+                                    });
+                                }
+
+                                // 同步更新像素参考帧，确保下一帧的零变更跳过与脏区范围 100% 精准
+                                tile_encoder.update_reference_rects(
+                                    width,
+                                    height,
+                                    bgra,
+                                    &changed,
+                                    was_full,
+                                );
+
+                                let pkt = VideoFramePacket {
+                                    frame_id: id,
+                                    timestamp_us,
+                                    screen_width: width,
+                                    screen_height: height,
+                                    codec: FrameCodec::H264AnnexB,
+                                    is_refinement: h264.is_keyframe,
+                                    tiles,
+                                };
+                                if cur_mode == ColorMode::BuildToLossless444 {
+                                    if was_full || dirty_hints.is_empty() {
+                                        pending_refine_at_ms.fill(tick_ms);
+                                    } else {
+                                        mark_rects_in_refine_map(
+                                            &mut pending_refine_at_ms,
+                                            width,
+                                            height,
+                                            cols,
+                                            &dirty_hints,
+                                            tick_ms,
+                                        );
+                                    }
+                                    has_pending_refine = true;
+                                }
+                                if tx.blocking_send(pkt).is_err() {
+                                    break;
+                                }
+                                id += 1;
+                                consecutive_h264_frames = consecutive_h264_frames.saturating_add(1);
+
+                                // 非左键拖窗态下，即使角落有局部视频/动画在跑 H.264，其他已停稳 >= 120ms 的静止区依然立刻恢复 4:4:4；
+                                // 正在按住左键拖拽大窗口（如 Antigravity/VS Code）时全力让路 60 FPS 硬编，松手 120ms 后瞬间无损锐化！
+                                if !was_full && !dirty_hints.is_empty() && !is_dragging {
+                                    if !try_emit_refine_chunk(
+                                        capture.as_ref(),
+                                        &mut tile_encoder,
+                                        &mut pending_refine_at_ms,
+                                        &mut has_pending_refine,
+                                        cur_mode,
+                                        tick_ms,
+                                        has_captured_any,
+                                        width,
+                                        height,
+                                        cols,
+                                        rows,
+                                        &mut id,
+                                    )? {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                // 硬件编码器首帧预热缓冲中，等待下一帧
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "硬件 H.264 编码异常，本会话无缝降级至共享字典 4:4:4 + LRU 无损引擎: {e:#}"
+                                );
+                                hw_encoder = None;
+                                tile_encoder.reset();
+                            }
+                        }
+                    } else {
+                        // 纯无损 4:4:4 模式（共享字典批量 Zstd + 8192-LRU 瓦片缓存）
+                        let encoded = if force_full {
+                            tile_encoder.encode_batch_with_damage(
+                                id,
+                                timestamp_us,
+                                width,
+                                height,
+                                bgra,
+                                true,
+                                false,
+                                &dirty_rects,
+                                Some(BATCH_ZSTD_LIVE_LEVEL),
+                            )?
+                        } else {
+                            tile_encoder.encode_batch_cached(
+                                id,
+                                timestamp_us,
+                                width,
+                                height,
+                                bgra,
+                                false,
+                                &changed,
+                                false,
+                                Some(BATCH_ZSTD_LIVE_LEVEL),
+                            )?
+                        };
+                        if let Some((pkt, _stats)) = encoded {
+                            if force_full {
+                                pending_refine_at_ms.fill(0);
+                                has_pending_refine = false;
+                            } else {
+                                clear_rects_in_refine_map(
+                                    &mut pending_refine_at_ms,
+                                    width,
+                                    height,
+                                    cols,
+                                    &changed,
+                                );
+                            }
+                            need_h264_idr = false;
+                            if tx.blocking_send(pkt).is_err() {
+                                break;
+                            }
+                            id += 1;
+                        }
+                    }
+                }
+                None => {
+                    consecutive_h264_frames = 0;
+                    // 画面静默：分片补发所有已停稳 >= 120ms 的 Build-to-Lossless 4:4:4 无损锐化瓦片！
+                    if !try_emit_refine_chunk(
+                        capture.as_ref(),
+                        &mut tile_encoder,
+                        &mut pending_refine_at_ms,
+                        &mut has_pending_refine,
+                        cur_mode,
+                        tick_ms,
+                        has_captured_any,
+                        width,
+                        height,
+                        cols,
+                        rows,
+                        &mut id,
+                    )? {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    while let Some(packet) = rx.recv().await {
+        write_framed_msg(&mut stream, &packet).await?;
+    }
+    worker.await??;
+    Err(anyhow!("采集器已停止"))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use my_remote_net::quic_transport::QuicViewerClient;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F24};
+    use windows::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{GetPhysicalCursorPos, SetPhysicalCursorPos},
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "Requires an unlocked Windows desktop; moves the pointer one pixel and injects F24 on loopback"]
+    async fn paired_loopback_releases_real_key_on_disconnect() -> Result<()> {
+        physical_pixels()?;
+        let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr();
+        let client = QuicViewerClient::new_pinned(server.certificate_fingerprint())?;
+        let test_token = format!("{:032x}", rand::random::<u128>());
+        let policy = HostAuthPolicy::PairingCode(test_token.clone());
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.context("listener closed")?.await?;
+            session(&conn, &policy, Arc::new(Semaphore::new(1)), None).await
+        });
+        let conn = client.connect(addr).await?;
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        write_framed_msg(
+            &mut tx,
+            &ClientHello {
+                protocol_version: DESKTOP_PROTOCOL_VERSION,
+                client_name: "loopback".into(),
+                client_os: PlatformOs::Windows,
+                auth_token: test_token,
+                preferred_color_mode: ColorMode::Yuv444,
+                preferred_keymap: KeymapProfile::Native,
+            },
+        )
+        .await?;
+        let welcome: HostWelcome = read_framed_msg(&mut rx).await?;
+        ensure!(welcome.accepted, "{:?}", welcome.reason);
+        let mut video = conn.accept_uni().await?;
+        let frame: VideoFramePacket =
+            timeout(Duration::from_secs(10), read_framed_msg(&mut video)).await??;
+        let mut decoder = my_remote_media::tile_codec::Tile444Decoder::new();
+        decoder.apply_packet(&frame)?;
+        assert_eq!(
+            decoder.dimensions(),
+            (welcome.display_width, welcome.display_height)
+        );
+        let is_down = || unsafe { GetAsyncKeyState(VK_F24.0.into()) < 0 };
+        ensure!(!is_down(), "F24 is already held");
+        let mut input = conn.open_uni().await?;
+        let position = || -> Result<POINT> {
+            let mut point = POINT::default();
+            unsafe {
+                GetPhysicalCursorPos(&mut point)?;
+            }
+            Ok(point)
+        };
+        let before = position()?;
+        ensure!(
+            (0..welcome.display_width as i32).contains(&before.x)
+                && (0..welcome.display_height as i32).contains(&before.y),
+            "测试时请将光标放在主屏"
+        );
+        let target = POINT {
+            x: if before.x > 0 { before.x - 1 } else { 1 },
+            y: before.y,
+        };
+        write_framed_msg(
+            &mut input,
+            &InputEvent::MouseMoveAbs {
+                x: target.x,
+                y: target.y,
+            },
+        )
+        .await?;
+        timeout(Duration::from_secs(2), async {
+            while position()? != target {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("未观察到目标像素上的光标")??;
+        unsafe {
+            SetPhysicalCursorPos(before.x, before.y)?;
+        }
+        write_framed_msg(
+            &mut input,
+            &InputEvent::Key {
+                key: LogicalKey::Raw(0x76),
+                pressed: true,
+            },
+        )
+        .await?;
+        let observed = timeout(Duration::from_secs(2), async {
+            while !is_down() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        conn.close(0u32.into(), b"test disconnect");
+        let _ = timeout(Duration::from_secs(3), host).await??;
+        observed.context("未观察到远端 F24 按下")?;
+        assert!(!is_down(), "断线后 F24 仍被按住");
+        Ok(())
+    }
+}

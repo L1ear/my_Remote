@@ -1,0 +1,368 @@
+use anyhow::{anyhow, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+/// Separate handshake version for paired desktop control (v9: Windows SYSTEM service lock-screen/UAC control + SendSAS Ctrl+Alt+Del + black-flash-free DXGI/GDI + wireframe drag).
+pub const DESKTOP_PROTOCOL_VERSION: u16 = 9;
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlatformOs {
+    Windows,
+    MacOs,
+    Linux,
+    Other,
+}
+
+impl PlatformOs {
+    pub fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            Self::Other
+        }
+    }
+}
+
+/// 真实物理网络 NAT 类型（用于驱动打洞策略与 UI 诊断胶囊展示）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NatType {
+    Cone,
+    SymmetricPredictable { delta: i32 },
+    SymmetricRandom,
+    Unknown(String),
+}
+
+/// 当前远控会话的实际传输通路（用于仿 UU 远程顶部悬浮胶囊展示）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkMode {
+    LanDirect,
+    P2pDirect,
+    MeshRelay { via_peer: String },
+    CloudRelay { endpoint: String },
+    Connecting,
+}
+
+/// 写代码/办公核心画质配置
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorMode {
+    /// 4:4:4 像素级锐利文字（推荐日常写代码）
+    Yuv444,
+    /// 动态保 60fps + 画面停稳 150ms 后补发 4:4:4 无损脏区瓦片
+    BuildToLossless444,
+    /// 常规 4:2:0 省带宽模式
+    Yuv420,
+}
+
+/// 脏矩形区域（屏幕增量更新单元）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 跨系统程序员快捷键映射策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeymapProfile {
+    /// 透传原始键位
+    Native,
+    /// Mac 控制 Win/Linux：Cmd+C/V 等编辑快捷键映射为 Ctrl，终端保留原生 Ctrl+C 中断
+    MacToWinLinuxCoder,
+    /// Win/Linux 控制 Mac：Ctrl 编辑快捷键映射为 Cmd
+    WinLinuxToMacCoder,
+}
+
+/// 统一跨平台逻辑按键码（避免 Win/macOS/Linux 扫描码混乱）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LogicalKey {
+    Char(char),
+    Enter,
+    Tab,
+    Escape,
+    Backspace,
+    Delete,
+    Space,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ShiftLeft,
+    ShiftRight,
+    ControlLeft,
+    ControlRight,
+    AltLeft,
+    AltRight,
+    MetaLeft,
+    MetaRight,
+    Function(u8),
+    /// Native physical scan code. Windows encodes an extended key as 0xE0xx.
+    Raw(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// 高优先级输入事件（独立 QUIC 流传输，不被视频大帧阻塞）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputEvent {
+    /// Physical pixel relative to the captured monitor's top-left corner.
+    MouseMoveAbs { x: i32, y: i32 },
+    MouseButton { button: MouseButton, pressed: bool },
+    /// Signed Windows wheel units (120 per detent), positive right / up.
+    MouseWheel { dx: i32, dy: i32 },
+    Key { key: LogicalKey, pressed: bool },
+    /// Release everything held by this session when the viewer loses focus.
+    ReleaseAll,
+}
+
+/// 握手请求
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub protocol_version: u16,
+    pub client_name: String,
+    pub client_os: PlatformOs,
+    pub auth_token: String,
+    pub preferred_color_mode: ColorMode,
+    pub preferred_keymap: KeymapProfile,
+}
+
+/// 握手响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostWelcome {
+    pub accepted: bool,
+    pub reason: Option<String>,
+    pub host_name: String,
+    pub host_os: PlatformOs,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub active_color_mode: ColorMode,
+}
+
+/// 远端主显示器支持的单个分辨率模式（去重后的宽高与最高刷新率）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayModeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+}
+
+/// 远端主显示器当前状态、可用分辨率列表与系统 DPI 缩放状态
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDisplayState {
+    pub current_width: u32,
+    pub current_height: u32,
+    pub current_refresh_hz: u32,
+    /// 当前系统 DPI 缩放百分比（例如 100 / 125 / 150 / 175 / 200 / 225 / 250）
+    pub current_scale_percent: u32,
+    /// 当前平台支持的 DPI 缩放档位列表
+    pub available_scales: Vec<u32>,
+    /// 主显示器支持的所有去重分辨率（由高到低排序）
+    pub available_modes: Vec<DisplayModeInfo>,
+    /// 会话开始前的原始分辨率与缩放（用于一键恢复与断连自动还原）
+    pub original_width: u32,
+    pub original_height: u32,
+    pub original_scale_percent: u32,
+    /// 断开远控时是否自动恢复原始分辨率与缩放（默认 true）
+    pub restore_on_disconnect: bool,
+    /// 当前远端平台是否支持“拖窗/缩放仅显示线框”流畅模式（Windows 原生支持）
+    pub supports_drag_wireframe: bool,
+    /// 当前是否开启“拖窗/缩放仅显示线框”（拖动/缩放 Electron/Chromium 等重型窗口零重绘延迟，断连自动恢复）
+    pub drag_wireframe: bool,
+    /// 最近一次分辨率/缩放切换的提示或错误信息
+    pub last_notice: Option<String>,
+}
+
+/// 系统标准光标形态（主控端直切本机 OS 原生矢量光标，高分屏锐利、零延迟）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StandardCursor {
+    Default,
+    Text,
+    Pointer,
+    Wait,
+    Progress,
+    Crosshair,
+    Move,
+    NotAllowed,
+    Help,
+    ResizeEw,
+    ResizeNs,
+    ResizeNwse,
+    ResizeNesw,
+    Grab,
+    Grabbing,
+    VerticalText,
+    AllScroll,
+    ZoomIn,
+    ZoomOut,
+}
+
+/// 远端鼠标光标形态更新（标准系统光标 / 自定义 RGBA 位图哈希缓存 / 隐藏）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorShapeUpdate {
+    /// 远端光标已隐藏（如全屏播放视频或 3D 游戏隐藏指针）
+    Hidden,
+    /// 系统标准光标
+    Standard(StandardCursor),
+    /// 首次出现的非标准自定义光标（Zstd 压缩的 RGBA8 像素 + 热点坐标）
+    CustomBitmap {
+        id: u64,
+        width: u16,
+        height: u16,
+        hot_x: u16,
+        hot_y: u16,
+        rgba_zstd: Vec<u8>,
+    },
+    /// 命中已缓存的自定义光标（仅 8 字节哈希 ID）
+    CachedCustom(u64),
+}
+
+/// 双向控制流消息（Stream 0）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ControlMsg {
+    Ping { seq: u64, client_ts_us: u64 },
+    Pong { seq: u64, client_ts_us: u64, host_ts_us: u64 },
+    SetColorMode(ColorMode),
+    SetKeymapProfile(KeymapProfile),
+    SwitchDisplay { display_index: u32 },
+    RequestKeyFrame,
+    ClipboardText(String),
+    HudTelemetry(SessionHudSnapshot),
+    /// 主控端主动查询远端显示器状态与可用模式
+    QueryDisplayState,
+    /// 被控端下发当前显示器状态与可用分辨率/DPI 列表
+    DisplayState(RemoteDisplayState),
+    /// 主控端请求切换远端分辨率、系统 DPI 缩放或线框拖窗模式（支持断连自动还原）
+    SetDisplayConfig {
+        width: Option<u32>,
+        height: Option<u32>,
+        scale_percent: Option<u32>,
+        restore_on_disconnect: Option<bool>,
+        drag_wireframe: Option<bool>,
+    },
+    /// 主控端请求一键恢复会话开始前的原始分辨率与 DPI 缩放
+    RestoreOriginalDisplay,
+    /// 被控端推送远端鼠标光标形态变化（仅形态变化时发送）
+    CursorShape(CursorShapeUpdate),
+    /// 主控端请求在远端 Windows 触发原生 Ctrl+Alt+Del 安全注意序列 (SAS，需被控端运行在 SYSTEM 系统服务模式)
+    SendSecureAttentionSequence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameCodec {
+    /// 100% 像素级无损 4:4:4 瓦片（逐瓦片可逆 G-Delta 通道分离 + Zstd，向后兼容旧基准/回环测试）
+    Lossless444TileZstd,
+    /// 跨平台通用硬件低延迟 H.264 Annex-B 码流（Win MF / macOS VideoToolbox / Linux VA-API & NVENC）
+    H264AnnexB,
+    /// 共享字典批量 Zstd + 双向同步 4096-LRU 瓦片内容哈希缓存（静态/半静态网页与切标签页省流 50%~99%）
+    Lossless444BatchZstd,
+    /// 后续预留硬件编码格式
+    Hevc420,
+    Hevc444,
+    Av1444,
+    Vp9444,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncodedTile {
+    pub rect: DirtyRect,
+    pub data: Vec<u8>,
+}
+
+/// 单向视频/脏区瓦片流消息（Stream 2）
+///
+/// - 当 `codec == Lossless444TileZstd` 时：`tiles` 包含所有发生变化的 4:4:4 无损脏瓦片（逐瓦片独立 Zstd）；
+/// - 当 `codec == Lossless444BatchZstd` 时：
+///   - `tiles[0].rect.x` 携带标志位（bit 0 = 重置双向 LRU 缓存），`tiles[0].data` 为所有未命中瓦片拼接后的**单条共享字典 Zstd 流**（全部命中时为空）；
+///   - `tiles[1..]` 按严格顺序描述每个脏瓦片的 `rect`：`data.len() == 16` 表示 128-bit 内容哈希缓存命中（零像素传输），`data.is_empty()` 表示未命中（像素按顺序取自 `tiles[0].data` 解压流并写入 LRU 缓存）；
+/// - 当 `codec == H264AnnexB` 时：`tiles[0].rect` 表示编码后宽高，`tiles[0].data` 为 Annex-B 码流，
+///   `tiles[1..]`（若存在，data 为空）携带本帧涉及的源桌面脏矩形提示，用于保留未动区域的 4:4:4 清晰度。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoFramePacket {
+    pub frame_id: u64,
+    pub timestamp_us: u64,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub codec: FrameCodec,
+    /// true 表示画面停稳后的 4:4:4 无损锐化补帧（Build-to-Lossless），或 H.264 关键帧 (IDR)
+    pub is_refinement: bool,
+    pub tiles: Vec<EncodedTile>,
+}
+
+/// 仿 UU 远程顶部悬浮 HUD 所需的实时状态快照
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHudSnapshot {
+    pub peer_name: String,
+    pub link_mode: LinkMode,
+    pub rtt_ms: f32,
+    pub loss_rate: f32,
+    pub fps: u16,
+    pub bitrate_kbps: u32,
+    pub color_mode: ColorMode,
+    pub resolution: (u32, u32),
+    pub local_nat: NatType,
+    pub remote_nat: NatType,
+    pub warnings: Vec<String>,
+}
+
+/// 写一条 4 字节大端长度前缀的二进制消息
+pub async fn write_framed_msg<W, T>(writer: &mut W, msg: &T) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let payload = bincode::serialize(msg)?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(anyhow!("消息超过最大帧限制 ({} bytes)", payload.len()));
+    }
+    let len = payload.len() as u32;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    Ok(())
+}
+
+/// 读一条 4 字节大端长度前缀的二进制消息
+pub async fn read_framed_msg<R, T>(reader: &mut R) -> Result<T>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    read_framed_msg_limited(reader, MAX_FRAME_BYTES).await
+}
+
+pub async fn read_framed_msg_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R, limit: usize) -> Result<T> {
+    use bincode::Options;
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > limit {
+        return Err(anyhow!("收到非法超大帧 ({} bytes)", len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    let msg = bincode::DefaultOptions::new().with_fixint_encoding().with_limit(len as u64).deserialize(&buf)?;
+    Ok(msg)
+}

@@ -1,0 +1,841 @@
+//! macOS 原生 Apple VideoToolbox 硬件 H.264 编解码器（Apple Silicon 媒体引擎 + Intel QSV）
+//!
+//! 直接链接 macOS 系统框架 `VideoToolbox` / `CoreMedia` / `CoreVideo` / `CoreFoundation`，
+//! 零第三方 C 依赖、免安装 FFmpeg，输出与 Windows MF / Linux 完全互通的标准 Annex-B H.264。
+
+use super::{
+    annex_b_contains_idr, bgra_to_nv12, compute_encode_dimensions, split_annex_b_nals,
+    EncodedH264Frame, Nv12Frame, VideoDecoder, VideoEncoder, VideoEncoderConfig,
+};
+use anyhow::{anyhow, ensure, Result};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::{Arc, Mutex};
+
+type OSStatus = i32;
+type Boolean = u8;
+type CFTypeRef = *const c_void;
+type CFAllocatorRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFMutableDictionaryRef = *mut c_void;
+type CFNumberRef = *const c_void;
+type CFBooleanRef = *const c_void;
+type VTCompressionSessionRef = *mut c_void;
+type VTDecompressionSessionRef = *mut c_void;
+type CVPixelBufferRef = *mut c_void;
+type CVImageBufferRef = *mut c_void;
+type CMSampleBufferRef = *mut c_void;
+type CMBlockBufferRef = *mut c_void;
+type CMFormatDescriptionRef = *const c_void;
+type CMVideoFormatDescriptionRef = *const c_void;
+
+const K_CV_PIXEL_FORMAT_420_NV12: u32 = 0x3432_3076; // '420v' (NV12 BT.709 Video Range)
+const K_CM_VIDEO_CODEC_H264: u32 = 0x6176_6331; // 'avc1'
+const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+const K_CF_NUMBER_FLOAT32_TYPE: i32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CMTime {
+    value: i64,
+    timescale: i32,
+    flags: u32,
+    epoch: i64,
+}
+
+impl CMTime {
+    fn from_us(us: u64) -> Self {
+        Self {
+            value: us as i64,
+            timescale: 1_000_000,
+            flags: 1, // kCMTimeFlags_Valid
+            epoch: 0,
+        }
+    }
+
+    fn invalid() -> Self {
+        Self {
+            value: 0,
+            timescale: 0,
+            flags: 0,
+            epoch: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct VTDecompressionOutputCallbackRecord {
+    decompression_output_callback: extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        OSStatus,
+        u32,
+        CVImageBufferRef,
+        CMTime,
+        CMTime,
+    ),
+    decompression_output_ref_con: *mut c_void,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFAllocatorNull: CFAllocatorRef;
+    static kCFBooleanTrue: CFBooleanRef;
+    static kCFBooleanFalse: CFBooleanRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+
+    fn CFRelease(cf: CFTypeRef);
+    fn CFDictionaryCreateMutable(
+        allocator: CFAllocatorRef,
+        capacity: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFMutableDictionaryRef;
+    fn CFDictionarySetValue(
+        the_dict: CFMutableDictionaryRef,
+        key: *const c_void,
+        value: *const c_void,
+    );
+    fn CFNumberCreate(
+        allocator: CFAllocatorRef,
+        the_type: i32,
+        value_ptr: *const c_void,
+    ) -> CFNumberRef;
+}
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+
+    fn CVPixelBufferCreate(
+        allocator: CFAllocatorRef,
+        width: usize,
+        height: usize,
+        pixel_format_type: u32,
+        pixel_buffer_attributes: CFDictionaryRef,
+        pixel_buffer_out: *mut CVPixelBufferRef,
+    ) -> i32;
+    fn CVPixelBufferLockBaseAddress(pixel_buffer: CVPixelBufferRef, lock_flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVPixelBufferRef, unlock_flags: u64) -> i32;
+    fn CVPixelBufferGetBaseAddressOfPlane(
+        pixel_buffer: CVPixelBufferRef,
+        plane_index: usize,
+    ) -> *mut u8;
+    fn CVPixelBufferGetBytesPerRowOfPlane(
+        pixel_buffer: CVPixelBufferRef,
+        plane_index: usize,
+    ) -> usize;
+    fn CVPixelBufferGetWidth(pixel_buffer: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetHeight(pixel_buffer: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferRelease(texture: CVPixelBufferRef);
+}
+
+#[link(name = "CoreMedia", kind = "framework")]
+extern "C" {
+    fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
+    fn CMSampleBufferGetDataBuffer(sbuf: CMSampleBufferRef) -> CMBlockBufferRef;
+    fn CMBlockBufferGetDataPointer(
+        the_buffer: CMBlockBufferRef,
+        offset: usize,
+        length_at_offset_out: *mut usize,
+        total_length_out: *mut usize,
+        data_pointer_out: *mut *mut u8,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        video_desc: CMFormatDescriptionRef,
+        parameter_set_index: usize,
+        parameter_set_pointer_out: *mut *const u8,
+        parameter_set_size_out: *mut usize,
+        parameter_set_count_out: *mut usize,
+        nal_unit_header_length_out: *mut i32,
+    ) -> OSStatus;
+    fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        allocator: CFAllocatorRef,
+        parameter_set_count: usize,
+        parameter_set_pointers: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: i32,
+        format_description_out: *mut CMVideoFormatDescriptionRef,
+    ) -> OSStatus;
+    fn CMBlockBufferCreateWithMemoryBlock(
+        structure_allocator: CFAllocatorRef,
+        memory_block: *mut c_void,
+        block_length: usize,
+        block_allocator: CFAllocatorRef,
+        custom_block_source: *const c_void,
+        offset_to_data: usize,
+        data_length: usize,
+        flags: u32,
+        block_buffer_out: *mut CMBlockBufferRef,
+    ) -> OSStatus;
+    fn CMSampleBufferCreateReady(
+        allocator: CFAllocatorRef,
+        data_buffer: CMBlockBufferRef,
+        format_description: CMFormatDescriptionRef,
+        num_samples: isize,
+        num_sample_timing_entries: isize,
+        sample_timing_array: *const c_void,
+        num_sample_size_entries: isize,
+        sample_size_array: *const usize,
+        sample_buffer_out: *mut CMSampleBufferRef,
+    ) -> OSStatus;
+}
+
+#[link(name = "VideoToolbox", kind = "framework")]
+extern "C" {
+    static kVTCompressionPropertyKey_RealTime: CFStringRef;
+    static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+    static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+    static kVTCompressionPropertyKey_Quality: CFStringRef;
+    static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
+    static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFStringRef;
+    static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
+    static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
+    static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
+
+    fn VTCompressionSessionCreate(
+        allocator: CFAllocatorRef,
+        width: i32,
+        height: i32,
+        codec_type: u32,
+        encoder_specification: CFDictionaryRef,
+        source_image_buffer_attributes: CFDictionaryRef,
+        compressed_data_allocator: CFAllocatorRef,
+        output_callback: extern "C" fn(*mut c_void, *mut c_void, OSStatus, u32, CMSampleBufferRef),
+        output_callback_ref_con: *mut c_void,
+        compression_session_out: *mut VTCompressionSessionRef,
+    ) -> OSStatus;
+    fn VTSessionSetProperty(
+        session: *mut c_void,
+        property_key: CFStringRef,
+        property_value: CFTypeRef,
+    ) -> OSStatus;
+    fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
+    fn VTCompressionSessionEncodeFrame(
+        session: VTCompressionSessionRef,
+        image_buffer: CVImageBufferRef,
+        presentation_time_stamp: CMTime,
+        duration: CMTime,
+        frame_properties: CFDictionaryRef,
+        source_frame_ref_con: *mut c_void,
+        info_flags_out: *mut u32,
+    ) -> OSStatus;
+    fn VTCompressionSessionCompleteFrames(
+        session: VTCompressionSessionRef,
+        complete_until_pts: CMTime,
+    ) -> OSStatus;
+    fn VTCompressionSessionInvalidate(session: VTCompressionSessionRef);
+
+    fn VTDecompressionSessionCreate(
+        allocator: CFAllocatorRef,
+        video_format_description: CMVideoFormatDescriptionRef,
+        video_decoder_specification: CFDictionaryRef,
+        destination_image_buffer_attributes: CFDictionaryRef,
+        output_callback: *const VTDecompressionOutputCallbackRecord,
+        decompression_session_out: *mut VTDecompressionSessionRef,
+    ) -> OSStatus;
+    fn VTDecompressionSessionDecodeFrame(
+        session: VTDecompressionSessionRef,
+        sample_buffer: CMSampleBufferRef,
+        decode_flags: u32,
+        source_frame_ref_con: *mut c_void,
+        info_flags_out: *mut u32,
+    ) -> OSStatus;
+    fn VTDecompressionSessionWaitForAsynchronousFrames(
+        session: VTDecompressionSessionRef,
+    ) -> OSStatus;
+    fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
+}
+
+struct EncCallbackSlot {
+    last_packet: Mutex<Option<Vec<u8>>>,
+}
+
+extern "C" fn vt_encode_callback(
+    output_ref_con: *mut c_void,
+    _source_frame_ref_con: *mut c_void,
+    status: OSStatus,
+    _info_flags: u32,
+    sample_buffer: CMSampleBufferRef,
+) {
+    if status != 0 || sample_buffer.is_null() || output_ref_con.is_null() {
+        return;
+    }
+    unsafe {
+        let slot = &*(output_ref_con as *const EncCallbackSlot);
+        let mut annex_b = Vec::new();
+
+        // 若关键帧，先写入 SPS / PPS 到 Annex-B 头部
+        let fmt_desc = CMSampleBufferGetFormatDescription(sample_buffer);
+        let mut nal_len_size = 4i32;
+        if !fmt_desc.is_null() {
+            let mut param_count = 0usize;
+            let _ = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                fmt_desc,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut param_count,
+                &mut nal_len_size,
+            );
+            for i in 0..param_count {
+                let mut ptr_ps = ptr::null();
+                let mut sz_ps = 0usize;
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    fmt_desc,
+                    i,
+                    &mut ptr_ps,
+                    &mut sz_ps,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ) == 0
+                    && !ptr_ps.is_null()
+                    && sz_ps > 0
+                {
+                    annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                    annex_b.extend_from_slice(std::slice::from_raw_parts(ptr_ps, sz_ps));
+                }
+            }
+        }
+
+        // 将 AVCC 长度前缀 NAL 转为标准 Annex-B
+        let data_buf = CMSampleBufferGetDataBuffer(sample_buffer);
+        if data_buf.is_null() {
+            return;
+        }
+        let mut total_len = 0usize;
+        let mut data_ptr = ptr::null_mut();
+        if CMBlockBufferGetDataPointer(data_buf, 0, ptr::null_mut(), &mut total_len, &mut data_ptr)
+            != 0
+            || data_ptr.is_null()
+        {
+            return;
+        }
+        let avcc = std::slice::from_raw_parts(data_ptr, total_len);
+        let hdr_len = (nal_len_size as usize).clamp(1, 4);
+        let mut off = 0usize;
+        while off + hdr_len <= avcc.len() {
+            let mut nal_len = 0usize;
+            for b in &avcc[off..off + hdr_len] {
+                nal_len = (nal_len << 8) | (*b as usize);
+            }
+            off += hdr_len;
+            if nal_len == 0 || off + nal_len > avcc.len() {
+                break;
+            }
+            annex_b.extend_from_slice(&[0, 0, 0, 1]);
+            annex_b.extend_from_slice(&avcc[off..off + nal_len]);
+            off += nal_len;
+        }
+
+        if !annex_b.is_empty() {
+            *slot.last_packet.lock().unwrap() = Some(annex_b);
+        }
+    }
+}
+
+pub struct VtH264Encoder {
+    session: VTCompressionSessionRef,
+    slot: Box<EncCallbackSlot>,
+    enc_w: u32,
+    enc_h: u32,
+    nv12_scratch: Vec<u8>,
+    frame_index: u64,
+}
+
+unsafe impl Send for VtH264Encoder {}
+
+impl VtH264Encoder {
+    pub fn new(cfg: VideoEncoderConfig) -> Result<Self> {
+        let (enc_w, enc_h) = compute_encode_dimensions(cfg.src_width, cfg.src_height);
+        let mut slot = Box::new(EncCallbackSlot {
+            last_packet: Mutex::new(None),
+        });
+        let slot_ptr = (&mut *slot as *mut EncCallbackSlot) as *mut c_void;
+        let mut session: VTCompressionSessionRef = ptr::null_mut();
+
+        unsafe {
+            let status = VTCompressionSessionCreate(
+                ptr::null(),
+                enc_w as i32,
+                enc_h as i32,
+                K_CM_VIDEO_CODEC_H264,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                vt_encode_callback,
+                slot_ptr,
+                &mut session,
+            );
+            ensure!(
+                status == 0 && !session.is_null(),
+                "VideoToolbox VTCompressionSessionCreate 失败 (OSStatus={status})"
+            );
+
+            let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+            let _ = VTSessionSetProperty(
+                session,
+                kVTCompressionPropertyKey_AllowFrameReordering,
+                kCFBooleanFalse,
+            );
+            let _ = VTSessionSetProperty(
+                session,
+                kVTCompressionPropertyKey_ProfileLevel,
+                kVTProfileLevel_H264_Main_AutoLevel,
+            );
+
+            // 优先使用质量优先码控（Apple Silicon / macOS 11+ 半静态页面自动趋近 0 码率）；不支持时平滑回退到 AverageBitRate
+            let quality_f32 = (cfg.quality.clamp(10, 100) as f32) / 100.0;
+            let q_num = CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_FLOAT32_TYPE,
+                (&quality_f32 as *const f32).cast(),
+            );
+            let mut quality_applied = false;
+            if !q_num.is_null() {
+                quality_applied =
+                    VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, q_num) == 0;
+                CFRelease(q_num);
+            }
+            if !quality_applied {
+                let br = cfg.bitrate_bps as i32;
+                let br_num = CFNumberCreate(
+                    ptr::null(),
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&br as *const i32).cast(),
+                );
+                if !br_num.is_null() {
+                    let _ =
+                        VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, br_num);
+                    CFRelease(br_num);
+                }
+            }
+            let gop = cfg.gop_frames.max(60) as i32;
+            let gop_num = CFNumberCreate(ptr::null(), K_CF_NUMBER_SINT32_TYPE, (&gop as *const i32).cast());
+            if !gop_num.is_null() {
+                let _ = VTSessionSetProperty(
+                    session,
+                    kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                    gop_num,
+                );
+                CFRelease(gop_num);
+            }
+            let gop_dur = (gop as f32 / cfg.max_fps.max(1) as f32).max(10.0);
+            let dur_num = CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_FLOAT32_TYPE,
+                (&gop_dur as *const f32).cast(),
+            );
+            if !dur_num.is_null() {
+                let _ = VTSessionSetProperty(
+                    session,
+                    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                    dur_num,
+                );
+                CFRelease(dur_num);
+            }
+            let _ = VTCompressionSessionPrepareToEncodeFrames(session);
+        }
+
+        tracing::info!(
+            "已启用 macOS VideoToolbox 硬件 H.264 编码器 ({}×{}, quality={}, cap={:.1} Mbps, gop={})",
+            enc_w,
+            enc_h,
+            cfg.quality,
+            cfg.bitrate_bps as f64 / 1e6,
+            cfg.gop_frames
+        );
+
+        Ok(Self {
+            session,
+            slot,
+            enc_w,
+            enc_h,
+            nv12_scratch: Vec::new(),
+            frame_index: 0,
+        })
+    }
+}
+
+impl Drop for VtH264Encoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.session.is_null() {
+                VTCompressionSessionInvalidate(self.session);
+                CFRelease(self.session as CFTypeRef);
+            }
+        }
+    }
+}
+
+impl VideoEncoder for VtH264Encoder {
+    fn backend_name(&self) -> String {
+        "Apple VideoToolbox H.264 [HW]".to_string()
+    }
+
+    fn encode_dimensions(&self) -> (u32, u32) {
+        (self.enc_w, self.enc_h)
+    }
+
+    fn encode_bgra(
+        &mut self,
+        bgra: &[u8],
+        src_w: u32,
+        src_h: u32,
+        timestamp_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedH264Frame>> {
+        bgra_to_nv12(
+            bgra,
+            src_w,
+            src_h,
+            self.enc_w,
+            self.enc_h,
+            &mut self.nv12_scratch,
+        );
+        let want_idr = force_keyframe || self.frame_index == 0;
+        self.frame_index += 1;
+
+        unsafe {
+            let mut pb: CVPixelBufferRef = ptr::null_mut();
+            let rc = CVPixelBufferCreate(
+                ptr::null(),
+                self.enc_w as usize,
+                self.enc_h as usize,
+                K_CV_PIXEL_FORMAT_420_NV12,
+                ptr::null(),
+                &mut pb,
+            );
+            ensure!(rc == 0 && !pb.is_null(), "CVPixelBufferCreate 失败 ({rc})");
+
+            CVPixelBufferLockBaseAddress(pb, 0);
+            let y_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+            let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            let w = self.enc_w as usize;
+            let h = self.enc_h as usize;
+
+            for row in 0..h {
+                ptr::copy_nonoverlapping(
+                    self.nv12_scratch.as_ptr().add(row * w),
+                    y_ptr.add(row * y_stride),
+                    w,
+                );
+            }
+            let uv_base = w * h;
+            for row in 0..(h / 2) {
+                ptr::copy_nonoverlapping(
+                    self.nv12_scratch.as_ptr().add(uv_base + row * w),
+                    uv_ptr.add(row * uv_stride),
+                    w,
+                );
+            }
+            CVPixelBufferUnlockBaseAddress(pb, 0);
+
+            let props = if want_idr {
+                let d = CFDictionaryCreateMutable(
+                    ptr::null(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                if !d.is_null() {
+                    CFDictionarySetValue(
+                        d,
+                        kVTEncodeFrameOptionKey_ForceKeyFrame,
+                        kCFBooleanTrue,
+                    );
+                }
+                d
+            } else {
+                ptr::null_mut()
+            };
+
+            *self.slot.last_packet.lock().unwrap() = None;
+            let pts = CMTime::from_us(timestamp_us);
+            let status = VTCompressionSessionEncodeFrame(
+                self.session,
+                pb,
+                pts,
+                CMTime::invalid(),
+                props as CFDictionaryRef,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if !props.is_null() {
+                CFRelease(props as CFTypeRef);
+            }
+            CVPixelBufferRelease(pb);
+            ensure!(status == 0, "VTCompressionSessionEncodeFrame 失败 ({status})");
+            let _ = VTCompressionSessionCompleteFrames(self.session, pts);
+        }
+
+        if let Some(annex_b) = self.slot.last_packet.lock().unwrap().take() {
+            let is_keyframe = annex_b_contains_idr(&annex_b);
+            Ok(Some(EncodedH264Frame {
+                annex_b,
+                is_keyframe,
+                width: self.enc_w,
+                height: self.enc_h,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+struct DecCallbackSlot {
+    last_frame: Mutex<Option<Nv12Frame>>,
+}
+
+extern "C" fn vt_decode_callback(
+    ref_con: *mut c_void,
+    _src_ref: *mut c_void,
+    status: OSStatus,
+    _flags: u32,
+    image_buffer: CVImageBufferRef,
+    _pts: CMTime,
+    _dur: CMTime,
+) {
+    if status != 0 || image_buffer.is_null() || ref_con.is_null() {
+        return;
+    }
+    unsafe {
+        let slot = &*(ref_con as *const DecCallbackSlot);
+        CVPixelBufferLockBaseAddress(image_buffer, 1); // read-only
+        let w = CVPixelBufferGetWidth(image_buffer);
+        let h = CVPixelBufferGetHeight(image_buffer);
+        let y_ptr = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0);
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
+        let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1);
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1);
+
+        if w > 0 && h > 0 && !y_ptr.is_null() && !uv_ptr.is_null() {
+            let mut y_plane = vec![0u8; w * h];
+            for row in 0..h {
+                ptr::copy_nonoverlapping(
+                    y_ptr.add(row * y_stride),
+                    y_plane.as_mut_ptr().add(row * w),
+                    w,
+                );
+            }
+            let uv_h = h / 2;
+            let mut uv_plane = vec![0u8; w * uv_h];
+            for row in 0..uv_h {
+                ptr::copy_nonoverlapping(
+                    uv_ptr.add(row * uv_stride),
+                    uv_plane.as_mut_ptr().add(row * w),
+                    w,
+                );
+            }
+            *slot.last_frame.lock().unwrap() = Some(Nv12Frame {
+                width: w as u32,
+                height: h as u32,
+                y_stride: w as u32,
+                uv_stride: w as u32,
+                y_plane,
+                uv_plane,
+            });
+        }
+        CVPixelBufferUnlockBaseAddress(image_buffer, 1);
+    }
+}
+
+pub struct VtH264Decoder {
+    session: VTDecompressionSessionRef,
+    fmt_desc: CMVideoFormatDescriptionRef,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    slot: Box<DecCallbackSlot>,
+}
+
+unsafe impl Send for VtH264Decoder {}
+
+impl VtH264Decoder {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            session: ptr::null_mut(),
+            fmt_desc: ptr::null(),
+            sps: Vec::new(),
+            pps: Vec::new(),
+            slot: Box::new(DecCallbackSlot {
+                last_frame: Mutex::new(None),
+            }),
+        })
+    }
+
+    fn rebuild_session(&mut self) -> Result<()> {
+        unsafe {
+            if !self.session.is_null() {
+                VTDecompressionSessionInvalidate(self.session);
+                CFRelease(self.session as CFTypeRef);
+                self.session = ptr::null_mut();
+            }
+            if !self.fmt_desc.is_null() {
+                CFRelease(self.fmt_desc);
+                self.fmt_desc = ptr::null();
+            }
+
+            let ptrs = [self.sps.as_ptr(), self.pps.as_ptr()];
+            let sizes = [self.sps.len(), self.pps.len()];
+            let st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                ptr::null(),
+                2,
+                ptrs.as_ptr(),
+                sizes.as_ptr(),
+                4,
+                &mut self.fmt_desc,
+            );
+            ensure!(
+                st == 0 && !self.fmt_desc.is_null(),
+                "CMVideoFormatDescriptionCreateFromH264ParameterSets 失败 ({st})"
+            );
+
+            let dst_attrs = CFDictionaryCreateMutable(
+                ptr::null(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            let pix_fmt = K_CV_PIXEL_FORMAT_420_NV12 as i32;
+            let num = CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                (&pix_fmt as *const i32).cast(),
+            );
+            if !dst_attrs.is_null() && !num.is_null() {
+                CFDictionarySetValue(dst_attrs, kCVPixelBufferPixelFormatTypeKey, num);
+            }
+
+            let cb = VTDecompressionOutputCallbackRecord {
+                decompression_output_callback: vt_decode_callback,
+                decompression_output_ref_con: (&mut *self.slot as *mut DecCallbackSlot) as *mut c_void,
+            };
+            let st2 = VTDecompressionSessionCreate(
+                ptr::null(),
+                self.fmt_desc,
+                ptr::null(),
+                dst_attrs as CFDictionaryRef,
+                &cb,
+                &mut self.session,
+            );
+            if !num.is_null() {
+                CFRelease(num);
+            }
+            if !dst_attrs.is_null() {
+                CFRelease(dst_attrs as CFTypeRef);
+            }
+            ensure!(
+                st2 == 0 && !self.session.is_null(),
+                "VTDecompressionSessionCreate 失败 ({st2})"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VtH264Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.session.is_null() {
+                VTDecompressionSessionInvalidate(self.session);
+                CFRelease(self.session as CFTypeRef);
+            }
+            if !self.fmt_desc.is_null() {
+                CFRelease(self.fmt_desc);
+            }
+        }
+    }
+}
+
+impl VideoDecoder for VtH264Decoder {
+    fn backend_name(&self) -> String {
+        "Apple VideoToolbox H.264 [HW]".to_string()
+    }
+
+    fn decode(&mut self, annex_b: &[u8], _timestamp_us: u64) -> Result<Option<Nv12Frame>> {
+        let nals = split_annex_b_nals(annex_b);
+        let mut sps_changed = false;
+        let mut avcc = Vec::with_capacity(annex_b.len() + 16);
+
+        for nal in nals {
+            if nal.is_empty() {
+                continue;
+            }
+            match nal[0] & 0x1F {
+                7 => {
+                    if self.sps != nal {
+                        self.sps = nal.to_vec();
+                        sps_changed = true;
+                    }
+                }
+                8 => {
+                    if self.pps != nal {
+                        self.pps = nal.to_vec();
+                        sps_changed = true;
+                    }
+                }
+                1 | 5 => {
+                    avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                    avcc.extend_from_slice(nal);
+                }
+                _ => {}
+            }
+        }
+
+        if (sps_changed || self.session.is_null()) && !self.sps.is_empty() && !self.pps.is_empty() {
+            self.rebuild_session()?;
+        }
+        if self.session.is_null() || avcc.is_empty() {
+            return Ok(None);
+        }
+
+        unsafe {
+            let mut block_buf: CMBlockBufferRef = ptr::null_mut();
+            let st1 = CMBlockBufferCreateWithMemoryBlock(
+                ptr::null(),
+                avcc.as_mut_ptr().cast(),
+                avcc.len(),
+                kCFAllocatorNull,
+                ptr::null(),
+                0,
+                avcc.len(),
+                0,
+                &mut block_buf,
+            );
+            ensure!(st1 == 0 && !block_buf.is_null(), "CMBlockBufferCreate 失败 ({st1})");
+            let sample_size = avcc.len();
+            let mut sbuf: CMSampleBufferRef = ptr::null_mut();
+            let st2 = CMSampleBufferCreateReady(
+                ptr::null(),
+                block_buf,
+                self.fmt_desc,
+                1,
+                0,
+                ptr::null(),
+                1,
+                &sample_size,
+                &mut sbuf,
+            );
+            ensure!(st2 == 0 && !sbuf.is_null(), "CMSampleBufferCreateReady 失败 ({st2})");
+
+            *self.slot.last_frame.lock().unwrap() = None;
+            let st3 = VTDecompressionSessionDecodeFrame(
+                self.session,
+                sbuf,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+            CFRelease(sbuf as CFTypeRef);
+            CFRelease(block_buf as CFTypeRef);
+            ensure!(st3 == 0, "VTDecompressionSessionDecodeFrame 失败 ({st3})");
+        }
+
+        Ok(self.slot.last_frame.lock().unwrap().take())
+    }
+}
