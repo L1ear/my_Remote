@@ -42,6 +42,7 @@ pub enum GuiWake {
     ToggleFullscreen,
     CycleScaleMode,
     ToggleHotkeyCapture,
+    TogglePanMode,
 }
 
 /// 共享解码帧缓冲（由后台线程无锁解码后快速交付，wgpu 渲染线程按脏区或 NV12 增量上传）
@@ -1229,9 +1230,10 @@ impl EngineRuntime {
             )
             .await;
 
-            // 清理输入与剪贴板同步句柄
+            // 清理输入与剪贴板同步句柄（先移出锁再 Drop，避免在持锁期间 join 后台线程）
             *input_slot.lock().unwrap() = None;
-            *clipboard_slot.lock().unwrap() = None;
+            let old_clip = clipboard_slot.lock().unwrap().take();
+            drop(old_clip);
 
             match outcome {
                 Ok(SessionEnd::ClosedByUser) => {
@@ -1282,7 +1284,8 @@ impl EngineRuntime {
             let _ = timeout(Duration::from_secs(2), sess.task).await;
         }
         *self.input_tx.lock().unwrap() = None;
-        *self.clipboard_sync.lock().unwrap() = None;
+        let old_clip = self.clipboard_sync.lock().unwrap().take();
+        drop(old_clip);
         {
             let mut st = self.state.lock().unwrap();
             if !matches!(st.session_status, SessionStatus::NeedPassword { .. }) {
@@ -1445,13 +1448,18 @@ async fn run_viewer_session_task(
     let (in_tx, mut in_rx) = mpsc::channel::<InputEvent>(512);
     *input_slot.lock().unwrap() = Some(in_tx);
 
-    // 双向文本剪贴板同步（主控端非只读连接时首次立即将本机现有剪贴板推给远端）
+    // 双向文本剪贴板同步（主控端非只读连接时首次立即将本机现有剪贴板推给远端；只读模式禁止出站覆盖远端）
     let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
         ctrl_cmd_tx.clone(),
         !view_only,
+        !view_only,
         "viewer",
     ));
-    *clipboard_slot.lock().unwrap() = Some(clipboard_sync.clone());
+    let prev_clip = clipboard_slot
+        .lock()
+        .unwrap()
+        .replace(clipboard_sync.clone());
+    drop(prev_clip);
 
     let initial_mode = peer_modes
         .lock()
@@ -1913,10 +1921,11 @@ async fn run_viewer_session_task(
     };
 
     conn.close(0u32.into(), b"session ended");
-    *clipboard_slot.lock().unwrap() = None;
+    let old_clip = clipboard_slot.lock().unwrap().take();
     ctrl_task.abort();
     ctrl_recv_task.abort();
     stats_task.abort();
+    drop(old_clip);
     drop(clipboard_sync);
     result
 }
@@ -2128,6 +2137,11 @@ async fn engine_loop(
                             &mut rt.state.lock().unwrap().session_status
                         {
                             info.view_only = vo;
+                        }
+                        if let Ok(guard) = rt.clipboard_sync.lock() {
+                            if let Some(cb) = guard.as_ref() {
+                                cb.set_outbound_enabled(!vo);
+                            }
                         }
                         rt.notify(GuiWake::StateChanged);
                     }

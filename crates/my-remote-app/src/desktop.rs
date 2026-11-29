@@ -381,6 +381,7 @@ async fn session(
     let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
         ctrl_out_tx.clone(),
         false,
+        true,
         "host",
     ));
     let clip_for_ctrl = clipboard_sync.clone();

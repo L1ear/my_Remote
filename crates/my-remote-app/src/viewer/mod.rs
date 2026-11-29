@@ -166,6 +166,7 @@ pub async fn connect(
     let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
         ctrl_out_tx,
         !view_only,
+        !view_only,
         "cli-viewer",
     ));
     let clip_for_ctrl = clipboard_sync.clone();

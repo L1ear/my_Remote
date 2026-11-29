@@ -242,8 +242,30 @@ pub fn win_vk_to_logical(vk_code: u32, scan_code: u32, extended: bool) -> Option
         0x91 => L::Raw(0x0046), // ScrollLock
         0x2C => L::Raw(0xE037), // PrintScreen
         0x13 => L::Raw(0x0045), // Pause
+        0x03 => L::Raw(0xE046), // Ctrl+Break (VK_CANCEL)
         0x2D => L::Raw(0xE052), // Insert
         0x5D => L::Raw(0xE05D), // ContextMenu
+        0xE2 => L::Raw(0x0056), // ISO IntlBackslash (VK_OEM_102)
+
+        // 小键盘（显式映射，避免依赖扫描码通配分支）
+        0x60 => L::Raw(0x0052), // Numpad0
+        0x61 => L::Raw(0x004F), // Numpad1
+        0x62 => L::Raw(0x0050), // Numpad2
+        0x63 => L::Raw(0x0051), // Numpad3
+        0x64 => L::Raw(0x004B), // Numpad4
+        0x65 | 0x0C => L::Raw(0x004C), // Numpad5 / VK_CLEAR
+        0x66 => L::Raw(0x004D), // Numpad6
+        0x67 => L::Raw(0x0047), // Numpad7
+        0x68 => L::Raw(0x0048), // Numpad8
+        0x69 => L::Raw(0x0049), // Numpad9
+        0x6A => L::Raw(0x0037), // NumpadMultiply
+        0x6B => L::Raw(0x004E), // NumpadAdd
+        0x6D => L::Raw(0x004A), // NumpadSubtract
+        0x6E => L::Raw(0x0053), // NumpadDecimal
+        0x6F => L::Raw(0xE035), // NumpadDivide
+
+        // 本机多媒体、音量、浏览器、电源休眠键：强制返回 None 保留给本机系统处理
+        0x5F | 0xA6..=0xB7 => return None,
 
         _ => {
             let low = scan_code & 0xFF;
@@ -299,5 +321,13 @@ mod tests {
         assert_eq!(win_vk_to_logical(0x5B, 0x5B, true), Some(LogicalKey::MetaLeft));
         assert_eq!(win_vk_to_logical(0x0D, 0x1C, false), Some(LogicalKey::Enter));
         assert_eq!(win_vk_to_logical(0x0D, 0x1C, true), Some(LogicalKey::Raw(0xE01C)));
+        assert_eq!(win_vk_to_logical(0x60, 0x52, false), Some(LogicalKey::Raw(0x0052)));
+        assert_eq!(win_vk_to_logical(0x6F, 0x35, true), Some(LogicalKey::Raw(0xE035)));
+        // 音量/媒体/休眠键必须返回 None 留给本机处理（即使携带非零扫描码）
+        assert_eq!(win_vk_to_logical(0xAD, 0x20, true), None); // VK_VOLUME_MUTE
+        assert_eq!(win_vk_to_logical(0xAE, 0x2E, true), None); // VK_VOLUME_DOWN
+        assert_eq!(win_vk_to_logical(0xAF, 0x30, true), None); // VK_VOLUME_UP
+        assert_eq!(win_vk_to_logical(0xB3, 0x22, true), None); // VK_MEDIA_PLAY_PAUSE
+        assert_eq!(win_vk_to_logical(0x5F, 0x5F, true), None); // VK_SLEEP
     }
 }

@@ -119,6 +119,7 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
             HookLocalAction::ToggleFullscreen => GuiWake::ToggleFullscreen,
             HookLocalAction::CycleScaleMode => GuiWake::CycleScaleMode,
             HookLocalAction::ToggleHotkeyCapture => GuiWake::ToggleHotkeyCapture,
+            HookLocalAction::TogglePanMode => GuiWake::TogglePanMode,
         };
         (hook_wake)(wake);
     });
@@ -201,6 +202,28 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                 }
                 window.request_redraw();
             }
+            Event::UserEvent(GuiWake::TogglePanMode) => {
+                let snap = engine.snapshot();
+                if let SessionStatus::Connected(info) = &snap.session_status {
+                    if renderer::can_pan_viewport(
+                        window.inner_size(),
+                        info.desktop_size,
+                        ui_state.scale_mode,
+                    ) {
+                        ui_state.pan_mode = !ui_state.pan_mode;
+                        engine.send_input(InputEvent::ReleaseAll);
+                        if let Some(hook) = &kbd_hook {
+                            let active = !info.view_only
+                                && ui_state.focused
+                                && !ui_state.pan_mode
+                                && ui_state.capture_hotkeys
+                                && !egui_ctx.wants_keyboard_input();
+                            hook.set_active(active);
+                        }
+                        window.request_redraw();
+                    }
+                }
+            }
             Event::WindowEvent { event, .. } => {
                 // 先让 egui 处理界面交互（按钮、输入框、悬浮控制胶囊与统计浮层）
                 let egui_resp = egui_state.on_window_event(&window, &event);
@@ -267,6 +290,9 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                     WindowEvent::RedrawRequested => {
                         let snap = engine.snapshot();
                         if snap.exit_for_update {
+                            if let Some(hook) = &kbd_hook {
+                                hook.set_active(false);
+                            }
                             engine.send(EngineCommand::Shutdown);
                             target.exit();
                             return;
@@ -453,13 +479,22 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
 
                         // 同步 Windows 低级键盘钩子激活状态（确保只读/平移/关闭热键透传/断连时立即放行本机按键）
                         if let Some(hook) = &kbd_hook {
-                            let hook_active = matches!(
-                                &snap.session_status,
-                                SessionStatus::Connected(info) if !info.view_only
-                            ) && ui_state.focused
-                                && !ui_state.pan_mode
-                                && ui_state.capture_hotkeys
-                                && !egui_ctx.wants_keyboard_input();
+                            let (hook_active, can_pan) = match &snap.session_status {
+                                SessionStatus::Connected(info) => (
+                                    !info.view_only
+                                        && ui_state.focused
+                                        && !ui_state.pan_mode
+                                        && ui_state.capture_hotkeys
+                                        && !egui_ctx.wants_keyboard_input(),
+                                    renderer::can_pan_viewport(
+                                        window.inner_size(),
+                                        info.desktop_size,
+                                        ui_state.scale_mode,
+                                    ),
+                                ),
+                                _ => (false, false),
+                            };
+                            hook.set_can_pan(can_pan);
                             hook.set_active(hook_active);
                         }
 

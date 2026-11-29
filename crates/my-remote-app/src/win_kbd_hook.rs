@@ -5,51 +5,239 @@
 //!
 //! 安全保障：
 //! 1. 仅在远控连接中、非只读、非平移、开启热键透传、且 `GetForegroundWindow() == target_hwnd` 时拦截；
-//! 2. 忽略所有 `LLKHF_INJECTED` 注入事件，杜绝本机回环死循环或干扰第三方合成输入；
-//! 3. 永不吞掉 `Ctrl+Alt+Del`；保留 `Ctrl+Alt+F11`（全屏）、`Ctrl+Alt+F10`（缩放）、`Ctrl+Alt+Pause`（开关热键透传）作为本地逃生组合键；
-//! 4. 独立消息泵线程运行，回调内仅做原子读取与非阻塞 `try_send`，微秒级返回，不阻塞系统输入链。
+//! 2. 通过 256-bit `intercepted` 按下位图精确配对：切入窗口前已按住的键（如 `Win+1` / `Alt+Tab` / `Ctrl+点击`）
+//!    其 `KEYUP` 必放行给本机，彻底杜绝本机修饰键卡死；
+//! 3. 忽略所有 `LLKHF_INJECTED` 注入事件，杜绝本机回环死循环或干扰第三方合成输入；
+//! 4. 永不吞掉 `Ctrl+Alt+Del` 与音量/媒体键；保留 `Ctrl+Alt+F11`（全屏）、`Ctrl+Alt+F10`（缩放）、
+//!    `Ctrl+Alt+Pause`（兼容 `VK_PAUSE` 与 `VK_CANCEL`，开关热键透传）及可平移时的 `ScrollLock` 作为本地动作，
+//!    并严格屏蔽长按自动连发（Auto-Repeat）；
+//! 5. 独立消息泵线程先调用 `PeekMessageW` 确保消息队列已创建后再对外返回，回调内零阻塞锁、微秒级返回。
 
-use my_remote_proto::InputEvent;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookLocalAction {
     ToggleFullscreen,
     CycleScaleMode,
     ToggleHotkeyCapture,
+    TogglePanMode,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const MOD_LCTRL: u8 = 1 << 0;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MOD_RCTRL: u8 = 1 << 1;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MOD_LALT: u8 = 1 << 2;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MOD_RALT: u8 = 1 << 3;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_CANCEL_CODE: u32 = 0x03; // Ctrl+Pause (Break) 在 Windows WH_KEYBOARD_LL 中触发的 VK
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_PAUSE_CODE: u32 = 0x13;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_DELETE_CODE: u32 = 0x2E;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_F10_CODE: u32 = 0x79;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_F11_CODE: u32 = 0x7A;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_SCROLL_CODE: u32 = 0x91;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_LCONTROL_CODE: u32 = 0xA2;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_RCONTROL_CODE: u32 = 0xA3;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_LMENU_CODE: u32 = 0xA4;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_RMENU_CODE: u32 = 0xA5;
+
+/// 纯无锁 256-bit VK 状态位图（跨平台单元测试友好）
+#[cfg_attr(not(windows), allow(dead_code))]
+struct AtomicVkBitset([AtomicU64; 4]);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl AtomicVkBitset {
+    const fn new() -> Self {
+        Self([
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+            AtomicU64::new(0),
+        ])
+    }
+
+    fn set_and_get_prev(&self, vk: u32) -> bool {
+        if vk >= 256 {
+            return false;
+        }
+        let idx = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (self.0[idx].fetch_or(bit, Ordering::Relaxed) & bit) != 0
+    }
+
+    fn clear_and_get_prev(&self, vk: u32) -> bool {
+        if vk >= 256 {
+            return false;
+        }
+        let idx = (vk >> 6) as usize;
+        let bit = 1u64 << (vk & 63);
+        (self.0[idx].fetch_and(!bit, Ordering::Relaxed) & bit) != 0
+    }
+
+    fn clear_all(&self) {
+        for word in &self.0 {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookDecision {
+    PassThrough,
+    SwallowOnly,
+    ForwardToRemote { pressed: bool },
+    LocalAction(HookLocalAction),
+}
+
+/// 纯逻辑低级键盘钩子状态机（无锁原子实现，便于全平台无头 CI 单元测试）
+#[cfg_attr(not(windows), allow(dead_code))]
+struct HookKeyTracker {
+    mod_mask: AtomicU8,
+    /// 记录确实被本钩子吞掉 `KEYDOWN` 的 VK，确保 `KEYUP` 严格成对拦截、绝不导致本机卡键
+    intercepted_down: AtomicVkBitset,
+    /// 记录由本地逃生热键消费的 VK，松开时仅吞掉不向远端发多余 `KeyUp`
+    local_consumed: AtomicVkBitset,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl HookKeyTracker {
+    const fn new() -> Self {
+        Self {
+            mod_mask: AtomicU8::new(0),
+            intercepted_down: AtomicVkBitset::new(),
+            local_consumed: AtomicVkBitset::new(),
+        }
+    }
+
+    fn reset(&self) {
+        self.mod_mask.store(0, Ordering::Relaxed);
+        self.intercepted_down.clear_all();
+        self.local_consumed.clear_all();
+    }
+
+    fn update_modifier(&self, vk: u32, pressed: bool) -> u8 {
+        let bit = match vk {
+            VK_LCONTROL_CODE => MOD_LCTRL,
+            VK_RCONTROL_CODE => MOD_RCTRL,
+            VK_LMENU_CODE => MOD_LALT,
+            VK_RMENU_CODE => MOD_RALT,
+            _ => return self.mod_mask.load(Ordering::Relaxed),
+        };
+        if pressed {
+            self.mod_mask.fetch_or(bit, Ordering::Relaxed) | bit
+        } else {
+            self.mod_mask.fetch_and(!bit, Ordering::Relaxed) & !bit
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_event(
+        &self,
+        vk: u32,
+        pressed: bool,
+        is_active: bool,
+        can_pan: bool,
+        os_ctrl_down: bool,
+        os_alt_down: bool,
+        has_mapping: bool,
+    ) -> HookDecision {
+        if !is_active {
+            self.reset();
+            return HookDecision::PassThrough;
+        }
+
+        let mask = self.update_modifier(vk, pressed);
+        let ctrl_down = (mask & (MOD_LCTRL | MOD_RCTRL)) != 0 || os_ctrl_down;
+        let alt_down = (mask & (MOD_LALT | MOD_RALT)) != 0 || os_alt_down;
+
+        if !pressed {
+            let was_local = self.local_consumed.clear_and_get_prev(vk);
+            let was_intercepted = self.intercepted_down.clear_and_get_prev(vk);
+            if was_local {
+                return HookDecision::SwallowOnly;
+            }
+            if !was_intercepted {
+                // 该键在钩子激活前按下（本机已收到 KEYDOWN），必须放行 KEYUP 给本机防止本机卡键
+                return HookDecision::PassThrough;
+            }
+            return if has_mapping {
+                HookDecision::ForwardToRemote { pressed: false }
+            } else {
+                HookDecision::SwallowOnly
+            };
+        }
+
+        // 绝不拦截系统 Ctrl+Alt+Del
+        if ctrl_down && alt_down && vk == VK_DELETE_CODE {
+            return HookDecision::PassThrough;
+        }
+
+        // 本地逃生热键（Ctrl+Alt+F11 / F10 / Pause[含 VK_CANCEL]）及可平移时的 ScrollLock
+        let local_action = if ctrl_down && alt_down {
+            match vk {
+                VK_F11_CODE => Some(HookLocalAction::ToggleFullscreen),
+                VK_F10_CODE => Some(HookLocalAction::CycleScaleMode),
+                VK_PAUSE_CODE | VK_CANCEL_CODE => Some(HookLocalAction::ToggleHotkeyCapture),
+                _ => None,
+            }
+        } else if can_pan && vk == VK_SCROLL_CODE {
+            Some(HookLocalAction::TogglePanMode)
+        } else {
+            None
+        };
+
+        if let Some(action) = local_action {
+            let was_down = self.intercepted_down.set_and_get_prev(vk);
+            let _ = self.local_consumed.set_and_get_prev(vk);
+            return if !was_down {
+                HookDecision::LocalAction(action)
+            } else {
+                // 过滤长按 Auto-Repeat，防止全屏/透传状态来回闪烁
+                HookDecision::SwallowOnly
+            };
+        }
+
+        if !has_mapping {
+            // 音量/亮度/媒体键保留给本机系统处理
+            return HookDecision::PassThrough;
+        }
+
+        let _ = self.intercepted_down.set_and_get_prev(vk);
+        HookDecision::ForwardToRemote { pressed: true }
+    }
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::HookLocalAction;
+    use super::{HookDecision, HookKeyTracker, HookLocalAction};
     use crate::keyboard::win_vk_to_logical;
     use my_remote_proto::InputEvent;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{mpsc, Arc, OnceLock, RwLock};
     use std::thread::JoinHandle;
     use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, PostThreadMessageW,
-        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-        LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-        WM_SYSKEYUP,
+        CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, PeekMessageW,
+        PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL,
+        WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
     };
-
-    const MOD_LCTRL: u8 = 1 << 0;
-    const MOD_RCTRL: u8 = 1 << 1;
-    const MOD_LALT: u8 = 1 << 2;
-    const MOD_RALT: u8 = 1 << 3;
-
-    const VK_PAUSE_CODE: u32 = 0x13;
-    const VK_DELETE_CODE: u32 = 0x2E;
-    const VK_F10_CODE: u32 = 0x79;
-    const VK_F11_CODE: u32 = 0x7A;
-    const VK_LCONTROL_CODE: u32 = 0xA2;
-    const VK_RCONTROL_CODE: u32 = 0xA3;
-    const VK_LMENU_CODE: u32 = 0xA4;
-    const VK_RMENU_CODE: u32 = 0xA5;
 
     struct HookDispatch {
         send_input: Arc<dyn Fn(InputEvent) + Send + Sync>,
@@ -57,27 +245,13 @@ mod imp {
     }
 
     static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static CAN_PAN: AtomicBool = AtomicBool::new(false);
     static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-    static MOD_MASK: AtomicU8 = AtomicU8::new(0);
+    static TRACKER: HookKeyTracker = HookKeyTracker::new();
     static DISPATCH: OnceLock<RwLock<Option<Arc<HookDispatch>>>> = OnceLock::new();
 
     fn dispatch_slot() -> &'static RwLock<Option<Arc<HookDispatch>>> {
         DISPATCH.get_or_init(|| RwLock::new(None))
-    }
-
-    fn update_modifier(vk: u32, pressed: bool) -> u8 {
-        let bit = match vk {
-            VK_LCONTROL_CODE => MOD_LCTRL,
-            VK_RCONTROL_CODE => MOD_RCTRL,
-            VK_LMENU_CODE => MOD_LALT,
-            VK_RMENU_CODE => MOD_RALT,
-            _ => return MOD_MASK.load(Ordering::Relaxed),
-        };
-        if pressed {
-            MOD_MASK.fetch_or(bit, Ordering::Relaxed) | bit
-        } else {
-            MOD_MASK.fetch_and(!bit, Ordering::Relaxed) & !bit
-        }
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -105,57 +279,57 @@ mod imp {
         let target = TARGET_HWND.load(Ordering::Relaxed);
         let fg = GetForegroundWindow().0 as isize;
         let is_active = ACTIVE.load(Ordering::Relaxed) && target != 0 && fg == target;
+        let can_pan = CAN_PAN.load(Ordering::Relaxed);
 
-        if !is_active {
-            MOD_MASK.store(0, Ordering::Relaxed);
-            return CallNextHookEx(None, n_code, w_param, l_param);
-        }
+        let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
+        let mapped = win_vk_to_logical(kb.vkCode, kb.scanCode, extended);
 
-        let mask = update_modifier(kb.vkCode, pressed);
-        let ctrl_down = (mask & (MOD_LCTRL | MOD_RCTRL)) != 0;
-        let alt_down = (mask & (MOD_LALT | MOD_RALT)) != 0;
+        // 联合检测本机 GetAsyncKeyState，兼容切入窗口前已按住 Ctrl/Alt 的场景
+        let os_ctrl_down = (GetAsyncKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+        let os_alt_down = (GetAsyncKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
 
-        // 绝不拦截系统 Ctrl+Alt+Del
-        if ctrl_down && alt_down && kb.vkCode == VK_DELETE_CODE {
-            return CallNextHookEx(None, n_code, w_param, l_param);
-        }
+        let decision = TRACKER.decide_event(
+            kb.vkCode,
+            pressed,
+            is_active,
+            can_pan,
+            os_ctrl_down,
+            os_alt_down,
+            mapped.is_some(),
+        );
 
-        let dispatch = dispatch_slot()
-            .try_read()
-            .ok()
-            .and_then(|guard| guard.as_ref().cloned());
-        let Some(dispatch) = dispatch else {
-            return CallNextHookEx(None, n_code, w_param, l_param);
-        };
-
-        // 本地逃生热键：Ctrl+Alt+F11 切换全屏、Ctrl+Alt+F10 切换缩放、Ctrl+Alt+Pause 切换热键透传
-        if ctrl_down && alt_down {
-            let local_action = match kb.vkCode {
-                VK_F11_CODE => Some(HookLocalAction::ToggleFullscreen),
-                VK_F10_CODE => Some(HookLocalAction::CycleScaleMode),
-                VK_PAUSE_CODE => Some(HookLocalAction::ToggleHotkeyCapture),
-                _ => None,
-            };
-            if let Some(action) = local_action {
-                if pressed {
+        match decision {
+            HookDecision::PassThrough => CallNextHookEx(None, n_code, w_param, l_param),
+            HookDecision::SwallowOnly => LRESULT(1),
+            HookDecision::LocalAction(action) => {
+                if let Some(dispatch) = dispatch_slot()
+                    .try_read()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().cloned())
+                {
                     (dispatch.send_input)(InputEvent::ReleaseAll);
                     (dispatch.on_local_action)(action);
                 }
-                return LRESULT(1);
+                LRESULT(1)
+            }
+            HookDecision::ForwardToRemote { pressed } => {
+                let Some(logical) = mapped else {
+                    return CallNextHookEx(None, n_code, w_param, l_param);
+                };
+                let dispatch = dispatch_slot()
+                    .try_read()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().cloned());
+                let Some(dispatch) = dispatch else {
+                    return CallNextHookEx(None, n_code, w_param, l_param);
+                };
+                (dispatch.send_input)(InputEvent::Key {
+                    key: logical,
+                    pressed,
+                });
+                LRESULT(1)
             }
         }
-
-        let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
-        let Some(logical) = win_vk_to_logical(kb.vkCode, kb.scanCode, extended) else {
-            // 音量/亮度等未映射多媒体键保留给本机系统处理
-            return CallNextHookEx(None, n_code, w_param, l_param);
-        };
-
-        (dispatch.send_input)(InputEvent::Key {
-            key: logical,
-            pressed,
-        });
-        LRESULT(1)
     }
 
     pub struct WinKeyboardHook {
@@ -174,7 +348,8 @@ mod imp {
             }
             TARGET_HWND.store(target_hwnd, Ordering::Relaxed);
             ACTIVE.store(false, Ordering::Relaxed);
-            MOD_MASK.store(0, Ordering::Relaxed);
+            CAN_PAN.store(false, Ordering::Relaxed);
+            TRACKER.reset();
             if let Ok(mut guard) = dispatch_slot().write() {
                 *guard = Some(Arc::new(HookDispatch {
                     send_input,
@@ -187,6 +362,10 @@ mod imp {
                 .name("my-remote-kbd-hook".to_string())
                 .spawn(move || unsafe {
                     let tid = GetCurrentThreadId();
+                    let mut msg = MSG::default();
+                    // 强制先创建线程消息队列，防止极端快速 Drop 时 PostThreadMessageW(WM_QUIT) 失败导致 join 死锁
+                    let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+
                     let hmod = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
                     let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0)
                     {
@@ -198,7 +377,6 @@ mod imp {
                     };
                     let _ = tx.send(Ok(tid));
 
-                    let mut msg = MSG::default();
                     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -227,15 +405,20 @@ mod imp {
         pub fn set_active(&self, active: bool) {
             let prev = ACTIVE.swap(active, Ordering::Relaxed);
             if prev && !active {
-                MOD_MASK.store(0, Ordering::Relaxed);
+                TRACKER.reset();
             }
+        }
+
+        pub fn set_can_pan(&self, can_pan: bool) {
+            CAN_PAN.store(can_pan, Ordering::Relaxed);
         }
     }
 
     impl Drop for WinKeyboardHook {
         fn drop(&mut self) {
             ACTIVE.store(false, Ordering::Relaxed);
-            MOD_MASK.store(0, Ordering::Relaxed);
+            CAN_PAN.store(false, Ordering::Relaxed);
+            TRACKER.reset();
             TARGET_HWND.store(0, Ordering::Relaxed);
             if let Ok(mut guard) = dispatch_slot().write() {
                 *guard = None;
@@ -268,7 +451,131 @@ mod imp {
         }
 
         pub fn set_active(&self, _active: bool) {}
+
+        pub fn set_can_pan(&self, _can_pan: bool) {}
     }
 }
 
 pub use imp::WinKeyboardHook;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyup_for_preexisting_local_modifier_passes_through_without_sticking() {
+        let tracker = HookKeyTracker::new();
+        // 模拟用户在切入窗口前就按住了 LWin (0x5B)，切入后钩子激活，随后松开 LWin
+        assert_eq!(
+            tracker.decide_event(0x5B, false, true, false, false, false, true),
+            HookDecision::PassThrough
+        );
+        // 切入后在钩子激活期间按下的 LWin，按下和松开都应成对转发并拦截
+        assert_eq!(
+            tracker.decide_event(0x5B, true, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(0x5B, false, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: false }
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_pause_handles_vk_cancel_and_suppresses_auto_repeat() {
+        let tracker = HookKeyTracker::new();
+        // 按下 Ctrl 与 Alt
+        assert_eq!(
+            tracker.decide_event(VK_LCONTROL_CODE, true, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(VK_LMENU_CODE, true, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        // Windows 物理键盘 Ctrl+Alt+Pause 实际发送 VK_CANCEL (0x03)
+        assert_eq!(
+            tracker.decide_event(VK_CANCEL_CODE, true, true, false, false, false, true),
+            HookDecision::LocalAction(HookLocalAction::ToggleHotkeyCapture)
+        );
+        // 长按自动连发必须被吞掉且不二次触发
+        assert_eq!(
+            tracker.decide_event(VK_CANCEL_CODE, true, true, false, false, false, true),
+            HookDecision::SwallowOnly
+        );
+        // 即使先松开 Ctrl，再松开 Pause/Cancel，其 KeyUp 仍仅吞掉、不向远端发多余 KeyUp
+        assert_eq!(
+            tracker.decide_event(VK_LCONTROL_CODE, false, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: false }
+        );
+        assert_eq!(
+            tracker.decide_event(VK_CANCEL_CODE, false, true, false, false, false, true),
+            HookDecision::SwallowOnly
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_held_before_focus_still_triggers_f11_and_never_blocks_cad() {
+        let tracker = HookKeyTracker::new();
+        // 切入前已按住 Ctrl+Alt（os_ctrl_down / os_alt_down = true），切入后按 F11
+        assert_eq!(
+            tracker.decide_event(VK_F11_CODE, true, true, false, true, true, true),
+            HookDecision::LocalAction(HookLocalAction::ToggleFullscreen)
+        );
+        // Auto-repeat 忽略
+        assert_eq!(
+            tracker.decide_event(VK_F11_CODE, true, true, false, true, true, true),
+            HookDecision::SwallowOnly
+        );
+        // F11 松开仅吞掉；Ctrl/Alt 松开放行回本机防卡键
+        assert_eq!(
+            tracker.decide_event(VK_F11_CODE, false, true, false, true, true, true),
+            HookDecision::SwallowOnly
+        );
+        assert_eq!(
+            tracker.decide_event(VK_LCONTROL_CODE, false, true, false, false, true, true),
+            HookDecision::PassThrough
+        );
+        // Ctrl+Alt+Del 永不拦截
+        assert_eq!(
+            tracker.decide_event(VK_DELETE_CODE, true, true, false, true, true, true),
+            HookDecision::PassThrough
+        );
+    }
+
+    #[test]
+    fn scroll_lock_only_toggles_pan_when_can_pan_and_unmapped_media_keys_pass_through() {
+        let tracker = HookKeyTracker::new();
+        // 不能平移时，ScrollLock 正常转发远端
+        assert_eq!(
+            tracker.decide_event(VK_SCROLL_CODE, true, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(VK_SCROLL_CODE, false, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: false }
+        );
+        // 可平移时，ScrollLock 触发本地平移且去连发
+        assert_eq!(
+            tracker.decide_event(VK_SCROLL_CODE, true, true, true, false, false, true),
+            HookDecision::LocalAction(HookLocalAction::TogglePanMode)
+        );
+        assert_eq!(
+            tracker.decide_event(VK_SCROLL_CODE, true, true, true, false, false, true),
+            HookDecision::SwallowOnly
+        );
+        assert_eq!(
+            tracker.decide_event(VK_SCROLL_CODE, false, true, true, false, false, true),
+            HookDecision::SwallowOnly
+        );
+        // 未映射媒体/音量键放行给本机
+        assert_eq!(
+            tracker.decide_event(0xAF, true, true, false, false, false, false),
+            HookDecision::PassThrough
+        );
+        assert_eq!(
+            tracker.decide_event(0xAF, false, true, false, false, false, false),
+            HookDecision::PassThrough
+        );
+    }
+}
