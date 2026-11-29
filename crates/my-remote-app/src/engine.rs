@@ -39,6 +39,9 @@ use my_remote_net::mesh::embedded::EmbeddedEasyTierMesh;
 pub enum GuiWake {
     StateChanged,
     VideoFrame,
+    ToggleFullscreen,
+    CycleScaleMode,
+    ToggleHotkeyCapture,
 }
 
 /// 共享解码帧缓冲（由后台线程无锁解码后快速交付，wgpu 渲染线程按脏区或 NV12 增量上传）
@@ -266,6 +269,7 @@ pub struct EngineHandle {
     pub state: Arc<Mutex<EngineUiSnapshot>>,
     pub frames: Arc<Mutex<FrameBufferState>>,
     pub input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    pub clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
 }
 
 impl EngineHandle {
@@ -281,6 +285,14 @@ impl EngineHandle {
         let guard = self.input_tx.lock().unwrap();
         if let Some(tx) = guard.as_ref() {
             let _ = tx.try_send(ev);
+        }
+    }
+
+    pub fn sync_clipboard_now(&self) {
+        if let Ok(guard) = self.clipboard_sync.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb.trigger_immediate_sync();
+            }
         }
     }
 }
@@ -407,6 +419,8 @@ pub fn spawn_engine(
     let state = Arc::new(Mutex::new(EngineUiSnapshot::new(config.clone())));
     let frames = Arc::new(Mutex::new(FrameBufferState::default()));
     let input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>> = Arc::new(Mutex::new(None));
+    let clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>> =
+        Arc::new(Mutex::new(None));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
     let handle = EngineHandle {
@@ -414,6 +428,7 @@ pub fn spawn_engine(
         state: state.clone(),
         frames: frames.clone(),
         input_tx: input_tx.clone(),
+        clipboard_sync: clipboard_sync.clone(),
     };
 
     rt.spawn(engine_loop(
@@ -423,6 +438,7 @@ pub fn spawn_engine(
         state,
         frames,
         input_tx,
+        clipboard_sync,
         wake_fn,
     ));
 
@@ -434,6 +450,7 @@ struct EngineRuntime {
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
     input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     embedded_mesh: Option<EmbeddedMeshSlot>,
     running_host: Option<RunningHost>,
@@ -1178,6 +1195,7 @@ impl EngineRuntime {
         let state = self.state.clone();
         let frames = self.frames.clone();
         let input_slot = self.input_tx.clone();
+        let clipboard_slot = self.clipboard_sync.clone();
         let wake = self.wake.clone();
         let peer_modes = self.latest_peer_modes.clone();
 
@@ -1205,13 +1223,15 @@ impl EngineRuntime {
                 state.clone(),
                 frames,
                 input_slot.clone(),
+                clipboard_slot.clone(),
                 wake.clone(),
                 peer_modes,
             )
             .await;
 
-            // 清理输入句柄
+            // 清理输入与剪贴板同步句柄
             *input_slot.lock().unwrap() = None;
+            *clipboard_slot.lock().unwrap() = None;
 
             match outcome {
                 Ok(SessionEnd::ClosedByUser) => {
@@ -1262,6 +1282,7 @@ impl EngineRuntime {
             let _ = timeout(Duration::from_secs(2), sess.task).await;
         }
         *self.input_tx.lock().unwrap() = None;
+        *self.clipboard_sync.lock().unwrap() = None;
         {
             let mut st = self.state.lock().unwrap();
             if !matches!(st.session_status, SessionStatus::NeedPassword { .. }) {
@@ -1307,6 +1328,7 @@ async fn run_viewer_session_task(
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
     input_slot: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    clipboard_slot: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     peer_modes: Arc<Mutex<HashMap<String, LinkMode>>>,
 ) -> Result<SessionEnd> {
@@ -1423,6 +1445,14 @@ async fn run_viewer_session_task(
     let (in_tx, mut in_rx) = mpsc::channel::<InputEvent>(512);
     *input_slot.lock().unwrap() = Some(in_tx);
 
+    // 双向文本剪贴板同步（主控端非只读连接时首次立即将本机现有剪贴板推给远端）
+    let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
+        ctrl_cmd_tx.clone(),
+        !view_only,
+        "viewer",
+    ));
+    *clipboard_slot.lock().unwrap() = Some(clipboard_sync.clone());
+
     let initial_mode = peer_modes
         .lock()
         .unwrap()
@@ -1469,13 +1499,19 @@ async fn run_viewer_session_task(
         Ok::<(), anyhow::Error>(())
     });
 
-    // 控制流接收任务（实时接收远端显示器状态、可用分辨率与实时鼠标光标形态）
+    // 控制流接收任务（实时接收远端显示器状态、剪贴板文本与实时鼠标光标形态）
     let ctrl_rx_state = state.clone();
     let ctrl_rx_wake = wake.clone();
+    let clip_for_recv = clipboard_sync.clone();
     let ctrl_recv_task = tokio::spawn(async move {
         let mut cursor_cache = RemoteCursorCache::new();
         loop {
-            match read_framed_msg_limited::<_, ControlMsg>(&mut ctrl_rx, 131_072).await {
+            match read_framed_msg_limited::<_, ControlMsg>(
+                &mut ctrl_rx,
+                crate::clipboard::CONTROL_MSG_MAX_BYTES,
+            )
+            .await
+            {
                 Ok(ControlMsg::DisplayState(ds)) => {
                     {
                         let mut st = ctrl_rx_state.lock().unwrap();
@@ -1499,6 +1535,9 @@ async fn run_viewer_session_task(
                         }
                         (ctrl_rx_wake)(GuiWake::StateChanged);
                     }
+                }
+                Ok(ControlMsg::ClipboardText(text)) => {
+                    clip_for_recv.apply_remote_text(text);
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -1874,12 +1913,15 @@ async fn run_viewer_session_task(
     };
 
     conn.close(0u32.into(), b"session ended");
+    *clipboard_slot.lock().unwrap() = None;
     ctrl_task.abort();
     ctrl_recv_task.abort();
     stats_task.abort();
+    drop(clipboard_sync);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn engine_loop(
     config: AppConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
@@ -1887,6 +1929,7 @@ async fn engine_loop(
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
     input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
 ) {
     let mut rt = EngineRuntime {
@@ -1894,6 +1937,7 @@ async fn engine_loop(
         state,
         frames,
         input_tx,
+        clipboard_sync,
         wake,
         embedded_mesh: None,
         running_host: None,

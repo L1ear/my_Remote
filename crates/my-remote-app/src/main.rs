@@ -15,12 +15,15 @@ use my_remote_proto::{
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod clipboard;
 mod config;
 mod desktop;
 mod engine;
 mod gui;
+mod keyboard;
 mod updater;
 mod viewer;
+mod win_kbd_hook;
 mod win_service;
 
 #[derive(Parser)]

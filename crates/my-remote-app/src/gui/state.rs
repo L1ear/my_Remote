@@ -165,6 +165,8 @@ pub struct UiLocalState {
     pub dismissed_update_version: Option<String>,
     pub hud: HudState,
     pub scale_mode: ScaleMode,
+    /// 远控聚焦时是否接管全局快捷键（F1~F12 / Win / Alt+Tab 直达远端；本地全屏/缩放改用 Ctrl+Alt+F11/F10）
+    pub capture_hotkeys: bool,
     pub pan_mode: bool,
     pub pan_origin: [i32; 2],
     pub middle_dragging: bool,
@@ -193,6 +195,7 @@ impl UiLocalState {
             dismissed_update_version: None,
             hud: HudState::default(),
             scale_mode: cfg.default_scale_mode,
+            capture_hotkeys: true,
             pan_mode: false,
             pan_origin: [0, 0],
             middle_dragging: false,

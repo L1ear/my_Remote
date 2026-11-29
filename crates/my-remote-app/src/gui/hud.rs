@@ -212,7 +212,11 @@ pub fn render_remote_hud(
                     widgets::tip(
                         r_disp,
                         "自由切换远端显示器分辨率、系统 DPI 与本地画面缩放",
-                        Some("F10"),
+                        Some(if ui_state.capture_hotkeys {
+                            "Ctrl+Alt+F10"
+                        } else {
+                            "F10"
+                        }),
                     );
 
                     // 4. 画布平移（仅 1:1 或自由放大超屏时显示）
@@ -241,7 +245,15 @@ pub fn render_remote_hud(
                     if r_fs.clicked() {
                         ui_state.request_toggle_fullscreen = true;
                     }
-                    widgets::tip(r_fs, "切换无边框全屏显示", Some("F11"));
+                    widgets::tip(
+                        r_fs,
+                        "切换无边框全屏显示",
+                        Some(if ui_state.capture_hotkeys {
+                            "Ctrl+Alt+F11"
+                        } else {
+                            "F11"
+                        }),
+                    );
 
                     // 5. 控制 / 只读切换
                     let (vo_ic, vo_lbl, vo_active, vo_col) = if info.view_only {
@@ -266,6 +278,35 @@ pub fn render_remote_hud(
                         },
                         None,
                     );
+
+                    // 5.5 全局快捷键透传开关（开启时 F1~F12 / Win+* / Alt+Tab 直达远端，不被本机 Snipaste/系统截胡）
+                    if !info.view_only {
+                        let hk_lbl = if ui_state.capture_hotkeys {
+                            "热键透传"
+                        } else {
+                            "本地热键"
+                        };
+                        let r_hk = hud_chip_btn(
+                            ui,
+                            Icon::Keyboard,
+                            Some(hk_lbl),
+                            ui_state.capture_hotkeys,
+                            if ui_state.capture_hotkeys { CYAN } else { TEXT_2 },
+                        );
+                        if r_hk.clicked() {
+                            ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
+                            engine.send_input(InputEvent::ReleaseAll);
+                        }
+                        widgets::tip(
+                            r_hk,
+                            if ui_state.capture_hotkeys {
+                                "已开启全局热键透传：F1~F12、Win 组合键、Alt+Tab 直达远端（本地全屏改用 Ctrl+Alt+F11）"
+                            } else {
+                                "已暂停全局热键透传：F1/F10/F11/Win 等由本机处理（点击恢复直达远端）"
+                            },
+                            Some("Ctrl+Alt+Pause"),
+                        );
+                    }
 
                     // 6. 释放修饰键（带短暂绿色反馈）
                     let now = ui.input(|i| i.time);

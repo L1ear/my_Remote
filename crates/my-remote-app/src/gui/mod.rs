@@ -26,18 +26,36 @@ use crate::engine::{
     SessionStatus,
 };
 use crate::viewer::renderer;
+use crate::win_kbd_hook::{HookLocalAction, WinKeyboardHook};
 use anyhow::Result;
 use egui::{Frame, Margin};
-use my_remote_proto::{InputEvent, LogicalKey, MouseButton};
+use my_remote_proto::{InputEvent, MouseButton};
 use state::{NavTab, UiLocalState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Event, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::platform::scancode::PhysicalKeyExtScancode;
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, WindowBuilder};
+
+#[cfg(windows)]
+fn window_native_hwnd(window: &winit::window::Window) -> isize {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    window
+        .window_handle()
+        .ok()
+        .and_then(|h| match h.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as isize),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+fn window_native_hwnd(_window: &winit::window::Window) -> isize {
+    0
+}
 
 pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
     let event_loop = EventLoopBuilder::<GuiWake>::with_user_event().build()?;
@@ -84,11 +102,36 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
             let _ = p.send_event(ev);
         }
     });
-    let engine = spawn_engine(&rt, wake_fn);
+    let engine = spawn_engine(&rt, wake_fn.clone());
+
+    // Windows 低级键盘钩子：远控聚焦且开启热键透传时拦截 F1~F12 / Win+* / Alt+Tab 直达远端，不被本机 Snipaste/系统截胡
+    let hook_input_slot = engine.input_tx.clone();
+    let hook_send_input: Arc<dyn Fn(InputEvent) + Send + Sync> = Arc::new(move |ev| {
+        if let Ok(guard) = hook_input_slot.try_lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.try_send(ev);
+            }
+        }
+    });
+    let hook_wake = wake_fn.clone();
+    let hook_local_action: Arc<dyn Fn(HookLocalAction) + Send + Sync> = Arc::new(move |act| {
+        let wake = match act {
+            HookLocalAction::ToggleFullscreen => GuiWake::ToggleFullscreen,
+            HookLocalAction::CycleScaleMode => GuiWake::CycleScaleMode,
+            HookLocalAction::ToggleHotkeyCapture => GuiWake::ToggleHotkeyCapture,
+        };
+        (hook_wake)(wake);
+    });
+    let kbd_hook = WinKeyboardHook::start(
+        window_native_hwnd(&window),
+        hook_send_input,
+        hook_local_action,
+    );
 
     let initial_cfg = engine.snapshot().config;
     let mut ui_state = UiLocalState::new(&initial_cfg);
     ui_state.focused = window.has_focus();
+    let mut modifiers = ModifiersState::empty();
     renderer.set_scale_mode(ui_state.scale_mode);
 
     let mut last_title_update = Instant::now();
@@ -105,6 +148,59 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
             Event::UserEvent(GuiWake::StateChanged | GuiWake::VideoFrame) => {
                 window.request_redraw();
             }
+            Event::UserEvent(GuiWake::ToggleFullscreen) => {
+                if window.fullscreen().is_some() {
+                    window.set_fullscreen(None);
+                } else {
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                }
+                engine.send_input(InputEvent::ReleaseAll);
+                window.request_redraw();
+            }
+            Event::UserEvent(GuiWake::CycleScaleMode) => {
+                let snap = engine.snapshot();
+                if let SessionStatus::Connected(info) = &snap.session_status {
+                    ui_state.scale_mode = match ui_state.scale_mode {
+                        ScaleMode::Fit => ScaleMode::OneToOne,
+                        ScaleMode::OneToOne => ScaleMode::Stretch,
+                        ScaleMode::Stretch | ScaleMode::CustomPercent(_) => ScaleMode::Fit,
+                    };
+                    if !renderer::can_pan_viewport(
+                        window.inner_size(),
+                        info.desktop_size,
+                        ui_state.scale_mode,
+                    ) {
+                        ui_state.pan_mode = false;
+                    }
+                    renderer::clamp_pan_origin(
+                        &mut ui_state.pan_origin,
+                        info.desktop_size,
+                        window.inner_size(),
+                        ui_state.scale_mode,
+                    );
+                    renderer.set_scale_mode(ui_state.scale_mode);
+                    renderer.pan(
+                        ui_state.pan_origin[0] as u32,
+                        ui_state.pan_origin[1] as u32,
+                    );
+                    window.request_redraw();
+                }
+            }
+            Event::UserEvent(GuiWake::ToggleHotkeyCapture) => {
+                ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
+                if let Some(hook) = &kbd_hook {
+                    let snap = engine.snapshot();
+                    let active = matches!(
+                        &snap.session_status,
+                        SessionStatus::Connected(info) if !info.view_only
+                    ) && ui_state.focused
+                        && !ui_state.pan_mode
+                        && ui_state.capture_hotkeys
+                        && !egui_ctx.wants_keyboard_input();
+                    hook.set_active(active);
+                }
+                window.request_redraw();
+            }
             Event::WindowEvent { event, .. } => {
                 // 先让 egui 处理界面交互（按钮、输入框、悬浮控制胶囊与统计浮层）
                 let egui_resp = egui_state.on_window_event(&window, &event);
@@ -114,15 +210,37 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
 
                 match event {
                     WindowEvent::CloseRequested => {
+                        if let Some(hook) = &kbd_hook {
+                            hook.set_active(false);
+                        }
                         engine.send(EngineCommand::Shutdown);
                         target.exit();
+                    }
+                    WindowEvent::ModifiersChanged(m) => {
+                        modifiers = m.state();
                     }
                     WindowEvent::Focused(f) => {
                         ui_state.focused = f;
                         if !f {
+                            if let Some(hook) = &kbd_hook {
+                                hook.set_active(false);
+                            }
                             ui_state.middle_dragging = false;
                             ui_state.hud.dragging = false;
                             engine.send_input(InputEvent::ReleaseAll);
+                        } else {
+                            let snap = engine.snapshot();
+                            if let SessionStatus::Connected(info) = &snap.session_status {
+                                engine.sync_clipboard_now();
+                                if let Some(hook) = &kbd_hook {
+                                    hook.set_active(
+                                        !info.view_only
+                                            && !ui_state.pan_mode
+                                            && ui_state.capture_hotkeys
+                                            && !egui_ctx.wants_keyboard_input(),
+                                    );
+                                }
+                            }
                         }
                     }
                     WindowEvent::Resized(size) => {
@@ -333,6 +451,18 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                             }
                         }
 
+                        // 同步 Windows 低级键盘钩子激活状态（确保只读/平移/关闭热键透传/断连时立即放行本机按键）
+                        if let Some(hook) = &kbd_hook {
+                            let hook_active = matches!(
+                                &snap.session_status,
+                                SessionStatus::Connected(info) if !info.view_only
+                            ) && ui_state.focused
+                                && !ui_state.pan_mode
+                                && ui_state.capture_hotkeys
+                                && !egui_ctx.wants_keyboard_input();
+                            hook.set_active(hook_active);
+                        }
+
                         let ppp = full_output.pixels_per_point;
                         if let Ok(false) =
                             renderer.render_with_egui(is_connected, &egui_ctx, full_output, ppp)
@@ -351,63 +481,76 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                                 return;
                             }
                             let pressed = event.state == ElementState::Pressed;
-                            // 本地快捷键：F11 全屏、F10 切换自适应/1:1、ScrollLock 1:1 平移
-                            if event.physical_key == PhysicalKey::Code(KeyCode::F11)
-                                && pressed
-                                && !event.repeat
-                            {
-                                if window.fullscreen().is_some() {
-                                    window.set_fullscreen(None);
-                                } else {
-                                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                            let ctrl_alt = modifiers.control_key() && modifiers.alt_key();
+
+                            // 热键透传开启时：普通 F1~F12（含 F10/F11）全部直达远端，本地全屏/缩放/开关改用 Ctrl+Alt+F11/F10/Pause；
+                            // 热键透传关闭时：保留直接按 F11 全屏、F10 切换缩放。
+                            if ctrl_alt && event.physical_key == PhysicalKey::Code(KeyCode::Pause) {
+                                if pressed && !event.repeat {
+                                    ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
+                                    engine.send_input(InputEvent::ReleaseAll);
+                                    window.request_redraw();
                                 }
-                                engine.send_input(InputEvent::ReleaseAll);
+                                return;
+                            }
+                            if event.physical_key == PhysicalKey::Code(KeyCode::F11)
+                                && (!ui_state.capture_hotkeys || ctrl_alt)
+                            {
+                                if pressed && !event.repeat {
+                                    if window.fullscreen().is_some() {
+                                        window.set_fullscreen(None);
+                                    } else {
+                                        window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                                    }
+                                    engine.send_input(InputEvent::ReleaseAll);
+                                }
                                 return;
                             }
                             if event.physical_key == PhysicalKey::Code(KeyCode::F10)
-                                && pressed
-                                && !event.repeat
+                                && (!ui_state.capture_hotkeys || ctrl_alt)
                             {
-                                ui_state.scale_mode = match ui_state.scale_mode {
-                                    ScaleMode::Fit => ScaleMode::OneToOne,
-                                    ScaleMode::OneToOne => ScaleMode::Stretch,
-                                    ScaleMode::Stretch | ScaleMode::CustomPercent(_) => {
-                                        ScaleMode::Fit
+                                if pressed && !event.repeat {
+                                    ui_state.scale_mode = match ui_state.scale_mode {
+                                        ScaleMode::Fit => ScaleMode::OneToOne,
+                                        ScaleMode::OneToOne => ScaleMode::Stretch,
+                                        ScaleMode::Stretch | ScaleMode::CustomPercent(_) => {
+                                            ScaleMode::Fit
+                                        }
+                                    };
+                                    if !renderer::can_pan_viewport(
+                                        window.inner_size(),
+                                        info.desktop_size,
+                                        ui_state.scale_mode,
+                                    ) {
+                                        ui_state.pan_mode = false;
                                     }
-                                };
-                                if !renderer::can_pan_viewport(
-                                    window.inner_size(),
-                                    info.desktop_size,
-                                    ui_state.scale_mode,
-                                ) {
-                                    ui_state.pan_mode = false;
+                                    renderer::clamp_pan_origin(
+                                        &mut ui_state.pan_origin,
+                                        info.desktop_size,
+                                        window.inner_size(),
+                                        ui_state.scale_mode,
+                                    );
+                                    renderer.set_scale_mode(ui_state.scale_mode);
+                                    renderer.pan(
+                                        ui_state.pan_origin[0] as u32,
+                                        ui_state.pan_origin[1] as u32,
+                                    );
+                                    window.request_redraw();
                                 }
-                                renderer::clamp_pan_origin(
-                                    &mut ui_state.pan_origin,
-                                    info.desktop_size,
-                                    window.inner_size(),
-                                    ui_state.scale_mode,
-                                );
-                                renderer.set_scale_mode(ui_state.scale_mode);
-                                renderer.pan(
-                                    ui_state.pan_origin[0] as u32,
-                                    ui_state.pan_origin[1] as u32,
-                                );
-                                window.request_redraw();
                                 return;
                             }
                             if event.physical_key == PhysicalKey::Code(KeyCode::ScrollLock)
-                                && pressed
-                                && !event.repeat
                                 && renderer::can_pan_viewport(
                                     window.inner_size(),
                                     info.desktop_size,
                                     ui_state.scale_mode,
                                 )
                             {
-                                ui_state.pan_mode = !ui_state.pan_mode;
-                                engine.send_input(InputEvent::ReleaseAll);
-                                window.request_redraw();
+                                if pressed && !event.repeat {
+                                    ui_state.pan_mode = !ui_state.pan_mode;
+                                    engine.send_input(InputEvent::ReleaseAll);
+                                    window.request_redraw();
+                                }
                                 return;
                             }
                             if ui_state.pan_mode {
@@ -442,11 +585,10 @@ pub fn run_gui(rt: tokio::runtime::Handle) -> Result<()> {
                                 return;
                             }
                             if !info.view_only {
-                                if let Some(scan) = event.physical_key.to_scancode() {
-                                    engine.send_input(InputEvent::Key {
-                                        key: LogicalKey::Raw(scan),
-                                        pressed,
-                                    });
+                                if let Some(key) =
+                                    crate::keyboard::physical_key_to_logical(event.physical_key)
+                                {
+                                    engine.send_input(InputEvent::Key { key, pressed });
                                 }
                             }
                         }

@@ -329,6 +329,7 @@ fn keyboard(key: LogicalKey) -> Result<KEYBDINPUT> {
         return Ok(ki);
     }
     ki.wVk = match key {
+        Char(ch) if ch.is_ascii_alphanumeric() => VIRTUAL_KEY(ch.to_ascii_uppercase() as u16),
         Char(ch) => {
             ensure!(ch as u32 <= u16::MAX as u32, "字符超出键盘布局");
             let code = unsafe { VkKeyScanW(ch as u16) };
@@ -360,6 +361,11 @@ fn keyboard(key: LogicalKey) -> Result<KEYBDINPUT> {
         Function(n @ 1..=24) => VIRTUAL_KEY(VK_F1.0 + u16::from(n) - 1),
         _ => bail!("不支持的键位"),
     };
+    // 同时填充硬件扫描码（不置 KEYEVENTF_SCANCODE），兼顾依赖 wVk 的常规热键与读取 lParam 扫描码的应用
+    let mapped_scan = unsafe { MapVirtualKeyW(u32::from(ki.wVk.0), MAPVK_VK_TO_VSC) };
+    if mapped_scan != 0 {
+        ki.wScan = (mapped_scan & 0xff) as u16;
+    }
     if matches!(
         key,
         ControlRight

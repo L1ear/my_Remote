@@ -10,6 +10,7 @@ embedded-easytier = ["my-remote-net/embedded-easytier"]
 
 [dependencies]
 anyhow.workspace = true
+arboard = { version = "3.4", default-features = false }
 base64 = "0.22"
 clap.workspace = true
 egui = "0.27.2"
@@ -35,10 +36,13 @@ wgpu = { version = "0.19.4", default-features = false, features = ["dx12", "wgsl
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

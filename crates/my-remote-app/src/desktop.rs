@@ -374,8 +374,16 @@ async fn session(
     ))));
     let display_ctrl_for_ctrl = display_ctrl.clone();
 
-    // 控制流统一出站队列（避免在 select! 中途取消 ctrl_rx 读流，同时支持显示器状态与实时光标形态并发推送）
+    // 控制流统一出站队列（避免在 select! 中途取消 ctrl_rx 读流，同时支持显示器状态、剪贴板与实时光标形态并发推送）
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(64);
+
+    // 双向文本剪贴板同步（被控端仅记录当前基线，变更时推送给主控端；收到主控端文本时写入本机剪贴板）
+    let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
+        ctrl_out_tx.clone(),
+        false,
+        "host",
+    ));
+    let clip_for_ctrl = clipboard_sync.clone();
 
     // 握手成功后立刻推送一次远端显示器完整分辨率列表与当前 DPI 缩放，主控端悬浮窗秒开可用
     {
@@ -400,7 +408,12 @@ async fn session(
             ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32)
         };
         loop {
-            match read_framed_msg_limited::<_, ControlMsg>(&mut ctrl_rx, 8192).await? {
+            match read_framed_msg_limited::<_, ControlMsg>(
+                &mut ctrl_rx,
+                crate::clipboard::CONTROL_MSG_MAX_BYTES,
+            )
+            .await?
+            {
                 ControlMsg::Ping { seq, client_ts_us } => {
                     let _ = ctrl_out_for_reader
                         .send(ControlMsg::Pong {
@@ -480,6 +493,9 @@ async fn session(
                         .send(ControlMsg::DisplayState(snap))
                         .await;
                 }
+                ControlMsg::ClipboardText(text) => {
+                    clip_for_ctrl.apply_remote_text(text);
+                }
                 ControlMsg::SendSecureAttentionSequence => {
                     tracing::info!("主控端请求发送 Windows Ctrl+Alt+Del (SAS)");
                     #[cfg(windows)]
@@ -538,7 +554,19 @@ async fn session(
         });
 
         // 将 WindowsInjector 固定在独立 OS 线程运行，使 SetThreadDesktop (Default <-> Winlogon) 100% 绑定到同一线程！
-        let keymap = hello.preferred_keymap;
+        let keymap = match (
+            hello.preferred_keymap,
+            hello.client_os,
+            PlatformOs::current(),
+        ) {
+            (KeymapProfile::Native, PlatformOs::MacOs, PlatformOs::Windows | PlatformOs::Linux) => {
+                KeymapProfile::MacToWinLinuxCoder
+            }
+            (KeymapProfile::Native, PlatformOs::Windows | PlatformOs::Linux, PlatformOs::MacOs) => {
+                KeymapProfile::WinLinuxToMacCoder
+            }
+            (explicit, _, _) => explicit,
+        };
         let init_size = (width, height);
         let injector_task = tokio::task::spawn_blocking(move || -> Result<()> {
             #[cfg(windows)]
@@ -625,6 +653,7 @@ async fn session(
         _ = conn.closed() => Ok(()),
     };
     session_stop.store(true, Ordering::Relaxed);
+    drop(clipboard_sync);
     drop(display_ctrl);
     res
 }

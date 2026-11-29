@@ -19,7 +19,6 @@ use winit::{
     event::{ElementState, Event, MouseScrollDelta, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     keyboard::{KeyCode, PhysicalKey},
-    platform::scancode::PhysicalKeyExtScancode,
     window::{CursorIcon, Fullscreen, WindowBuilder},
 };
 
@@ -156,17 +155,42 @@ pub async fn connect(
     let proxy = events.create_proxy();
     let input_proxy = proxy.clone();
     let ctrl_proxy = proxy.clone();
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(32);
+    let ctrl_writer = tokio::spawn(async move {
+        while let Some(msg) = ctrl_out_rx.recv().await {
+            if write_framed_msg(&mut ctrl_tx, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+    let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
+        ctrl_out_tx,
+        !view_only,
+        "cli-viewer",
+    ));
+    let clip_for_ctrl = clipboard_sync.clone();
+    let clip_for_ui = clipboard_sync.clone();
     let ctrl_reader = tokio::spawn(async move {
-        while let Ok(msg) = read_framed_msg_limited::<_, ControlMsg>(&mut ctrl_rx, 131_072).await {
-            if let ControlMsg::CursorShape(upd) = msg {
-                let icon = match upd {
-                    CursorShapeUpdate::Hidden => None,
-                    CursorShapeUpdate::Standard(k) => Some(standard_cursor_to_winit(k)),
-                    CursorShapeUpdate::CustomBitmap { .. } | CursorShapeUpdate::CachedCustom(_) => {
-                        Some(CursorIcon::Default)
-                    }
-                };
-                let _ = ctrl_proxy.send_event(Update::Cursor(icon));
+        while let Ok(msg) = read_framed_msg_limited::<_, ControlMsg>(
+            &mut ctrl_rx,
+            crate::clipboard::CONTROL_MSG_MAX_BYTES,
+        )
+        .await
+        {
+            match msg {
+                ControlMsg::CursorShape(upd) => {
+                    let icon = match upd {
+                        CursorShapeUpdate::Hidden => None,
+                        CursorShapeUpdate::Standard(k) => Some(standard_cursor_to_winit(k)),
+                        CursorShapeUpdate::CustomBitmap { .. }
+                        | CursorShapeUpdate::CachedCustom(_) => Some(CursorIcon::Default),
+                    };
+                    let _ = ctrl_proxy.send_event(Update::Cursor(icon));
+                }
+                ControlMsg::ClipboardText(text) => {
+                    clip_for_ctrl.apply_remote_text(text);
+                }
+                _ => {}
             }
         }
     });
@@ -394,7 +418,9 @@ pub async fn connect(
                 WindowEvent::CloseRequested => target.exit(),
                 WindowEvent::Focused(value) => {
                     focused = value;
-                    if !value {
+                    if value {
+                        clip_for_ui.trigger_immediate_sync();
+                    } else {
                         send(InputEvent::ReleaseAll);
                     }
                 }
@@ -482,11 +508,8 @@ pub async fn connect(
                             renderer.pan(origin[0] as u32, origin[1] as u32);
                             window.request_redraw();
                         }
-                    } else if let Some(scan) = event.physical_key.to_scancode() {
-                        send(InputEvent::Key {
-                            key: LogicalKey::Raw(scan),
-                            pressed,
-                        });
+                    } else if let Some(key) = crate::keyboard::physical_key_to_logical(event.physical_key) {
+                        send(InputEvent::Key { key, pressed });
                     }
                 }
                 WindowEvent::CursorLeft { .. } => pointer = None,
@@ -584,8 +607,10 @@ pub async fn connect(
     });
     conn.close(0u32.into(), b"viewer closed");
     network.abort();
+    ctrl_writer.abort();
     ctrl_reader.abort();
     input_writer.abort();
+    drop(clipboard_sync);
     loop_result?;
     if let Some(message) = result.lock().unwrap().take() {
         anyhow::bail!("{message}");
