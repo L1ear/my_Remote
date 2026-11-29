@@ -16,7 +16,7 @@ use crate::{
     common::{PeerId, stun::StunInfoCollectorTrait},
     peers::{
         peer_manager::PeerManager,
-        peer_task::{PeerTaskLauncher, PeerTaskManager},
+        peer_task::{ExternalTaskSignal, PeerTaskLauncher, PeerTaskManager},
     },
     proto::{
         common::{NatType, Void},
@@ -27,7 +27,10 @@ use crate::{
             SendPunchPacketHardSymRequest, SendPunchPacketHardSymResponse, UdpHolePunchRpc,
             UdpHolePunchRpcServer,
         },
-        rpc_types::{self, controller::BaseController},
+        rpc_types::{
+            self,
+            controller::{BaseController, Controller as _},
+        },
     },
     tunnel::Tunnel,
 };
@@ -83,9 +86,14 @@ impl UdpHolePunchRpc for UdpHolePunchServer {
 
     async fn select_punch_listener(
         &self,
-        _ctrl: Self::Controller,
+        ctrl: Self::Controller,
         input: SelectPunchListenerRequest,
     ) -> rpc_types::error::Result<SelectPunchListenerResponse> {
+        if let Some(from_peer) = ctrl.get_from_peer_id() {
+            self.common
+                .get_peer_mgr()
+                .mark_recent_traffic_incoming(from_peer);
+        }
         let (_, addr) = self
             .common
             .select_listener(input.force_new, input.prefer_port_mapping)
@@ -173,10 +181,48 @@ impl BackOff {
         self.current_idx = self.current_idx.saturating_sub(1);
     }
 
+    /// Reset backoff index for a fresh manual retry while avoiding a 0ms tight loop.
+    pub fn reset_for_retry(&mut self) {
+        self.current_idx = usize::from(self.backoffs_ms.first() == Some(&0) && self.backoffs_ms.len() > 1);
+    }
+
     pub async fn sleep_for_next_backoff(&mut self) {
         let backoff = self.next_backoff();
         if backoff > 0 {
             tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+        }
+    }
+
+    /// my_Remote Patch 11c: sleep for the next backoff duration, but if the backoff exceeds
+    /// `MIN_RETRY_FLOOR_MS` (2s) and a fresh demand retry signal arrives, break out early
+    /// after the 2s floor and reset backoff so manual reconnects never stall for 24-60s.
+    pub async fn sleep_for_next_backoff_or_retry(&mut self, retry_signal: &ExternalTaskSignal) {
+        const MIN_RETRY_FLOOR_MS: u64 = 2000;
+        let backoff = self.next_backoff();
+        if backoff == 0 {
+            return;
+        }
+        if backoff <= MIN_RETRY_FLOOR_MS {
+            tokio::time::sleep(Duration::from_millis(backoff)).await;
+            return;
+        }
+        let ver_before = retry_signal.version();
+        tokio::time::sleep(Duration::from_millis(MIN_RETRY_FLOOR_MS)).await;
+        if retry_signal.version() != ver_before {
+            self.reset_for_retry();
+            return;
+        }
+        let notified = retry_signal.notified();
+        tokio::pin!(notified);
+        if retry_signal.version() != ver_before {
+            self.reset_for_retry();
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(backoff - MIN_RETRY_FLOOR_MS)) => {}
+            _ = &mut notified => {
+                self.reset_for_retry();
+            }
         }
     }
 }
@@ -270,9 +316,10 @@ impl UdpHoePunchConnectorData {
     #[tracing::instrument(skip(self))]
     async fn cone_to_cone(self: Arc<Self>, task_info: PunchTaskInfo) -> Result<(), Error> {
         let mut backoff = BackOff::new(vec![0, 200, 500, 1000, 2000, 4000, 8000, 16000]);
+        let retry_signal = self.peer_mgr.p2p_retry_notify();
 
         loop {
-            backoff.sleep_for_next_backoff().await;
+            backoff.sleep_for_next_backoff_or_retry(&retry_signal).await;
 
             let ret = self
                 .cone_client
@@ -294,11 +341,12 @@ impl UdpHoePunchConnectorData {
     async fn sym_to_cone(self: Arc<Self>, task_info: PunchTaskInfo) -> Result<(), Error> {
         let mut backoff =
             BackOff::new(vec![0, 150, 350, 700, 1500, 3000, 6000, 12000, 24000]);
+        let retry_signal = self.peer_mgr.p2p_retry_notify();
         let mut round = 0;
         let mut port_idx = rand::random();
 
         loop {
-            backoff.sleep_for_next_backoff().await;
+            backoff.sleep_for_next_backoff_or_retry(&retry_signal).await;
 
             // my_Remote Patch 8c: skip redundant cone_to_cone pre-check when we are confirmed
             // Symmetric NAT (saves ~5s per round).
@@ -344,9 +392,10 @@ impl UdpHoePunchConnectorData {
     async fn both_easy_sym(self: Arc<Self>, task_info: PunchTaskInfo) -> Result<(), Error> {
         let mut backoff =
             BackOff::new(vec![0, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000]);
+        let retry_signal = self.peer_mgr.p2p_retry_notify();
 
         loop {
-            backoff.sleep_for_next_backoff().await;
+            backoff.sleep_for_next_backoff_or_retry(&retry_signal).await;
 
             // always try cone first
             if !RUN_TESTING.load(std::sync::atomic::Ordering::Relaxed) {
@@ -701,5 +750,34 @@ pub mod tests {
                 .await
                 .contains(&p_c.my_peer_id())
         );
+    }
+
+    #[tokio::test]
+    async fn backoff_breaks_long_sleep_early_on_retry_signal() {
+        use std::time::Instant;
+        use super::{BackOff, ExternalTaskSignal};
+
+        let mut backoff = BackOff::new(vec![0, 150, 30000]);
+        assert_eq!(backoff.next_backoff(), 0);
+        assert_eq!(backoff.next_backoff(), 150);
+
+        let signal = Arc::new(ExternalTaskSignal::new());
+        let signal_tx = signal.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2150)).await;
+            signal_tx.notify();
+        });
+
+        let started = Instant::now();
+        backoff.sleep_for_next_backoff_or_retry(&signal).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(1950) && elapsed < Duration::from_secs(6),
+            "expected early wakeup shortly after 2s floor, got {:?}",
+            elapsed
+        );
+        // Backoff should be reset to the first non-zero slot (150ms) instead of 30s.
+        assert_eq!(backoff.next_backoff(), 150);
     }
 }

@@ -1,13 +1,18 @@
 use std::net::SocketAddr;
+use std::sync::Weak;
 
 use crate::{
     common::global_ctx::ArcGlobalCtx,
+    peers::peer_manager::PeerManager,
     proto::{
         common::Void,
         peer_rpc::{
             DirectConnectorRpc, GetIpListRequest, GetIpListResponse, SendUdpHolePunchPacketRequest,
         },
-        rpc_types::{self, controller::BaseController},
+        rpc_types::{
+            self,
+            controller::{BaseController, Controller as _},
+        },
     },
     tunnel::udp,
 };
@@ -32,6 +37,7 @@ fn remove_easytier_managed_ipv6s(ret: &mut GetIpListResponse, global_ctx: &ArcGl
 pub struct DirectConnectorManagerRpcServer {
     // TODO: this only cache for one src peer, should make it global
     global_ctx: ArcGlobalCtx,
+    peer_mgr: Option<Weak<PeerManager>>,
 }
 
 #[async_trait::async_trait]
@@ -40,9 +46,20 @@ impl DirectConnectorRpc for DirectConnectorManagerRpcServer {
 
     async fn get_ip_list(
         &self,
-        _: BaseController,
+        ctrl: BaseController,
         _: GetIpListRequest,
     ) -> rpc_types::error::Result<GetIpListResponse> {
+        // my_Remote Patch 11a: a remote peer querying our IP list over the control-plane RPC
+        // is actively attempting direct P2P with us. Wake local lazy_p2p connectors immediately
+        // (0-broadcast, 1-to-1 wakeup) so Symmetric / lower-peer_id nodes initiate punching even
+        // when a foreign bootstrap node drops private data-plane packets.
+        if let (Some(from_peer), Some(peer_mgr)) = (
+            ctrl.get_from_peer_id(),
+            self.peer_mgr.as_ref().and_then(Weak::upgrade),
+        ) {
+            peer_mgr.mark_recent_traffic_incoming(from_peer);
+        }
+
         let mut ret = self.global_ctx.get_ip_collector().collect_ip_addrs().await;
         ret.listeners = self
             .global_ctx
@@ -93,7 +110,17 @@ impl DirectConnectorRpc for DirectConnectorManagerRpcServer {
 
 impl DirectConnectorManagerRpcServer {
     pub fn new(global_ctx: ArcGlobalCtx) -> Self {
-        Self { global_ctx }
+        Self {
+            global_ctx,
+            peer_mgr: None,
+        }
+    }
+
+    pub fn new_with_peer_mgr(global_ctx: ArcGlobalCtx, peer_mgr: Weak<PeerManager>) -> Self {
+        Self {
+            global_ctx,
+            peer_mgr: Some(peer_mgr),
+        }
     }
 }
 

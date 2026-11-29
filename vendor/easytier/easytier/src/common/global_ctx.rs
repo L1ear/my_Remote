@@ -2,7 +2,10 @@ use std::{
     collections::{BTreeSet, HashMap, hash_map::DefaultHasher},
     hash::Hasher,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -83,6 +86,8 @@ pub enum GlobalCtxEvent {
     },
 
     CredentialChanged,
+
+    FeatureFlagsChanged,
 }
 
 pub type EventBus = tokio::sync::broadcast::Sender<GlobalCtxEvent>;
@@ -230,6 +235,8 @@ pub struct GlobalCtx {
 
     feature_flags: AtomicCell<PeerFeatureFlag>,
 
+    temp_need_p2p_boost: AtomicBool,
+
     token_bucket_manager: TokenBucketManager,
 
     stats_manager: Arc<StatsManager>,
@@ -342,6 +349,8 @@ impl GlobalCtx {
             base_feature_flags: AtomicCell::new(base_feature_flags),
 
             feature_flags: AtomicCell::new(feature_flags),
+
+            temp_need_p2p_boost: AtomicBool::new(false),
 
             token_bucket_manager: TokenBucketManager::new(),
 
@@ -534,10 +543,11 @@ impl GlobalCtx {
 
     pub fn set_flags(&self, flags: Flags) {
         self.config.set_flags(flags.clone());
-        self.feature_flags.store(Self::derive_feature_flags(
-            &flags,
-            self.base_feature_flags.load(),
-        ));
+        let mut derived = Self::derive_feature_flags(&flags, self.base_feature_flags.load());
+        if !flags.disable_p2p && self.temp_need_p2p_boost.load(Ordering::Acquire) {
+            derived.need_p2p = true;
+        }
+        self.feature_flags.store(derived);
         self.flags.store(Arc::new(flags));
     }
 
@@ -610,11 +620,32 @@ impl GlobalCtx {
     pub fn set_base_advertised_feature_flags(&self, feature_flags: PeerFeatureFlag) {
         self.base_feature_flags.store(feature_flags);
         let flags = self.flags.load();
-        self.feature_flags
-            .store(Self::apply_disable_relay_data_flag(
-                flags.as_ref(),
-                feature_flags,
-            ));
+        let mut effective = Self::apply_disable_relay_data_flag(flags.as_ref(), feature_flags);
+        if !flags.disable_p2p && self.temp_need_p2p_boost.load(Ordering::Acquire) {
+            effective.need_p2p = true;
+        }
+        self.feature_flags.store(effective);
+    }
+
+    /// my_Remote Patch 11b: temporarily advertise `need_p2p = true` over OSPF control plane
+    /// without mutating persisted config `Flags`, so legacy/unpatched lazy_p2p peers behind
+    /// asymmetric NATs wake up even across foreign bootstrap nodes that drop private data packets.
+    pub fn set_temp_need_p2p_boost(&self, enabled: bool) -> bool {
+        let prev_boost = self.temp_need_p2p_boost.swap(enabled, Ordering::AcqRel);
+        let flags = self.flags.load();
+        let mut ff = self.feature_flags.load();
+        let prev_effective = ff.need_p2p;
+        ff.need_p2p = flags.need_p2p || (!flags.disable_p2p && enabled);
+        self.feature_flags.store(ff);
+        let effective_changed = prev_effective != ff.need_p2p;
+        if effective_changed && self.event_bus.receiver_count() > 0 {
+            self.issue_event(GlobalCtxEvent::FeatureFlagsChanged);
+        }
+        prev_boost != enabled && effective_changed
+    }
+
+    pub fn is_temp_need_p2p_boost_active(&self) -> bool {
+        self.temp_need_p2p_boost.load(Ordering::Acquire)
     }
 
     /// Set the avoid-relay preference that is independent of disable_relay_data.
@@ -886,6 +917,46 @@ pub mod tests {
         assert!(feature_flags.avoid_relay_data);
         assert!(feature_flags.is_public_server);
         assert!(!feature_flags.ipv6_public_addr_provider);
+    }
+
+    #[tokio::test]
+    async fn temp_need_p2p_boost_preserves_config_flags_and_emits_event() {
+        let config = TomlConfigLoader::default();
+        let global_ctx = GlobalCtx::new(config);
+        let mut rx = global_ctx.subscribe();
+
+        assert!(!global_ctx.get_flags().need_p2p);
+        assert!(!global_ctx.get_feature_flags().need_p2p);
+
+        assert!(global_ctx.set_temp_need_p2p_boost(true));
+        assert!(!global_ctx.get_flags().need_p2p);
+        assert!(global_ctx.get_feature_flags().need_p2p);
+        assert_eq!(rx.try_recv().unwrap(), GlobalCtxEvent::FeatureFlagsChanged);
+
+        // Repeated true is a no-op with no duplicate event.
+        assert!(!global_ctx.set_temp_need_p2p_boost(true));
+        assert!(rx.try_recv().is_err());
+
+        // Re-applying flags with disable_p2p=false keeps temporary boost active.
+        let mut flags = global_ctx.get_flags();
+        flags.lazy_p2p = true;
+        global_ctx.set_flags(flags);
+        assert!(global_ctx.get_feature_flags().need_p2p);
+
+        // disable_p2p=true suppresses temporary boost.
+        let mut flags = global_ctx.get_flags();
+        flags.disable_p2p = true;
+        global_ctx.set_flags(flags);
+        assert!(!global_ctx.get_feature_flags().need_p2p);
+
+        // Re-enabling p2p restores boost, then turning boost off clears it & emits event.
+        let mut flags = global_ctx.get_flags();
+        flags.disable_p2p = false;
+        global_ctx.set_flags(flags);
+        assert!(global_ctx.get_feature_flags().need_p2p);
+        assert!(global_ctx.set_temp_need_p2p_boost(false));
+        assert!(!global_ctx.get_feature_flags().need_p2p);
+        assert_eq!(rx.try_recv().unwrap(), GlobalCtxEvent::FeatureFlagsChanged);
     }
 
     #[tokio::test]

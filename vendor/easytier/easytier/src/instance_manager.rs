@@ -499,6 +499,10 @@ fn handle_event(
                     GlobalCtxEvent::CredentialChanged => {
                         event!(info, "[{}] credential changed", instance_id);
                     }
+
+                    GlobalCtxEvent::FeatureFlagsChanged => {
+                        event!(debug, "[{}] feature flags changed", instance_id);
+                    }
                 }
             } else {
                 events = events.resubscribe();

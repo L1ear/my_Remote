@@ -645,7 +645,9 @@ impl DirectConnectorManagerData {
             }
 
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(backoff.next_backoff())).await;
+                backoff
+                    .sleep_for_next_backoff_or_retry(&self.peer_manager.p2p_retry_notify())
+                    .await;
             }
             attempt += 1;
 
@@ -783,8 +785,9 @@ impl DirectConnectorManager {
             .rpc_server()
             .registry()
             .register(
-                DirectConnectorRpcServer::new(DirectConnectorManagerRpcServer::new(
+                DirectConnectorRpcServer::new(DirectConnectorManagerRpcServer::new_with_peer_mgr(
                     self.global_ctx.clone(),
+                    Arc::downgrade(&self.data.peer_manager),
                 )),
                 &self.data.global_ctx.get_network_name(),
             );

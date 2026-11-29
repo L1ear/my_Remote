@@ -176,6 +176,10 @@ pub struct PeerManager {
     reserved_my_peer_id_map: DashMap<String, PeerId>,
     recent_have_traffic: Arc<DashMap<PeerId, Instant>>,
     p2p_demand_notify: Arc<ExternalTaskSignal>,
+    p2p_retry_notify: Arc<ExternalTaskSignal>,
+    last_p2p_retry_notify: Arc<DashMap<PeerId, Instant>>,
+    outbound_p2p_boost: Arc<DashMap<PeerId, (Instant, Instant)>>,
+    p2p_boost_notify: Arc<tokio::sync::Notify>,
 
     allow_loopback_tunnel: AtomicBool,
 
@@ -200,6 +204,58 @@ impl PeerManager {
     // Keep lazy-p2p demand alive across the 5s task rescan interval and a full on-demand
     // connect attempt, without retaining extra per-task state in the hot path.
     const RECENT_HAVE_TRAFFIC_TTL: Duration = Duration::from_secs(30);
+    // my_Remote Patch 11:
+    // - Wait 450ms for zero-broadcast 1-to-1 DirectConnectorRpc::get_ip_list wakeup before
+    //   falling back to a short-window OSPF `need_p2p = true` broadcast for legacy peers.
+    // - Cap temporary OSPF `need_p2p` boost at 12s (and clear immediately once direct tunnel connects).
+    // - Throttle retry-backoff wakeup signals to once per 3s per peer to avoid punch storms.
+    const P2P_BOOST_DELAY: Duration = Duration::from_millis(450);
+    const P2P_BOOST_TTL: Duration = Duration::from_secs(12);
+    const P2P_RETRY_NOTIFY_COOLDOWN: Duration = Duration::from_secs(3);
+
+    fn reconcile_p2p_boost_windows<F>(
+        outbound_p2p_boost: &DashMap<PeerId, (Instant, Instant)>,
+        now: Instant,
+        mut has_directly_connected_conn: F,
+    ) -> (bool, Option<Instant>)
+    where
+        F: FnMut(PeerId) -> bool,
+    {
+        let mut to_remove = Vec::new();
+        let mut should_boost = false;
+        let mut next_deadline: Option<Instant> = None;
+
+        for entry in outbound_p2p_boost.iter() {
+            let peer_id = *entry.key();
+            let (first_seen, expires_at) = *entry.value();
+            if now >= expires_at || has_directly_connected_conn(peer_id) {
+                to_remove.push(peer_id);
+                continue;
+            }
+            let boost_start = first_seen + Self::P2P_BOOST_DELAY;
+            if now >= boost_start {
+                should_boost = true;
+                next_deadline = Some(match next_deadline {
+                    Some(prev) => prev.min(expires_at),
+                    None => expires_at,
+                });
+            } else {
+                next_deadline = Some(match next_deadline {
+                    Some(prev) => prev.min(boost_start),
+                    None => boost_start,
+                });
+            }
+        }
+
+        if !to_remove.is_empty() {
+            for peer_id in to_remove {
+                outbound_p2p_boost.remove(&peer_id);
+            }
+            shrink_dashmap(outbound_p2p_boost, None);
+        }
+
+        (should_boost, next_deadline)
+    }
 
     fn should_mark_recent_traffic_for_fanout(total_dst_peers: usize) -> bool {
         total_dst_peers <= 1
@@ -436,6 +492,10 @@ impl PeerManager {
             reserved_my_peer_id_map: DashMap::new(),
             recent_have_traffic: Arc::new(DashMap::new()),
             p2p_demand_notify: Arc::new(ExternalTaskSignal::new()),
+            p2p_retry_notify: Arc::new(ExternalTaskSignal::new()),
+            last_p2p_retry_notify: Arc::new(DashMap::new()),
+            outbound_p2p_boost: Arc::new(DashMap::new()),
+            p2p_boost_notify: Arc::new(tokio::sync::Notify::new()),
 
             allow_loopback_tunnel: AtomicBool::new(true),
 
@@ -453,27 +513,72 @@ impl PeerManager {
     }
 
     pub fn mark_recent_traffic(&self, dst_peer_id: PeerId) {
-        if dst_peer_id == self.my_peer_id {
+        self.mark_recent_traffic_inner(dst_peer_id, true);
+    }
+
+    /// my_Remote Patch 11a: wake local lazy_p2p connectors on incoming control-plane RPC
+    /// (e.g. DirectConnectorRpc::get_ip_list / UdpHolePunchRpc::select_punch_listener)
+    /// without broadcasting OSPF `need_p2p = true`.
+    pub fn mark_recent_traffic_incoming(&self, src_peer_id: PeerId) {
+        self.mark_recent_traffic_inner(src_peer_id, false);
+    }
+
+    fn mark_recent_traffic_inner(&self, peer_id: PeerId, arm_ospf_boost: bool) {
+        if peer_id == self.my_peer_id {
             return;
         }
 
         let flags = self.global_ctx.flags_arc();
-        if flags.disable_p2p || !flags.lazy_p2p || self.has_directly_connected_conn(dst_peer_id) {
+        if flags.disable_p2p || !flags.lazy_p2p || self.has_directly_connected_conn(peer_id) {
             return;
         }
 
         let now = Instant::now();
-        if let Some(mut last_seen) = self.recent_have_traffic.get_mut(&dst_peer_id) {
-            let should_notify =
+        let should_notify_demand = if let Some(mut last_seen) = self.recent_have_traffic.get_mut(&peer_id) {
+            let expired =
                 now.saturating_duration_since(*last_seen) > Self::RECENT_HAVE_TRAFFIC_TTL;
             *last_seen = now;
-            if !should_notify {
-                return;
-            }
+            expired
         } else {
-            self.recent_have_traffic.insert(dst_peer_id, now);
+            self.recent_have_traffic.insert(peer_id, now);
+            true
+        };
+        if should_notify_demand {
+            self.p2p_demand_notify.notify();
         }
-        self.p2p_demand_notify.notify();
+
+        // my_Remote Patch 11c: break long failure backoffs (4s..60s) on fresh demand,
+        // rate-limited per peer so packet bursts never cause punch storms.
+        let should_notify_retry = match self.last_p2p_retry_notify.get_mut(&peer_id) {
+            Some(mut last) => {
+                if now.saturating_duration_since(*last) >= Self::P2P_RETRY_NOTIFY_COOLDOWN {
+                    *last = now;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                self.last_p2p_retry_notify.insert(peer_id, now);
+                true
+            }
+        };
+        if should_notify_retry {
+            self.p2p_retry_notify.notify();
+        }
+
+        // my_Remote Patch 11b: arm delayed short-window OSPF `need_p2p` boost for outbound traffic.
+        if arm_ospf_boost {
+            let should_insert = match self.outbound_p2p_boost.get(&peer_id) {
+                Some(entry) => now >= entry.value().1,
+                None => true,
+            };
+            if should_insert {
+                self.outbound_p2p_boost
+                    .insert(peer_id, (now, now + Self::P2P_BOOST_TTL));
+                self.p2p_boost_notify.notify_one();
+            }
+        }
     }
 
     pub fn has_recent_traffic(&self, peer_id: PeerId, now: Instant) -> bool {
@@ -491,10 +596,18 @@ impl PeerManager {
 
     pub fn clear_recent_traffic(&self, peer_id: PeerId) {
         self.recent_have_traffic.remove(&peer_id);
+        self.last_p2p_retry_notify.remove(&peer_id);
+        if self.outbound_p2p_boost.remove(&peer_id).is_some() {
+            self.p2p_boost_notify.notify_one();
+        }
     }
 
     pub fn p2p_demand_notify(&self) -> Arc<ExternalTaskSignal> {
         self.p2p_demand_notify.clone()
+    }
+
+    pub fn p2p_retry_notify(&self) -> Arc<ExternalTaskSignal> {
+        self.p2p_retry_notify.clone()
     }
 
     fn gc_recent_traffic(&self) {
@@ -1848,22 +1961,103 @@ impl PeerManager {
 
     async fn run_recent_traffic_gc_routine(&self) {
         let recent_have_traffic = self.recent_have_traffic.clone();
+        let last_p2p_retry_notify = self.last_p2p_retry_notify.clone();
         let peers = self.peers.clone();
         let foreign_network_client = self.foreign_network_client.clone();
         self.tasks.lock().await.spawn(async move {
             loop {
+                let now = Instant::now();
+                let is_direct = |peer_id: PeerId| {
+                    if let Some(peer) = peers.get_peer_by_id(peer_id) {
+                        peer.has_directly_connected_conn()
+                    } else {
+                        foreign_network_client.get_peer_map().has_peer(peer_id)
+                    }
+                };
                 PeerManager::gc_recent_traffic_entries(
                     recent_have_traffic.as_ref(),
-                    Instant::now(),
-                    |peer_id| {
-                        if let Some(peer) = peers.get_peer_by_id(peer_id) {
-                            peer.has_directly_connected_conn()
-                        } else {
-                            foreign_network_client.get_peer_map().has_peer(peer_id)
-                        }
-                    },
+                    now,
+                    is_direct,
+                );
+                PeerManager::gc_recent_traffic_entries(
+                    last_p2p_retry_notify.as_ref(),
+                    now,
+                    is_direct,
                 );
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+    }
+
+    /// my_Remote Patch 11b: event-driven short-window OSPF `need_p2p` boost monitor.
+    /// Zero wakeups when idle; arms after `P2P_BOOST_DELAY` (450ms) if targeted RPC wakeup
+    /// hasn't already established a direct tunnel, and drops immediately on `PeerConnAdded` or `P2P_BOOST_TTL`.
+    async fn run_p2p_boost_routine(&self) {
+        let outbound_p2p_boost = self.outbound_p2p_boost.clone();
+        let p2p_boost_notify = self.p2p_boost_notify.clone();
+        let global_ctx = self.global_ctx.clone();
+        let peers = self.peers.clone();
+        let foreign_network_client = self.foreign_network_client.clone();
+        let mut event_receiver = self.global_ctx.subscribe();
+        self.tasks.lock().await.spawn(async move {
+            loop {
+                let flags = global_ctx.flags_arc();
+                let (should_boost, next_deadline) = if flags.disable_p2p || !flags.lazy_p2p {
+                    if !outbound_p2p_boost.is_empty() {
+                        outbound_p2p_boost.clear();
+                        shrink_dashmap(outbound_p2p_boost.as_ref(), None);
+                    }
+                    (false, None)
+                } else {
+                    PeerManager::reconcile_p2p_boost_windows(
+                        outbound_p2p_boost.as_ref(),
+                        Instant::now(),
+                        |peer_id| {
+                            if let Some(peer) = peers.get_peer_by_id(peer_id) {
+                                peer.has_directly_connected_conn()
+                            } else {
+                                foreign_network_client.get_peer_map().has_peer(peer_id)
+                            }
+                        },
+                    )
+                };
+
+                if global_ctx.set_temp_need_p2p_boost(should_boost) {
+                    tracing::info!(
+                        should_boost,
+                        pending_targets = outbound_p2p_boost.len(),
+                        "lazy_p2p temporary OSPF need_p2p boost toggled"
+                    );
+                }
+
+                if let Some(deadline) = next_deadline {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                        _ = p2p_boost_notify.notified() => {}
+                        ev = event_receiver.recv() => {
+                            match ev {
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    event_receiver = global_ctx.subscribe();
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        _ = p2p_boost_notify.notified() => {}
+                        ev = event_receiver.recv() => {
+                            match ev {
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    event_receiver = global_ctx.subscribe();
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                }
             }
         });
     }
@@ -1925,6 +2119,7 @@ impl PeerManager {
         self.run_clean_peer_without_conn_routine().await;
         self.run_relay_session_gc_routine().await;
         self.run_recent_traffic_gc_routine().await;
+        self.run_p2p_boost_routine().await;
         self.run_peer_session_gc_routine().await;
         self.run_traffic_metrics_gc_routine().await;
 
@@ -2330,6 +2525,97 @@ mod tests {
         assert!(
             !peer_mgr_a.has_recent_traffic(peer_b_id, Instant::now()),
             "directly connected peers should not be tracked as lazy-p2p demand"
+        );
+    }
+
+    #[test]
+    fn reconcile_p2p_boost_windows_delays_arms_and_clears_cleanly() {
+        let map = dashmap::DashMap::new();
+        let t0 = Instant::now();
+        let peer_a = 10;
+        let peer_b = 20;
+        map.insert(peer_a, (t0, t0 + PeerManager::P2P_BOOST_TTL));
+
+        // Before 450ms delay: boost must NOT arm yet (gives zero-broadcast RPC fast path room).
+        let (should_boost, next_deadline) =
+            PeerManager::reconcile_p2p_boost_windows(&map, t0 + Duration::from_millis(100), |_| {
+                false
+            });
+        assert!(!should_boost);
+        assert_eq!(next_deadline, Some(t0 + PeerManager::P2P_BOOST_DELAY));
+
+        // After 450ms delay: boost arms until TTL.
+        let (should_boost, next_deadline) =
+            PeerManager::reconcile_p2p_boost_windows(&map, t0 + PeerManager::P2P_BOOST_DELAY, |_| {
+                false
+            });
+        assert!(should_boost);
+        assert_eq!(next_deadline, Some(t0 + PeerManager::P2P_BOOST_TTL));
+
+        // Direct connection established: immediately pruned, boost turns off.
+        let (should_boost, next_deadline) = PeerManager::reconcile_p2p_boost_windows(
+            &map,
+            t0 + Duration::from_secs(1),
+            |p| p == peer_a,
+        );
+        assert!(!should_boost);
+        assert_eq!(next_deadline, None);
+        assert!(map.is_empty());
+
+        // TTL expiry: pruned, boost turns off.
+        map.insert(peer_b, (t0, t0 + PeerManager::P2P_BOOST_TTL));
+        let (should_boost, next_deadline) = PeerManager::reconcile_p2p_boost_windows(
+            &map,
+            t0 + PeerManager::P2P_BOOST_TTL,
+            |_| false,
+        );
+        assert!(!should_boost);
+        assert_eq!(next_deadline, None);
+        assert!(map.is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_connector_get_ip_list_rpc_wakes_lazy_p2p_receiver_without_ospf_boost() {
+        use crate::connector::direct::DirectConnectorManager;
+        use crate::proto::peer_rpc::{DirectConnectorRpcClientFactory, GetIpListRequest};
+        use crate::proto::rpc_types::controller::BaseController;
+
+        let peer_a = create_lazy_peer_manager().await;
+        let relay_b = create_mock_peer_manager_with_mock_stun(NatType::OpenInternet).await;
+        let peer_c = create_lazy_peer_manager().await;
+
+        connect_peer_manager(peer_a.clone(), relay_b.clone()).await;
+        connect_peer_manager(relay_b.clone(), peer_c.clone()).await;
+        wait_route_appear(peer_a.clone(), peer_c.clone()).await.unwrap();
+
+        let mut direct_c = DirectConnectorManager::new(peer_c.get_global_ctx(), peer_c.clone());
+        direct_c.run_as_server();
+
+        let signal_c = peer_c.p2p_demand_notify();
+        let ver_before = signal_c.version();
+        assert!(!peer_c.has_recent_traffic(peer_a.my_peer_id(), Instant::now()));
+
+        let rpc_stub = peer_a
+            .get_peer_rpc_mgr()
+            .rpc_client()
+            .scoped_client::<DirectConnectorRpcClientFactory<BaseController>>(
+                peer_a.my_peer_id(),
+                peer_c.my_peer_id(),
+                peer_a.get_global_ctx().get_network_name(),
+            );
+        let _ip_list = rpc_stub
+            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .await
+            .unwrap();
+
+        assert!(
+            peer_c.has_recent_traffic(peer_a.my_peer_id(), Instant::now()),
+            "DirectConnectorRpc::get_ip_list should wake lazy_p2p receiver for caller peer"
+        );
+        assert!(signal_c.version() > ver_before);
+        assert!(
+            peer_c.outbound_p2p_boost.is_empty(),
+            "passive incoming RPC wakeup should not broadcast OSPF need_p2p"
         );
     }
 

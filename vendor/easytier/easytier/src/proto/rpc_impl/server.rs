@@ -193,6 +193,9 @@ impl Server {
         let raw_req = Bytes::from(rpc_request.request);
         ctrl.set_raw_input(raw_req.clone());
         ctrl.set_tunnel_info(tunnel_info);
+        // my_Remote Patch 11a: expose RPC caller peer_id to handlers so lazy_p2p
+        // receivers can wake 1-to-1 hole punching on control-plane RPC arrival.
+        ctrl.set_from_peer_id(Some(packet.from_peer));
         let ret = timeout(
             timeout_duration,
             reg.call_method(packet.descriptor.unwrap(), ctrl.clone(), raw_req),

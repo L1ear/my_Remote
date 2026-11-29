@@ -20,7 +20,7 @@ use my_remote_net::bootstrap_pool::BootstrapNodeStatus;
 #[cfg(feature = "embedded-easytier")]
 use my_remote_net::mesh::{render_hardened_easytier_toml, MeshLaunchOptions, MeshRuntimeSnapshot};
 use my_remote_net::nic_filter::enumerate_nics;
-use my_remote_net::quic_transport::QuicViewerClient;
+use my_remote_net::quic_transport::{QuicConnection, QuicViewerClient};
 use my_remote_net::run_network_doctor;
 use my_remote_proto::*;
 use std::collections::HashMap;
@@ -761,6 +761,30 @@ impl EngineRuntime {
         self.reconcile_host_service().await;
     }
 
+    fn is_connecting(&self) -> bool {
+        matches!(
+            self.state.lock().unwrap().session_status,
+            SessionStatus::Connecting { .. }
+        )
+    }
+
+    /// 连接建立期间以 200ms 轻量刷新对端链路模式，确保 P2P 打洞成功瞬间触发 QUIC 快速竞速重探
+    async fn refresh_peer_modes_fast(&mut self) {
+        if win_service::query_service_state().is_active() {
+            self.apply_windows_service_live_status();
+            return;
+        }
+        #[cfg(feature = "embedded-easytier")]
+        if let Some(slot) = &self.embedded_mesh {
+            let mesh = slot.mesh.clone();
+            let lazy_p2p = slot.lazy_p2p;
+            let temporary_for_session = slot.temporary_for_session;
+            if let Ok(snap) = mesh.snapshot().await {
+                self.apply_mesh_snapshot(snap, lazy_p2p, temporary_for_session);
+            }
+        }
+    }
+
     fn apply_windows_service_live_status(&mut self) {
         let live = ServiceLiveStatus::load_fresh(12);
         let worker = WorkerLiveStatus::load_fresh(12);
@@ -1178,13 +1202,8 @@ impl EngineRuntime {
         }
 
         // 抢跑预打洞：立即向目标虚拟 IP 丢弃端口 (UDP/9) 发 1 字节探测包，
-        // 在 lazy_p2p 模式下以 0ms 延迟瞬间唤醒两端 EasyTier 并发触发 P2P 打洞！
-        let wake_target = SocketAddr::new(parsed_ip, 9);
-        tokio::spawn(async move {
-            if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-                let _ = sock.send_to(&[0u8], wake_target).await;
-            }
-        });
+        // 在 lazy_p2p 模式下以 0ms 延迟瞬间触发内核 Patch 11a（控制面精准单点唤醒）与 Patch 11b（短窗 OSPF 兜底）！
+        fire_udp_wake_probe(parsed_ip);
 
         let target_addr = SocketAddr::new(parsed_ip, self.config.desktop_port);
         let auth_token = derive_mesh_auth_token(
@@ -1320,6 +1339,132 @@ enum SessionEnd {
     NeedPassword { wrong: bool },
 }
 
+fn is_direct_link_mode(mode: Option<&LinkMode>) -> bool {
+    matches!(mode, Some(LinkMode::P2pDirect | LinkMode::LanDirect))
+}
+
+fn fire_udp_wake_probe(target_ip: IpAddr) {
+    let wake_target = SocketAddr::new(target_ip, 9);
+    tokio::spawn(async move {
+        if let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+            let _ = sock.send_to(&[0u8], wake_target).await;
+        }
+    });
+}
+
+/// Happy Eyeballs 风格 QUIC 竞速握手：
+/// - 0ms 立即发起主握手（局域网 / 已直连 / 可用中继 1-RTT 秒连）；
+/// - 若目标尚未 P2P 直连，一旦检测到链路升级为 `P2pDirect`（或经过 650ms 典型打洞收敛窗），
+///   立即并行补发新 QUIC Initial 竞速，消除 `quinn` 指数 PTO 退避带来的 1~2.4 秒空等。
+async fn connect_quic_attempt_with_reprobe<F>(
+    client: &Arc<QuicViewerClient>,
+    target_ip: &str,
+    target_addr: SocketAddr,
+    attempt_timeout: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+    peer_modes: &Arc<Mutex<HashMap<String, LinkMode>>>,
+    set_stage: &F,
+) -> Result<Option<QuicConnection>>
+where
+    F: Fn(&str),
+{
+    let initial_direct = {
+        let map = peer_modes.lock().unwrap();
+        is_direct_link_mode(map.get(target_ip))
+    };
+
+    let mut probes: tokio::task::JoinSet<Result<QuicConnection>> = tokio::task::JoinSet::new();
+    let spawn_probe = |set: &mut tokio::task::JoinSet<Result<QuicConnection>>| {
+        let c = client.clone();
+        set.spawn(async move { c.connect(target_addr).await });
+    };
+
+    spawn_probe(&mut probes);
+
+    let deadline = tokio::time::Instant::now() + attempt_timeout;
+    let early_reprobe_at =
+        (!initial_direct).then(|| tokio::time::Instant::now() + Duration::from_millis(650));
+    let mut early_reprobe_fired = initial_direct;
+    let mut direct_reprobe_fired = initial_direct;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    let mut mode_poll = tokio::time::interval(Duration::from_millis(120));
+    mode_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if *cancel_rx.borrow() {
+            return Ok(None);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(last_err.unwrap_or_else(|| {
+                anyhow!(
+                    "连接 {} 超时（请确认对端已打开 my_Remote 并开启「允许被控」）",
+                    target_addr
+                )
+            }));
+        }
+
+        tokio::select! {
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Ok(None);
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(last_err.unwrap_or_else(|| {
+                    anyhow!(
+                        "连接 {} 超时（请确认对端已打开 my_Remote 并开启「允许被控」）",
+                        target_addr
+                    )
+                }));
+            }
+            _ = async {
+                match early_reprobe_at {
+                    Some(t) if !early_reprobe_fired => tokio::time::sleep_until(t).await,
+                    _ => std::future::pending::<()>().await,
+                }
+            } => {
+                early_reprobe_fired = true;
+                spawn_probe(&mut probes);
+            }
+            _ = mode_poll.tick(), if !direct_reprobe_fired => {
+                let now_direct = {
+                    let map = peer_modes.lock().unwrap();
+                    is_direct_link_mode(map.get(target_ip))
+                };
+                if now_direct {
+                    direct_reprobe_fired = true;
+                    early_reprobe_fired = true;
+                    set_stage("P2P 直连已建立，正在快速握手加密通道...");
+                    spawn_probe(&mut probes);
+                }
+            }
+            joined = probes.join_next() => {
+                match joined {
+                    Some(Ok(Ok(conn))) => {
+                        return Ok(Some(conn));
+                    }
+                    Some(Ok(Err(e))) => {
+                        last_err = Some(e);
+                        if probes.is_empty() {
+                            return Err(last_err.unwrap());
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        last_err = Some(anyhow!("连接任务异常终止: {join_err}"));
+                        if probes.is_empty() {
+                            return Err(last_err.unwrap());
+                        }
+                    }
+                    None => {
+                        return Err(last_err.unwrap_or_else(|| anyhow!("无法连接到 {}", target_addr)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_viewer_session_task(
     target_name: String,
@@ -1347,10 +1492,18 @@ async fn run_viewer_session_task(
         (wake)(GuiWake::StateChanged);
     };
 
-    set_stage("正在触发按需 P2P 打洞并建立加密连接...");
-    let client = QuicViewerClient::new()?;
+    let initially_direct = {
+        let map = peer_modes.lock().unwrap();
+        is_direct_link_mode(map.get(&target_ip))
+    };
+    if initially_direct {
+        set_stage("P2P 直连已就绪，正在建立加密会话...");
+    } else {
+        set_stage("正在通过控制面唤醒对端并建立 P2P 直连...");
+    }
+    let client = Arc::new(QuicViewerClient::new()?);
 
-    // 最多 3 次自动重试，覆盖按需拉起 Wintun 路由或目标刚上线时的短暂暖机
+    // 最多 3 次自动重试，覆盖按需拉起 Wintun 路由、跨 NAT 唤醒打洞或目标刚上线时的短暂暖机
     let mut last_err = None;
     let mut connected_conn = None;
     for attempt in 1..=3 {
@@ -1358,27 +1511,38 @@ async fn run_viewer_session_task(
             return Ok(SessionEnd::ClosedByUser);
         }
         if attempt > 1 {
-            set_stage(&format!(
-                "等待对端响应与 P2P 通道收敛（第 {attempt}/3 次重试）..."
-            ));
+            let now_direct = {
+                let map = peer_modes.lock().unwrap();
+                is_direct_link_mode(map.get(&target_ip))
+            };
+            if !now_direct {
+                fire_udp_wake_probe(target_addr.ip());
+                set_stage(&format!(
+                    "等待对端响应与 P2P 打洞收敛（第 {attempt}/3 次重试）..."
+                ));
+            } else {
+                set_stage(&format!(
+                    "P2P 直连已就绪，正在重连被控端（第 {attempt}/3 次重试）..."
+                ));
+            }
         }
-        let connect_fut = timeout(Duration::from_secs(7), client.connect(target_addr));
-        tokio::select! {
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    return Ok(SessionEnd::ClosedByUser);
-                }
+        match connect_quic_attempt_with_reprobe(
+            &client,
+            &target_ip,
+            target_addr,
+            Duration::from_secs(7),
+            &mut cancel_rx,
+            &peer_modes,
+            &set_stage,
+        )
+        .await
+        {
+            Ok(Some(c)) => {
+                connected_conn = Some(c);
+                break;
             }
-            res = connect_fut => {
-                match res {
-                    Ok(Ok(c)) => {
-                        connected_conn = Some(c);
-                        break;
-                    }
-                    Ok(Err(e)) => last_err = Some(e),
-                    Err(_) => last_err = Some(anyhow!("连接 {} 超时（请确认对端已打开 my_Remote 并开启「允许被控」）", target_addr)),
-                }
-            }
+            Ok(None) => return Ok(SessionEnd::ClosedByUser),
+            Err(e) => last_err = Some(e),
         }
         if attempt < 3 {
             tokio::select! {
@@ -1387,7 +1551,7 @@ async fn run_viewer_session_task(
                         return Ok(SessionEnd::ClosedByUser);
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
             }
         }
     }
@@ -1974,11 +2138,17 @@ async fn engine_loop(
 
     let mut ticker = tokio::time::interval(Duration::from_millis(1500));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut fast_connect_ticker = tokio::time::interval(Duration::from_millis(200));
+    fast_connect_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let connecting_now = rt.is_connecting();
         tokio::select! {
             _ = ticker.tick() => {
                 rt.reconcile_background_services().await;
+            }
+            _ = fast_connect_ticker.tick(), if connecting_now => {
+                rt.refresh_peer_modes_fast().await;
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {

@@ -244,9 +244,10 @@ impl TcpHolePunchConnectorData {
 
     async fn punch_as_initiator(self: Arc<Self>, dst_peer_id: PeerId) -> Result<(), Error> {
         let mut backoff = BackOff::new(vec![1000, 1000, 4000, 8000]);
+        let retry_signal = self.peer_mgr.p2p_retry_notify();
 
         loop {
-            backoff.sleep_for_next_backoff().await;
+            backoff.sleep_for_next_backoff_or_retry(&retry_signal).await;
             if self.do_punch_as_initiator(dst_peer_id).await.is_ok() {
                 break;
             }
