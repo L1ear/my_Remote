@@ -102,12 +102,12 @@ jobs:
             asset: my-remote-win-x64.zip
             kind: windows
           - platform_key: macos-aarch64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             asset: my-remote-macos-arm64.tar.gz
             kind: macos
           - platform_key: macos-x86_64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             asset: my-remote-macos-x64.tar.gz
             kind: macos
@@ -138,12 +138,13 @@ jobs:
           print(f"Synced Cargo.toml workspace version -> {ver}")
           '
 
-      - name: Install protoc & system build deps (Linux)
+      - name: Install system build deps (Linux)
         if: matrix.kind == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             protobuf-compiler \
+            libprotobuf-dev \
             pkg-config \
             libx11-dev \
             libxfixes-dev \
@@ -152,12 +153,7 @@ jobs:
             libwayland-dev \
             libasound2-dev
 
-      - name: Install protoc (macOS)
-        if: matrix.kind == 'macos'
-        run: brew install protobuf
-
-      - name: Install protoc (Windows)
-        if: matrix.kind == 'windows'
+      - name: Install protoc (Windows / macOS / Linux)
         uses: arduino/setup-protoc@v3
 
       - name: Setup Rust stable & target
