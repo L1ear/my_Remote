@@ -359,7 +359,7 @@ impl HybridGuiController {
         self.hub_window.set_visible(true);
         self.hub_window.set_minimized(false);
         self.webview_hub.set_visible(true);
-        self.webview_hub.sync_bounds(&self.hub_window);
+        self.webview_hub.sync_window_metrics(&self.hub_window);
         self.hub_window.focus_window();
         self.webview_hub.focus();
         self.hub_focused = true;
@@ -1451,6 +1451,10 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
             Event::UserEvent(GuiWake::WebIpc) => {
                 app.process_web_ipc(target);
             }
+            #[cfg(windows)]
+            Event::UserEvent(GuiWake::SyncHubDpi) => {
+                app.webview_hub.sync_window_metrics(&app.hub_window);
+            }
             Event::UserEvent(GuiWake::StateChanged) => {
                 let snap = app.engine.snapshot();
                 if let Some(tray) = &app.tray_handle {
@@ -1596,6 +1600,10 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             }
                         }
                         WindowEvent::ScaleFactorChanged { .. } => {
+                            // Windows can deliver this before applying the new client size.
+                            #[cfg(windows)]
+                            wake_fn(GuiWake::SyncHubDpi);
+                            #[cfg(not(windows))]
                             app.webview_hub.sync_bounds(&app.hub_window);
                         }
                         WindowEvent::ThemeChanged(t) => {

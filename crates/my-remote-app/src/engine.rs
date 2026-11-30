@@ -33,6 +33,8 @@ pub enum GuiWake {
     StateChanged,
     VideoFrame,
     WebIpc,
+    #[cfg(windows)]
+    SyncHubDpi,
     ToggleFullscreen,
     CycleScaleMode,
     ToggleHotkeyCapture,
