@@ -13,11 +13,15 @@ pub mod linux_hw;
 use anyhow::Result;
 use rayon::prelude::*;
 
-/// 标准硬件视频编码器的分辨率上限（兼容全平台 NVENC / AMD AMF / Intel QSV / Apple VideoToolbox H.264 Level 5.2）
-/// 超过该分辨率（例如本机 5120×2880 5K 虚拟屏）时动态帧自动按整数/等比缩放至 <= 3840×2160 保 60 FPS，
-/// 停稳 150ms 后由 Build-to-Lossless 4:4:4 补回 100% 原生全分辨率像素。
-pub const MAX_H264_WIDTH: u32 = 3840;
-pub const MAX_H264_HEIGHT: u32 = 2160;
+/// 标准硬件视频编码器的分辨率上限（兼容全平台 NVENC / AMD AMF / Intel QSV / Apple VideoToolbox / Windows DXVA H.264 Level 5.2）
+/// Level 5.2 上限为 36,864 个宏块（9,437,184 像素，即 4096×2304 或 3840×2400），完整覆盖：
+/// - 13.6" / 15" MacBook Air Retina (`3420×2214`)
+/// - 14" / 16" MacBook Pro Retina (`3024×1964` / `3456×2234`)
+/// - 标准 16:9 4K (`3840×2160`) 与 16:10 4K+ (`3840×2400`)
+/// 仅当超过该上限（例如 5120×2880 5K 屏）时动态帧按 2× 盒式抗锯齿降至 2560×1440 保 60 FPS。
+pub const MAX_H264_WIDTH: u32 = 4096;
+pub const MAX_H264_HEIGHT: u32 = 2400;
+pub const MAX_H264_PIXELS: u64 = 4096 * 2304;
 
 /// 默认质量优先码控值（0..=100，88 在 AMD/NVENC/QSV/VideoToolbox 下对应约 QP 18~21，
 /// 动态滚动文字清晰不发虚，同时依托长 GOP 在静止背景上依然保持极低码率）
@@ -134,17 +138,25 @@ pub fn create_video_decoder() -> Result<Box<dyn VideoDecoder>> {
     }
 }
 
-/// 计算合法偶数 H.264 编码尺寸；若源屏超过 4K（如 5120×2880 5K），优先 2× 精确等比降至 2560×1440 保 60 FPS
+/// 计算合法偶数 H.264 编码尺寸；若源屏超过 Level 5.2 上限（如 5120×2880 5K），优先 2× 精确等比降至 2560×1440 保 60 FPS
 pub fn compute_encode_dimensions(src_w: u32, src_h: u32) -> (u32, u32) {
     let mut w = src_w.max(64);
     let mut h = src_h.max(64);
-    if w > MAX_H264_WIDTH || h > MAX_H264_HEIGHT {
-        if w / 2 <= MAX_H264_WIDTH && h / 2 <= MAX_H264_HEIGHT {
+    let exceeds = |cw: u32, ch: u32| {
+        cw > MAX_H264_WIDTH
+            || ch > MAX_H264_HEIGHT
+            || u64::from(cw) * u64::from(ch) > MAX_H264_PIXELS
+    };
+    if exceeds(w, h) {
+        if !exceeds(w / 2, h / 2) {
             w /= 2;
             h /= 2;
         } else {
-            let scale = (MAX_H264_WIDTH as f64 / w as f64)
+            let scale_dim = (MAX_H264_WIDTH as f64 / w as f64)
                 .min(MAX_H264_HEIGHT as f64 / h as f64);
+            let scale_area =
+                (MAX_H264_PIXELS as f64 / (w as f64 * h as f64)).sqrt();
+            let scale = scale_dim.min(scale_area);
             w = (w as f64 * scale).floor() as u32;
             h = (h as f64 * scale).floor() as u32;
         }
@@ -194,7 +206,8 @@ pub fn bgra_to_nv12(
 
     let (y_plane, uv_plane) = nv12_out.split_at_mut(y_len);
     let exact_1x = dw <= sw && dh <= sh && (sw - dw) <= 1 && (sh - dh) <= 1;
-    let exact_2x = sw >= dw * 2 && sh >= dh * 2 && (sw - dw * 2) <= 1 && (sh - dh * 2) <= 1;
+    // 兼容奇数折半后再做偶数对齐的情形（例如 2214 / 2 = 1107 -> 偶数 1106，此时 sh - dw*2 == 2）
+    let exact_2x = sw >= dw * 2 && sh >= dh * 2 && (sw - dw * 2) <= 3 && (sh - dh * 2) <= 3;
 
     // 每次并行处理 2 行 Y + 1 行交错 UV，彻底无锁且缓存友好
     y_plane
@@ -262,19 +275,38 @@ pub fn bgra_to_nv12(
                     uv_row[x0 + 1] = v;
                 }
             } else {
-                let sy0 = ((dy0 * sh) / dh).min(sh - 1);
-                let sy1 = ((dy1 * sh) / dh).min(sh - 1);
-                let s0 = &bgra[sy0 * src_stride..(sy0 + 1) * src_stride];
-                let s1 = &bgra[sy1 * src_stride..(sy1 + 1) * src_stride];
+                let sy0_a = ((dy0 * sh) / dh).min(sh - 1);
+                let sy0_b = (sy0_a + usize::from(sh > dh)).min(sh - 1);
+                let sy1_a = ((dy1 * sh) / dh).min(sh - 1);
+                let sy1_b = (sy1_a + usize::from(sh > dh)).min(sh - 1);
+                let s0_a = &bgra[sy0_a * src_stride..(sy0_a + 1) * src_stride];
+                let s0_b = &bgra[sy0_b * src_stride..(sy0_b + 1) * src_stride];
+                let s1_a = &bgra[sy1_a * src_stride..(sy1_a + 1) * src_stride];
+                let s1_b = &bgra[sy1_b * src_stride..(sy1_b + 1) * src_stride];
+                let step_x = if sw > dw { 4usize } else { 0usize };
+                let max_off = (sw - 1) * 4;
+                let sample2x2 = |ra: &[u8], rb: &[u8], ox: usize| -> (i32, i32, i32) {
+                    let ox2 = (ox + step_x).min(max_off);
+                    let b = ra[ox] as i32 + ra[ox2] as i32 + rb[ox] as i32 + rb[ox2] as i32;
+                    let g = ra[ox + 1] as i32
+                        + ra[ox2 + 1] as i32
+                        + rb[ox + 1] as i32
+                        + rb[ox2 + 1] as i32;
+                    let r = ra[ox + 2] as i32
+                        + ra[ox2 + 2] as i32
+                        + rb[ox + 2] as i32
+                        + rb[ox2 + 2] as i32;
+                    ((r + 2) >> 2, (g + 2) >> 2, (b + 2) >> 2)
+                };
                 for bx in 0..(dw / 2) {
                     let x0 = bx * 2;
                     let sx0 = ((x0 * sw) / dw).min(sw - 1) * 4;
                     let sx1 = (((x0 + 1) * sw) / dw).min(sw - 1) * 4;
 
-                    let (b00, g00, r00) = (s0[sx0] as i32, s0[sx0 + 1] as i32, s0[sx0 + 2] as i32);
-                    let (b01, g01, r01) = (s0[sx1] as i32, s0[sx1 + 1] as i32, s0[sx1 + 2] as i32);
-                    let (b10, g10, r10) = (s1[sx0] as i32, s1[sx0 + 1] as i32, s1[sx0 + 2] as i32);
-                    let (b11, g11, r11) = (s1[sx1] as i32, s1[sx1 + 1] as i32, s1[sx1 + 2] as i32);
+                    let (r00, g00, b00) = sample2x2(s0_a, s0_b, sx0);
+                    let (r01, g01, b01) = sample2x2(s0_a, s0_b, sx1);
+                    let (r10, g10, b10) = sample2x2(s1_a, s1_b, sx0);
+                    let (r11, g11, b11) = sample2x2(s1_a, s1_b, sx1);
 
                     y_row0[x0] = rgb_to_y709(r00, g00, b00);
                     y_row0[x0 + 1] = rgb_to_y709(r01, g01, b01);
@@ -377,7 +409,10 @@ mod tests {
     #[test]
     fn encode_dimensions_cap_5k_cleanly_to_2k() {
         assert_eq!(compute_encode_dimensions(2560, 1440), (2560, 1440));
+        assert_eq!(compute_encode_dimensions(3420, 2214), (3420, 2214));
+        assert_eq!(compute_encode_dimensions(3456, 2234), (3456, 2234));
         assert_eq!(compute_encode_dimensions(3840, 2160), (3840, 2160));
+        assert_eq!(compute_encode_dimensions(3840, 2400), (3840, 2400));
         assert_eq!(compute_encode_dimensions(5120, 2880), (2560, 1440));
         assert_eq!(compute_encode_dimensions(1365, 767), (1364, 766));
     }

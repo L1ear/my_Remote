@@ -773,11 +773,16 @@ fn apply_remote_cursor(
                 .pointer_px
                 .map(|(px, py)| pos2(px as f32 / ppp, py as f32 / ppp))
                 .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
+            let default_scale = if info.host_os == PlatformOs::MacOs && info.desktop_size.0 >= 2560 {
+                2.0
+            } else {
+                1.0
+            };
             let host_scale = info
                 .display_state
                 .as_ref()
                 .map(|d| (d.current_scale_percent as f32 / 100.0).clamp(1.0, 3.0))
-                .unwrap_or(1.0);
+                .unwrap_or(default_scale);
             if let (Some((_, tex)), Some(pt), Some(([sw, sh], [hx, hy]))) = (
                 &ui_state.custom_cursor_tex,
                 pointer_pt,

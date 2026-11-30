@@ -3937,6 +3937,7 @@ name = "my-remote-media"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "libc",
  "libloading 0.8.9",
  "my-remote-proto",
  "rayon",

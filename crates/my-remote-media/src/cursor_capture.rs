@@ -321,8 +321,8 @@ enum SampledCursor {
     Unchanged,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     Hidden,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Standard(StandardCursor),
-    #[cfg_attr(not(windows), allow(dead_code))]
     CustomRgba {
         width: u16,
         height: u16,
@@ -424,7 +424,7 @@ impl Default for CursorMonitor {
 
 /// 若 32bpp 光标像素为 Windows/X11 常见的预乘 Alpha（所有半透明像素均满足 R,G,B <= A），
 /// 转为直通 RGBA，避免主控端 `from_rgba_unmultiplied` 二次预乘产生黑边发灰。
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn unpremultiply_cursor_rgba_if_needed(rgba: &mut [u8]) {
     let mut has_partial = false;
     for px in rgba.chunks_exact(4) {
@@ -489,7 +489,7 @@ fn apply_xor_contrast_outline(width: usize, height: usize, rgba: &mut [u8], xor_
 
 /// 若超高分屏或大指针设置产出 `129..=256px` 光标，采用 Alpha 加权 2×2 盒滤波平滑降至 `<= MAX_CURSOR_DIM`，
 /// 完整保留热点比例与边缘锐度（保持 v9 协议兼容，不再直接丢弃退化为箭头）。
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn downsample_cursor_to_max_dim(
     mut width: u16,
     mut height: u16,
@@ -882,22 +882,66 @@ fn win_extract_hcursor_rgba(
 // ============================================================================
 #[cfg(target_os = "macos")]
 struct PlatformCursorBackend {
-    last_kind: Option<StandardCursor>,
+    last_hash: Option<u64>,
 }
 
 #[cfg(target_os = "macos")]
 mod macos_cursor {
-    use my_remote_proto::StandardCursor;
     use std::ffi::{c_char, c_void};
+    use std::ptr;
+
+    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 2 << 12;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct NSPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct NSSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGRect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGCursorIsVisible() -> bool;
+        fn CGImageGetWidth(image: *mut c_void) -> usize;
+        fn CGImageGetHeight(image: *mut c_void) -> usize;
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut u8,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextDrawImage(c: *mut c_void, rect: CGRect, image: *mut c_void);
+        fn CGContextRelease(c: *mut c_void);
     }
 
     #[link(name = "objc", kind = "dylib")]
     extern "C" {
-        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *const c_void;
         fn objc_msgSend();
         fn objc_autoreleasePoolPush() -> *mut c_void;
@@ -922,61 +966,121 @@ mod macos_cursor {
 
     unsafe fn send_ptr(obj: *const c_void, sel_name: &[u8]) -> *const c_void {
         if obj.is_null() {
-            return std::ptr::null();
+            return ptr::null();
         }
         let sel = sel_registerName(sel_name.as_ptr().cast());
-        let f: extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+        let f: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
             std::mem::transmute(objc_msgSend as *const ());
         f(obj, sel)
     }
 
-    unsafe fn is_equal(a: *const c_void, b: *const c_void) -> bool {
-        if a.is_null() || b.is_null() {
-            return false;
-        }
-        if a == b {
-            return true;
-        }
-        let sel = sel_registerName(b"isEqual:\0".as_ptr().cast());
-        let f: extern "C" fn(*const c_void, *const c_void, *const c_void) -> bool =
-            std::mem::transmute(objc_msgSend as *const ());
-        f(a, sel, b)
-    }
-
-    /// 采样当前可见的 macOS 标准光标；若因打字自动藏指针 (`!CGCursorIsVisible()`) 则返回 `None` 保留上一形态
-    pub fn query_visible_standard_cursor() -> Option<StandardCursor> {
+    /// 提取当前 macOS 全局系统光标的 Retina RGBA8 位图与像素级精确热点坐标：
+    /// `[NSCursor currentSystemCursor]` 封装了 WindowServer 当前实际光标图像（箭头 / IBeam / 手型 /
+    /// 窗口八向缩放 / 应用自定义光标），但每次返回独立包装实例故不可与 `arrowCursor` 做 `isEqual:` 比较。
+    /// 若因打字自动藏指针 (`!CGCursorIsVisible()`) 且已有有效光标，返回 `None` 保持控制端光标不消失。
+    pub fn extract_system_cursor_rgba(allow_when_hidden: bool) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
         unsafe {
-            if !CGCursorIsVisible() {
+            if !allow_when_hidden && !CGCursorIsVisible() {
                 return None;
             }
             let _pool = AutoreleasePool::new();
             let cls = objc_getClass(b"NSCursor\0".as_ptr().cast());
             if cls.is_null() {
-                return Some(StandardCursor::Default);
+                return None;
             }
-            let cur = send_ptr(cls, b"currentSystemCursor\0");
+            let mut cur = send_ptr(cls, b"currentSystemCursor\0");
+            if cur.is_null() {
+                cur = send_ptr(cls, b"currentCursor\0");
+            }
             if cur.is_null() {
                 return None;
             }
-            let table: &[(&[u8], StandardCursor)] = &[
-                (b"arrowCursor\0", StandardCursor::Default),
-                (b"IBeamCursor\0", StandardCursor::Text),
-                (b"pointingHandCursor\0", StandardCursor::Pointer),
-                (b"crosshairCursor\0", StandardCursor::Crosshair),
-                (b"resizeLeftRightCursor\0", StandardCursor::ResizeEw),
-                (b"resizeUpDownCursor\0", StandardCursor::ResizeNs),
-                (b"openHandCursor\0", StandardCursor::Grab),
-                (b"closedHandCursor\0", StandardCursor::Grabbing),
-                (b"operationNotAllowedCursor\0", StandardCursor::NotAllowed),
-                (b"IBeamCursorForVerticalLayout\0", StandardCursor::VerticalText),
-            ];
-            for &(sel_name, kind) in table {
-                let std_cur = send_ptr(cls, sel_name);
-                if is_equal(cur, std_cur) {
-                    return Some(kind);
-                }
+
+            let hot_fn: unsafe extern "C" fn(*const c_void, *const c_void) -> NSPoint =
+                std::mem::transmute(objc_msgSend as *const ());
+            let hs = hot_fn(cur, sel_registerName(b"hotSpot\0".as_ptr().cast()));
+
+            let img = send_ptr(cur, b"image\0");
+            if img.is_null() {
+                return None;
             }
-            Some(StandardCursor::Default)
+            let size_fn: unsafe extern "C" fn(*const c_void, *const c_void) -> NSSize =
+                std::mem::transmute(objc_msgSend as *const ());
+            let ns_sz = size_fn(img, sel_registerName(b"size\0".as_ptr().cast()));
+
+            let cgimg_fn: unsafe extern "C" fn(
+                *const c_void,
+                *const c_void,
+                *mut c_void,
+                *const c_void,
+                *const c_void,
+            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let cgimg = cgimg_fn(
+                img,
+                sel_registerName(b"CGImageForProposedRect:context:hints:\0".as_ptr().cast()),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+            );
+            if cgimg.is_null() {
+                return None;
+            }
+
+            let w = CGImageGetWidth(cgimg);
+            let h = CGImageGetHeight(cgimg);
+            if w == 0 || h == 0 || w > 512 || h > 512 {
+                return None;
+            }
+
+            let mut rgba = vec![0u8; w * h * 4];
+            let cs = CGColorSpaceCreateDeviceRGB();
+            if cs.is_null() {
+                return None;
+            }
+            let ctx = CGBitmapContextCreate(
+                rgba.as_mut_ptr(),
+                w,
+                h,
+                8,
+                w * 4,
+                cs,
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG,
+            );
+            CGColorSpaceRelease(cs);
+            if ctx.is_null() {
+                return None;
+            }
+            CGContextDrawImage(
+                ctx,
+                CGRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: w as f64,
+                    h: h as f64,
+                },
+                cgimg,
+            );
+            CGContextRelease(ctx);
+
+            super::unpremultiply_cursor_rgba_if_needed(&mut rgba);
+            super::compute_visible_bounds(w as u16, h as u16, &rgba)?;
+
+            let sx = if ns_sz.width > 0.5 {
+                w as f64 / ns_sz.width
+            } else {
+                1.0
+            };
+            let sy = if ns_sz.height > 0.5 {
+                h as f64 / ns_sz.height
+            } else {
+                1.0
+            };
+            let hx = (hs.x * sx).round().clamp(0.0, (w - 1) as f64) as u16;
+            let hy = (hs.y * sy).round().clamp(0.0, (h - 1) as f64) as u16;
+
+            let (dw, dh, dhx, dhy, drgba) =
+                super::downsample_cursor_to_max_dim(w as u16, h as u16, hx, hy, rgba);
+            Some((dw, dh, dhx, dhy, drgba))
         }
     }
 }
@@ -984,26 +1088,38 @@ mod macos_cursor {
 #[cfg(target_os = "macos")]
 impl PlatformCursorBackend {
     fn new() -> Self {
-        Self { last_kind: None }
+        Self { last_hash: None }
     }
 
     fn invalidate_for_display_change(&mut self) {
-        self.last_kind = None;
+        self.last_hash = None;
     }
 
     fn sample(&mut self) -> SampledCursor {
-        let resolved = match macos_cursor::query_visible_standard_cursor() {
-            Some(kind) => kind,
-            None => match self.last_kind {
-                Some(_) => return SampledCursor::Unchanged,
-                None => StandardCursor::Default,
-            },
+        let allow_hidden_bootstrap = self.last_hash.is_none();
+        let Some((width, height, hot_x, hot_y, rgba)) =
+            macos_cursor::extract_system_cursor_rgba(allow_hidden_bootstrap)
+        else {
+            return if self.last_hash.is_some() {
+                SampledCursor::Unchanged
+            } else {
+                self.last_hash = Some(0);
+                SampledCursor::Standard(StandardCursor::Default)
+            };
         };
-        if self.last_kind == Some(resolved) {
+
+        let hash = hash_cursor_rgba(width, height, hot_x, hot_y, &rgba);
+        if self.last_hash == Some(hash) {
             return SampledCursor::Unchanged;
         }
-        self.last_kind = Some(resolved);
-        SampledCursor::Standard(resolved)
+        self.last_hash = Some(hash);
+        SampledCursor::CustomRgba {
+            width,
+            height,
+            hot_x,
+            hot_y,
+            rgba,
+        }
     }
 }
 
@@ -1387,6 +1503,17 @@ mod tests {
         // 6. 全透明空白光标不绘制
         let blank = make_test_cursor(32, 32, 0, 0, None);
         assert!(blank.logical_layout(1.0).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_extracts_live_system_cursor_with_valid_hotspot() {
+        if let Some((w, h, hx, hy, rgba)) = macos_cursor::extract_system_cursor_rgba(true) {
+            assert!(w >= 8 && h >= 8);
+            assert!(hx < w && hy < h);
+            assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+            assert!(compute_visible_bounds(w, h, &rgba).is_some());
+        }
     }
 
     #[test]

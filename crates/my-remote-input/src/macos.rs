@@ -45,6 +45,7 @@ struct CGRect {
 
 // CGEventTapLocation
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
 // CGEventSourceStateID
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
@@ -71,6 +72,8 @@ const K_CG_MOUSE_BUTTON_CENTER: CGMouseButton = 2;
 // CGEventField
 const K_CG_MOUSE_EVENT_CLICK_STATE: CGEventField = 1;
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: CGEventField = 3;
+const K_CG_MOUSE_EVENT_DELTA_X: CGEventField = 4;
+const K_CG_MOUSE_EVENT_DELTA_Y: CGEventField = 5;
 
 // CGScrollEventUnit
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: CGScrollEventUnit = 0;
@@ -391,13 +394,17 @@ impl MacOsInjector {
         }
     }
 
-    fn post_with_flags(&self, ev: CGEventRef) {
+    fn post_at_tap_with_flags(&self, tap: u32, ev: CGEventRef) {
         unsafe {
             let preserved = CGEventGetFlags(ev) & !ALL_MODIFIER_MASKS;
             CGEventSetFlags(ev, preserved | self.modifiers.flags());
-            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CGEventPost(tap, ev);
             CFRelease(ev.cast());
         }
+    }
+
+    fn post_with_flags(&self, ev: CGEventRef) {
+        self.post_at_tap_with_flags(K_CG_HID_EVENT_TAP, ev);
     }
 
     fn release_all(&mut self) -> Result<()> {
@@ -425,6 +432,8 @@ impl MacOsInjector {
             match *event {
                 InputEvent::MouseMoveAbs { x, y } => {
                     let pt = self.map_pixel_to_global_point(x, y)?;
+                    let dx = (pt.x - self.last_cursor_pt.x).round() as i64;
+                    let dy = (pt.y - self.last_cursor_pt.y).round() as i64;
                     self.last_cursor_pt = pt;
                     if self.buttons_down.iter().any(|&b| b)
                         && ((pt.x - self.last_click_pt.x).abs() > 6.0
@@ -448,6 +457,8 @@ impl MacOsInjector {
 
                     let ev = CGEventCreateMouseEvent(source, ev_type, pt, cg_btn);
                     ensure!(!ev.is_null(), "CGEventCreateMouseEvent 返回空");
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
                     if cg_btn >= 2 {
                         CGEventSetIntegerValueField(
                             ev,
@@ -528,7 +539,9 @@ impl MacOsInjector {
                             0,
                         );
                         ensure!(!ev.is_null(), "CGEventCreateScrollWheelEvent2 返回空");
-                        self.post_with_flags(ev);
+                        // 滚轮事件投递至 Session 层（kCGSessionEventTap），绕过本机触控板「自然滚动」反向翻转，
+                        // 确保 Windows/Linux 物理鼠标滚轮向下滚时 Mac 页面稳定向下滚，与本地直觉 100% 一致。
+                        self.post_at_tap_with_flags(K_CG_SESSION_EVENT_TAP, ev);
                     }
                     Ok(())
                 }
