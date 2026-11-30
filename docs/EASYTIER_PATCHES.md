@@ -18,9 +18,9 @@
 - **原版问题**：`build.rs` 硬编码了相对路径 `easytier/third_party/x86_64/`，且在 Windows 上强制调用 `thunk::thunk()` 下载 Win7 兼容库并依赖系统安装 `7z`。
 - **修复内容**：改用 `CARGO_MANIFEST_DIR` 定位 `third_party`，并将 Win7 `thunk` 改为仅在设置 `EASYTIER_WIN7_THUNK` 时启用。
 
-## Patch 5：`easytier/src/common/stun.rs` + `easytier/src/connector/{udp_hole_punch,tcp_hole_punch,direct}.rs` — 全量 STUN 与打洞套接字（UDP + TCP）强制绑定物理出口 (`IP_UNICAST_IF`)
-- **原版问题**：即使配置了 `bind_device = true`，原版 UDP/TCP STUN 探测、`udp_hole_punch`（含 `sym_to_cone` 84 端口数组）、`tcp_hole_punch::bind_addr_for_port` 与 `direct::connect_to_public_ipv4` 全部使用裸 `0.0.0.0` 绑定，未设置 `IP_UNICAST_IF`。在开启 Clash TUN (`198.18.0.1`) 时，所有 STUN 与打洞包都会被 Windows 路由表送入 Clash `gvisor` 虚拟网卡。
-- **修复内容**：新增 `network::bind_udp_v4_physical(port)` 替换全部裸 UDP 绑定，并在 `TcpStunClient::connect`（Patch 5b）与 `tcp_hole_punch::bind_addr_for_port`（Patch 5c）同步绑定主物理出口，实现 Clash TUN **全链路 0 泄露**。
+## Patch 5：`easytier/src/common/stun.rs` + `easytier/src/connector/{udp_hole_punch,tcp_hole_punch,direct}.rs` — 三端全量 STUN 与打洞套接字（UDP + TCP）强制绑定物理出口 (`IP_UNICAST_IF` / `IP_BOUND_IF` / `SO_BINDTODEVICE`)
+- **原版问题**：即使配置了 `bind_device = true`，原版 UDP/TCP STUN 探测、`udp_hole_punch`（含 `sym_to_cone` 84 端口数组）、`tcp_hole_punch::bind_addr_for_port` 与 `direct::connect_to_public_ipv4` 全部使用裸 `0.0.0.0` 绑定，未绑定物理网卡。在开启 Clash TUN (`198.18.0.1` / macOS `utun*`) 时，所有 STUN 与打洞包都会被系统路由表送入代理 TUN 虚拟网卡，甚至经海外代理 FullCone UDP 节点绕地球打通高延迟“伪直连”。
+- **修复内容**：新增跨平台 `network::primary_physical_ipv4_iface_with_index()` 与 `network::bind_udp_v4_physical(port)`（Windows `IP_UNICAST_IF`、macOS `IP_BOUND_IF`、Linux `SO_BINDTODEVICE`）替换全部裸 UDP 绑定，并在 `TcpStunClient::connect`（Patch 5b）与 `tcp_hole_punch::bind_addr_for_port`（Patch 5c）同步绑定三端主物理出口，实现 Clash TUN **全链路 0 泄露**。
 
 ## Patch 6：`easytier/src/common/network.rs` — 调用 Win32 `GetIfEntry` 补全网卡真实硬件描述与连接状态，剔除深信服 VPN 与未连接/APIPA 网卡
 - **原版问题**：`network_interface` crate 在 Windows 上不提供适配器描述与链路状态，导致深信服 SSL VPN（友好名仅为 `本地连接`、IP `2.0.1.1`）以及未连接但带 `fe80::` + `169.254.x.x` 的无线/直连虚拟网卡混入 `collect_interfaces` 与 `interface_ipv4s`。

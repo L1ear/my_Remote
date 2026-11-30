@@ -450,15 +450,17 @@ fn setup_socket2_ext(
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if let Some(dev_name) = bind_dev {
         // use IP_BOUND_IF to bind device
-        unsafe {
-            let dev_idx = nix::libc::if_nametoindex(dev_name.as_str().as_ptr() as *const i8);
-            tracing::warn!(?dev_idx, ?dev_name, "bind device");
-            if bind_addr.is_ipv4() {
-                socket2_socket.bind_device_by_index_v4(std::num::NonZeroU32::new(dev_idx))?;
-            } else {
-                socket2_socket.bind_device_by_index_v6(std::num::NonZeroU32::new(dev_idx))?;
+        if let Ok(c_name) = std::ffi::CString::new(dev_name.as_str()) {
+            unsafe {
+                let dev_idx = nix::libc::if_nametoindex(c_name.as_ptr());
+                tracing::trace!(?dev_idx, ?dev_name, "bind device");
+                if bind_addr.is_ipv4() {
+                    socket2_socket.bind_device_by_index_v4(std::num::NonZeroU32::new(dev_idx))?;
+                } else {
+                    socket2_socket.bind_device_by_index_v6(std::num::NonZeroU32::new(dev_idx))?;
+                }
+                tracing::trace!(?dev_idx, ?dev_name, "bind device done");
             }
-            tracing::warn!(?dev_idx, ?dev_name, "bind device doen");
         }
     }
 

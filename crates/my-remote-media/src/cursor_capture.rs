@@ -319,6 +319,7 @@ fn hash_cursor_rgba(width: u16, height: u16, hot_x: u16, hot_y: u16, rgba: &[u8]
 /// 平台底层采样结果
 enum SampledCursor {
     Unchanged,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Hidden,
     Standard(StandardCursor),
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -873,11 +874,15 @@ fn win_extract_hcursor_rgba(
 }
 
 // ============================================================================
-// macOS 原生后端（CoreGraphics CGCursorIsVisible + AppKit NSCursor 标准形态匹配）
+// macOS 原生后端（AppKit NSCursor 标准形态匹配 + AutoreleasePool 保护）
+//
+// 注意：macOS 在任何编辑器/终端/浏览器敲击键盘时都会触发 `[NSCursor setHiddenUntilMouseMoves:YES]`
+// 令 `CGCursorIsVisible()` 变为 `false`。远控场景下绝不能据此向主控端发送 `Hidden`，
+// 否则主控端本地鼠标指针会在打字或空闲时莫名消失；当本地指针暂隐时保持上一次有效光标形态（默认箭头）。
 // ============================================================================
 #[cfg(target_os = "macos")]
 struct PlatformCursorBackend {
-    last_kind: Option<Option<StandardCursor>>,
+    last_kind: Option<StandardCursor>,
 }
 
 #[cfg(target_os = "macos")]
@@ -895,6 +900,24 @@ mod macos_cursor {
         fn objc_getClass(name: *const c_char) -> *const c_void;
         fn sel_registerName(name: *const c_char) -> *const c_void;
         fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    struct AutoreleasePool(*mut c_void);
+
+    impl AutoreleasePool {
+        unsafe fn new() -> Self {
+            Self(objc_autoreleasePoolPush())
+        }
+    }
+
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            unsafe {
+                objc_autoreleasePoolPop(self.0);
+            }
+        }
     }
 
     unsafe fn send_ptr(obj: *const c_void, sel_name: &[u8]) -> *const c_void {
@@ -920,18 +943,20 @@ mod macos_cursor {
         f(a, sel, b)
     }
 
-    pub fn query_standard_cursor() -> Option<StandardCursor> {
+    /// 采样当前可见的 macOS 标准光标；若因打字自动藏指针 (`!CGCursorIsVisible()`) 则返回 `None` 保留上一形态
+    pub fn query_visible_standard_cursor() -> Option<StandardCursor> {
         unsafe {
             if !CGCursorIsVisible() {
                 return None;
             }
+            let _pool = AutoreleasePool::new();
             let cls = objc_getClass(b"NSCursor\0".as_ptr().cast());
             if cls.is_null() {
                 return Some(StandardCursor::Default);
             }
             let cur = send_ptr(cls, b"currentSystemCursor\0");
             if cur.is_null() {
-                return Some(StandardCursor::Default);
+                return None;
             }
             let table: &[(&[u8], StandardCursor)] = &[
                 (b"arrowCursor\0", StandardCursor::Default),
@@ -967,15 +992,18 @@ impl PlatformCursorBackend {
     }
 
     fn sample(&mut self) -> SampledCursor {
-        let cur = macos_cursor::query_standard_cursor();
-        if self.last_kind == Some(cur) {
+        let resolved = match macos_cursor::query_visible_standard_cursor() {
+            Some(kind) => kind,
+            None => match self.last_kind {
+                Some(_) => return SampledCursor::Unchanged,
+                None => StandardCursor::Default,
+            },
+        };
+        if self.last_kind == Some(resolved) {
             return SampledCursor::Unchanged;
         }
-        self.last_kind = Some(cur);
-        match cur {
-            None => SampledCursor::Hidden,
-            Some(kind) => SampledCursor::Standard(kind),
-        }
+        self.last_kind = Some(resolved);
+        SampledCursor::Standard(resolved)
     }
 }
 

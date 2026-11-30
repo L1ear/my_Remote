@@ -686,7 +686,12 @@ fn apply_remote_cursor(
             ctx.set_cursor_icon(standard_cursor_to_egui(*kind));
         }
         ResolvedCursor::Hidden => {
-            ctx.set_cursor_icon(CursorIcon::None);
+            if info.host_os == PlatformOs::MacOs {
+                // 兼容尚未升级的旧版 macOS 被控端（避免 macOS 打字自动隐藏本地光标误把控制端指针藏没）
+                ctx.set_cursor_icon(CursorIcon::Default);
+            } else {
+                ctx.set_cursor_icon(CursorIcon::None);
+            }
         }
         ResolvedCursor::Custom(custom) => {
             let need_upload = ui_state
@@ -706,21 +711,22 @@ fn apply_remote_cursor(
                 );
                 ui_state.custom_cursor_tex = Some((custom.id, tex));
             }
-            ctx.set_cursor_icon(CursorIcon::None);
             let ppp = ctx.pixels_per_point().max(0.5);
             let pointer_pt = ui_state
                 .pointer_px
                 .map(|(px, py)| pos2(px as f32 / ppp, py as f32 / ppp))
                 .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
-            if let (Some((_, tex)), Some(pt)) = (&ui_state.custom_cursor_tex, pointer_pt) {
-                let host_scale = info
-                    .display_state
-                    .as_ref()
-                    .map(|d| (d.current_scale_percent as f32 / 100.0).clamp(1.0, 3.0))
-                    .unwrap_or(1.0);
-                let Some(([sw, sh], [hx, hy])) = custom.logical_layout(host_scale) else {
-                    return;
-                };
+            let host_scale = info
+                .display_state
+                .as_ref()
+                .map(|d| (d.current_scale_percent as f32 / 100.0).clamp(1.0, 3.0))
+                .unwrap_or(1.0);
+            if let (Some((_, tex)), Some(pt), Some(([sw, sh], [hx, hy]))) = (
+                &ui_state.custom_cursor_tex,
+                pointer_pt,
+                custom.logical_layout(host_scale),
+            ) {
+                ctx.set_cursor_icon(CursorIcon::None);
                 let min_pos = pos2(
                     ((pt.x - hx) * ppp).round() / ppp,
                     ((pt.y - hy) * ppp).round() / ppp,
@@ -736,6 +742,8 @@ fn apply_remote_cursor(
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
+            } else {
+                ctx.set_cursor_icon(CursorIcon::Default);
             }
         }
     }

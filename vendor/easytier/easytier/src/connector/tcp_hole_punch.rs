@@ -60,7 +60,7 @@ fn bind_addr_for_port(port: u16, is_v6: bool) -> SocketAddr {
     if is_v6 {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
     } else {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         if let Some((_, local_ip)) = crate::common::network::primary_physical_ipv4_iface() {
             return SocketAddr::new(IpAddr::V4(local_ip), port);
         }
