@@ -196,6 +196,42 @@ mod unix_imp {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn reload_and_start_macos_daemon(exe_path: &Path) -> Result<()> {
+        write_macos_plist(exe_path)?;
+        let target = format!("system/{MAC_DAEMON_LABEL}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &target])
+            .output();
+        // 先解除可能存在的 launchd disabled 覆盖标记，否则 bootstrap 会报 I/O error (5)
+        let _ = Command::new("/bin/launchctl")
+            .args(["enable", &target])
+            .output();
+        // 对齐旧守护进程收到 SIGTERM 后的 300ms 优雅退场等待
+        std::thread::sleep(Duration::from_millis(400));
+        let boot = Command::new("/bin/launchctl")
+            .args(["bootstrap", "system", MAC_PLIST_PATH])
+            .output()
+            .context("调用 launchctl bootstrap 失败")?;
+        if !boot.status.success() {
+            // 若旧实例仍在退场（EINPROGRESS），短暂等待后再重试一次 bootstrap
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = Command::new("/bin/launchctl")
+                .args(["bootstrap", "system", MAC_PLIST_PATH])
+                .output();
+        }
+        let kick = Command::new("/bin/launchctl")
+            .args(["kickstart", "-k", &target])
+            .output()
+            .context("调用 launchctl kickstart 失败")?;
+        ensure!(
+            kick.status.success(),
+            "启动 macOS LaunchDaemon 失败: {}",
+            String::from_utf8_lossy(&kick.stderr).trim()
+        );
+        Ok(())
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn write_linux_unit(exe_path: &Path) -> Result<()> {
         let unit = format!(
@@ -326,6 +362,7 @@ mod unix_imp {
                 std::process::id()
             ));
             cfg.save_to(&tmp_cfg)?;
+            let _ = std::fs::set_permissions(&tmp_cfg, std::fs::Permissions::from_mode(0o600));
             let res = run_elevated_self_cmd(&[
                 "install-service".to_string(),
                 "--from-config".to_string(),
@@ -340,33 +377,7 @@ mod unix_imp {
         prepare_service_config_as_root(cfg)?;
 
         #[cfg(target_os = "macos")]
-        {
-            write_macos_plist(&exe)?;
-            let target = format!("system/{MAC_DAEMON_LABEL}");
-            let _ = Command::new("/bin/launchctl")
-                .args(["bootout", &target])
-                .output();
-            std::thread::sleep(Duration::from_millis(250));
-            let boot = Command::new("/bin/launchctl")
-                .args(["bootstrap", "system", MAC_PLIST_PATH])
-                .output()
-                .context("调用 launchctl bootstrap 失败")?;
-            if !boot.status.success() {
-                // 兼容已加载场景
-                let _ = Command::new("/bin/launchctl")
-                    .args(["enable", &target])
-                    .output();
-            }
-            let kick = Command::new("/bin/launchctl")
-                .args(["kickstart", "-k", &target])
-                .output()
-                .context("调用 launchctl kickstart 失败")?;
-            ensure!(
-                kick.status.success(),
-                "启动 macOS LaunchDaemon 失败: {}",
-                String::from_utf8_lossy(&kick.stderr).trim()
-            );
-        }
+        reload_and_start_macos_daemon(&exe)?;
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -469,26 +480,7 @@ mod unix_imp {
         health_wait: Duration,
     ) -> Result<()> {
         #[cfg(target_os = "macos")]
-        {
-            write_macos_plist(exe_path)?;
-            let target = format!("system/{MAC_DAEMON_LABEL}");
-            let _ = Command::new("/bin/launchctl")
-                .args(["bootout", &target])
-                .output();
-            std::thread::sleep(Duration::from_millis(200));
-            let _ = Command::new("/bin/launchctl")
-                .args(["bootstrap", "system", MAC_PLIST_PATH])
-                .output();
-            let kick = Command::new("/bin/launchctl")
-                .args(["kickstart", "-k", &target])
-                .output()
-                .context("重启 macOS LaunchDaemon 失败")?;
-            ensure!(
-                kick.status.success(),
-                "重启 macOS LaunchDaemon 失败: {}",
-                String::from_utf8_lossy(&kick.stderr).trim()
-            );
-        }
+        reload_and_start_macos_daemon(exe_path)?;
         #[cfg(not(target_os = "macos"))]
         {
             write_linux_unit(exe_path)?;
@@ -571,6 +563,29 @@ mod unix_imp {
         let mut active_mesh: Option<(String, Arc<EmbeddedEasyTierMesh>)> = None;
         #[allow(unused_mut)]
         let mut last_error: Option<String> = None;
+
+        // 启动首拍立即落盘初始心跳（避免首次 STUN/引导节点测速耗时期间普通用户 GUI 读不到存活状态）
+        {
+            let init_cfg = AppConfig::load_from(&AppConfig::service_config_path());
+            ServiceLiveStatus {
+                updated_unix_secs: now_unix_secs(),
+                virtual_ipv4: None,
+                nat_type: String::new(),
+                my_hostname: local_hostname(),
+                lazy_p2p: !init_cfg.always_on_mesh,
+                allow_incoming: init_cfg.allow_incoming,
+                require_access_password: init_cfg.require_access_password,
+                host_addr: None,
+                active_console_session: None,
+                peers: Vec::new(),
+                last_error: None,
+            }
+            .save();
+            let _ = std::fs::set_permissions(
+                AppConfig::service_status_path(),
+                std::fs::Permissions::from_mode(0o644),
+            );
+        }
 
         loop {
             let cfg = AppConfig::load_from(&AppConfig::service_config_path());

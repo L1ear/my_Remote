@@ -1020,7 +1020,7 @@ pub fn run_apply_update(
         let _ = fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755));
     }
 
-    // macOS .app Bundle 热替换后必须重新做 ad-hoc 签名，否则 Apple Silicon 会因签名失效拒绝拉起
+    // macOS .app Bundle 热替换后同步 Info.plist 版本号并重新做 ad-hoc 签名，否则 Apple Silicon 会因签名失效拒绝拉起
     #[cfg(target_os = "macos")]
     if let Some(app_bundle) = target_dir
         .parent()
@@ -1028,6 +1028,19 @@ pub fn run_apply_update(
         .and_then(|p| p.parent())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
     {
+        let info_plist = app_bundle.join("Contents/Info.plist");
+        if info_plist.is_file() {
+            let new_ver = env!("CARGO_PKG_VERSION");
+            for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+                let _ = Command::new("/usr/libexec/PlistBuddy")
+                    .args([
+                        "-c",
+                        &format!("Set :{key} {new_ver}"),
+                        &info_plist.to_string_lossy(),
+                    ])
+                    .output();
+            }
+        }
         let _ = Command::new("/usr/bin/codesign")
             .args(["--force", "--deep", "--sign", "-", &app_bundle.to_string_lossy()])
             .output();

@@ -356,6 +356,7 @@ impl HybridGuiController {
         self.webview_hub.set_visible(true);
         self.webview_hub.sync_bounds(&self.hub_window);
         self.hub_window.focus_window();
+        self.webview_hub.focus();
         self.hub_focused = true;
         let snap = self.engine.snapshot();
         self.sync_hub_state(&snap, true);
@@ -1534,6 +1535,10 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                         }
                         WindowEvent::Focused(f) => {
                             app.hub_focused = f;
+                            #[cfg(target_os = "macos")]
+                            if f && app.hub_visible {
+                                app.webview_hub.focus();
+                            }
                         }
                         WindowEvent::Resized(_) => {
                             app.webview_hub.sync_bounds(&app.hub_window);

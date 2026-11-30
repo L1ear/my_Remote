@@ -4,8 +4,13 @@
 //! 1. 静态内嵌 `assets/hub.html` 与 `assets/icon.svg`，首帧注入初始状态 JSON 与主题/平台类名，杜绝白屏闪烁（FOUC）；
 //! 2. Windows 下显式指定用户目录 `%APPDATA%\my_Remote\webview2_data` 作为 `WebContext` 数据目录，
 //!    确保安装在 `C:\Program Files\...` 只读目录时普通用户进程也能正常创建 WebView2 缓存；
-//! 3. 字段声明顺序保持 `webview` 在前、`_web_context` 在后，确保 Drop 时先销毁 `WebView` 再释放 `WebContext`；
-//! 4. 状态推送内置 JSON 字符串去重与 `</` 安全转义，远控 60fps 串流期间零多余 IPC 开销。
+//! 3. **macOS 关键防崩**：`winit 0.29` 强假设 `WinitWindow.contentView` 始终为 `WinitView`（失焦回调
+//!    `windowDidResignKey:` 会将其强转为 `WinitView` 读取 `_state` ivar）。`wry::WebViewBuilder::build`
+//!    会调用 `setContentView` 覆盖 `WinitView`，导致弹出 `osascript` 管理员密码框或 `Cmd+Tab` 失焦瞬间触发
+//!    `panic_cannot_unwind` -> `SIGABRT` 闪退！因此在 macOS 下必须使用 `build_as_child` 将 `WKWebView`
+//!    作为 `WinitView` 的子视图挂载，并挂载原生 `Edit` 菜单保障 `Cmd+C/V/X/A/Z` 输入框快捷键；
+//! 4. 字段声明顺序保持 `webview` 在前、`_web_context` 在后，确保 Drop 时先销毁 `WebView` 再释放 `WebContext`；
+//! 5. 状态推送内置 JSON 字符串去重与 `</` 安全转义，远控 60fps 串流期间零多余 IPC 开销。
 
 use super::ipc::{HubUiPayload, WebIpcCommand};
 use crate::config::AppConfig;
@@ -70,6 +75,9 @@ impl WebViewHub {
         initial_payload: &HubUiPayload,
         wake_fn: Arc<dyn Fn(GuiWake) + Send + Sync>,
     ) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        macos_webview_support::ensure_edit_menu();
+
         let data_dir = AppConfig::config_path().with_file_name("webview2_data");
         if let Some(parent) = data_dir.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -89,8 +97,9 @@ impl WebViewHub {
             size: wry::dpi::PhysicalSize::new(sz.width.max(1), sz.height.max(1)).into(),
         };
 
-        let webview = wry::WebViewBuilder::with_web_context(&mut web_context)
+        let builder = wry::WebViewBuilder::with_web_context(&mut web_context)
             .with_bounds(bounds)
+            .with_accept_first_mouse(true)
             .with_background_color(canvas_rgba(is_light))
             .with_devtools(cfg!(debug_assertions))
             .with_html(initial_html)
@@ -106,11 +115,22 @@ impl WebViewHub {
                         tracing::warn!("忽略无法解析的 WebView IPC 指令: {e}");
                     }
                 }
-            })
-            .build(window)
-            .context(
-                "初始化系统原生 WebView 失败（Windows 需 Edge WebView2 Runtime，Linux 需 libwebkit2gtk-4.1）",
+            });
+
+        #[cfg(target_os = "macos")]
+        let webview = {
+            let wv = builder.build_as_child(window).context(
+                "初始化 macOS WKWebView 子视图失败",
             )?;
+            macos_webview_support::enable_child_autoresize(window);
+            let _ = wv.focus();
+            wv
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let webview = builder.build(window).context(
+            "初始化系统原生 WebView 失败（Windows 需 Edge WebView2 Runtime，Linux 需 libwebkit2gtk-4.1）",
+        )?;
 
         Ok(Self {
             webview,
@@ -162,8 +182,195 @@ impl WebViewHub {
         let _ = self.webview.set_visible(visible);
     }
 
+    /// 将输入焦点交还给 WebView（macOS 子视图模式下确保 `WKWebView` 成为 `firstResponder`）
+    pub fn focus(&self) {
+        let _ = self.webview.focus();
+    }
+
     /// 同步 WebView 原生底色（切换深浅主题时防止边缘缩放露出异色底）
     pub fn set_background_light(&self, light: bool) {
         let _ = self.webview.set_background_color(canvas_rgba(light));
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_webview_support {
+    use std::ffi::{c_char, c_void};
+    use std::sync::Once;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    unsafe fn msg0_id(obj: *const c_void, sel_name: &[u8]) -> *const c_void {
+        if obj.is_null() {
+            return std::ptr::null();
+        }
+        let sel = sel_registerName(sel_name.as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel)
+    }
+
+    unsafe fn msg0_void(obj: *const c_void, sel_name: &[u8]) {
+        if obj.is_null() {
+            return;
+        }
+        let sel = sel_registerName(sel_name.as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel);
+    }
+
+    unsafe fn msg1_void_id(obj: *const c_void, sel_name: &[u8], a0: *const c_void) {
+        if obj.is_null() || a0.is_null() {
+            return;
+        }
+        let sel = sel_registerName(sel_name.as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel, a0);
+    }
+
+    unsafe fn msg1_void_usize(obj: *const c_void, sel_name: &[u8], a0: usize) {
+        if obj.is_null() {
+            return;
+        }
+        let sel = sel_registerName(sel_name.as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void, usize) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel, a0);
+    }
+
+    unsafe fn ns_string(utf8_nul: &[u8]) -> *const c_void {
+        let cls = objc_getClass(b"NSString\0".as_ptr().cast());
+        if cls.is_null() {
+            return std::ptr::null();
+        }
+        let sel = sel_registerName(b"stringWithUTF8String:\0".as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void, *const c_char) -> *const c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(cls, sel, utf8_nul.as_ptr().cast())
+    }
+
+    unsafe fn new_menu_item(
+        title_nul: &[u8],
+        action_nul: &[u8],
+        key_nul: &[u8],
+        modifier_mask: Option<usize>,
+    ) -> *const c_void {
+        let cls = objc_getClass(b"NSMenuItem\0".as_ptr().cast());
+        let alloc = msg0_id(cls, b"alloc\0");
+        if alloc.is_null() {
+            return std::ptr::null();
+        }
+        let title = ns_string(title_nul);
+        let key = ns_string(key_nul);
+        let action_sel = sel_registerName(action_nul.as_ptr().cast());
+        let init_sel =
+            sel_registerName(b"initWithTitle:action:keyEquivalent:\0".as_ptr().cast());
+        let init_fn: unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+        ) -> *const c_void = std::mem::transmute(objc_msgSend as *const ());
+        let item = init_fn(alloc, init_sel, title, action_sel, key);
+        if let Some(mask) = modifier_mask {
+            msg1_void_usize(item, b"setKeyEquivalentModifierMask:\0", mask);
+        }
+        item
+    }
+
+    /// 为 `winit` 默认菜单栏补齐 macOS 标准 `Edit` 菜单（Undo / Redo / Cut / Copy / Paste / Select All）：
+    /// - 当主工作台 `WKWebView` 为 `firstResponder` 时，原生支持输入框 `Cmd+C/V/X/A/Z`；
+    /// - 当远控窗口 `WinitView` 为 `firstResponder` 时，因 `WinitView` 不实现 `copy:/paste:` 等 selector，
+    ///   AppKit 自动禁用菜单项并将 `Cmd+C/V` 原样透传给远端桌面会话。
+    pub fn ensure_edit_menu() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| unsafe {
+            let app_cls = objc_getClass(b"NSApplication\0".as_ptr().cast());
+            let app = msg0_id(app_cls, b"sharedApplication\0");
+            let main_menu = msg0_id(app, b"mainMenu\0");
+            if main_menu.is_null() {
+                return;
+            }
+
+            let menu_item_cls = objc_getClass(b"NSMenuItem\0".as_ptr().cast());
+            let menu_cls = objc_getClass(b"NSMenu\0".as_ptr().cast());
+            if menu_item_cls.is_null() || menu_cls.is_null() {
+                return;
+            }
+
+            let edit_bar_item = msg0_id(msg0_id(menu_item_cls, b"alloc\0"), b"init\0");
+            let edit_menu_alloc = msg0_id(menu_cls, b"alloc\0");
+            let init_title_sel = sel_registerName(b"initWithTitle:\0".as_ptr().cast());
+            let init_title_fn: unsafe extern "C" fn(
+                *const c_void,
+                *const c_void,
+                *const c_void,
+            ) -> *const c_void = std::mem::transmute(objc_msgSend as *const ());
+            let edit_menu = init_title_fn(edit_menu_alloc, init_title_sel, ns_string(b"Edit\0"));
+            if edit_bar_item.is_null() || edit_menu.is_null() {
+                return;
+            }
+
+            // NSEventModifierFlagCommand = 1 << 20, NSEventModifierFlagShift = 1 << 17
+            const CMD_SHIFT: usize = (1usize << 20) | (1usize << 17);
+
+            let items = [
+                new_menu_item(b"Undo\0", b"undo:\0", b"z\0", None),
+                new_menu_item(b"Redo\0", b"redo:\0", b"z\0", Some(CMD_SHIFT)),
+            ];
+            for item in items {
+                msg1_void_id(edit_menu, b"addItem:\0", item);
+                msg0_void(item, b"release\0");
+            }
+
+            let sep = msg0_id(menu_item_cls, b"separatorItem\0");
+            msg1_void_id(edit_menu, b"addItem:\0", sep);
+
+            let clip_items = [
+                new_menu_item(b"Cut\0", b"cut:\0", b"x\0", None),
+                new_menu_item(b"Copy\0", b"copy:\0", b"c\0", None),
+                new_menu_item(b"Paste\0", b"paste:\0", b"v\0", None),
+                new_menu_item(b"Select All\0", b"selectAll:\0", b"a\0", None),
+            ];
+            for item in clip_items {
+                msg1_void_id(edit_menu, b"addItem:\0", item);
+                msg0_void(item, b"release\0");
+            }
+
+            msg1_void_id(edit_bar_item, b"setSubmenu:\0", edit_menu);
+            msg1_void_id(main_menu, b"addItem:\0", edit_bar_item);
+            msg0_void(edit_menu, b"release\0");
+            msg0_void(edit_bar_item, b"release\0");
+        });
+    }
+
+    /// 为挂载在 `WinitView` 下的 `WryWebView` 开启宽高自适应掩码，保证 ProMotion 120Hz 实时拖拽缩放零延迟贴合
+    pub fn enable_child_autoresize(window: &Window) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        unsafe {
+            let ns_view = appkit.ns_view.as_ptr() as *const c_void;
+            let subviews = msg0_id(ns_view, b"subviews\0");
+            let webview = msg0_id(subviews, b"lastObject\0");
+            // NSViewWidthSizable (2) | NSViewHeightSizable (16) = 18
+            msg1_void_usize(webview, b"setAutoresizingMask:\0", 18);
+        }
     }
 }
