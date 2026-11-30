@@ -1311,6 +1311,8 @@ fn ensure_macos_codesign_identity(store_dir: &Path) -> Result<(PathBuf, PathBuf,
 
     fs::create_dir_all(store_dir)
         .with_context(|| format!("创建代码签名证书目录失败: {}", store_dir.display()))?;
+    let store_dir_buf = fs::canonicalize(store_dir).unwrap_or_else(|_| store_dir.to_path_buf());
+    let store_dir = store_dir_buf.as_path();
     let p12_path = store_dir.join("identity.p12");
     let cert_path = store_dir.join("cert.pem");
     let pass_path = store_dir.join("passphrase.secret");
@@ -1336,7 +1338,8 @@ O = Lucidesk\n\
 basicConstraints = critical,CA:FALSE\n\
 keyUsage = critical,digitalSignature\n\
 extendedKeyUsage = critical,codeSigning\n\
-subjectKeyIdentifier = hash\n";
+subjectKeyIdentifier = hash\n\
+authorityKeyIdentifier = keyid:always,issuer\n";
         fs::write(&cnf_path, openssl_cnf).context("写入临时 openssl.cnf 失败")?;
 
         let req_out = Command::new("/usr/bin/openssl")
@@ -1373,6 +1376,8 @@ subjectKeyIdentifier = hash\n";
             .args([
                 "pkcs12",
                 "-export",
+                "-name",
+                "Lucidesk Local Code Signing",
                 "-out",
                 &p12_path.to_string_lossy(),
                 "-inkey",
@@ -1437,12 +1442,45 @@ subjectKeyIdentifier = hash\n";
 }
 
 #[cfg(target_os = "macos")]
+fn read_macos_keychain_search_list(domain: &str) -> Vec<String> {
+    let Ok(out) = Command::new("/usr/bin/security")
+        .args(["list-keychains", "-d", domain])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn restore_macos_keychain_search_list(domain: &str, keychains: &[String]) {
+    let mut args: Vec<&str> = Vec::with_capacity(4 + keychains.len());
+    args.extend_from_slice(&["list-keychains", "-d", domain, "-s"]);
+    for kc in keychains {
+        args.push(kc.as_str());
+    }
+    let _ = Command::new("/usr/bin/security").args(&args).output();
+}
+
+#[cfg(target_os = "macos")]
 fn sign_macos_app_bundle_with_store(
     app_bundle: &Path,
     store_dir: &Path,
     run_one_time_tcc_migration: bool,
 ) -> Result<String> {
     use std::os::unix::fs::PermissionsExt;
+
+    static KEYCHAIN_LIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _kc_lock = KEYCHAIN_LIST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     ensure!(
         app_bundle.is_dir(),
@@ -1454,23 +1492,38 @@ fn sign_macos_app_bundle_with_store(
     let (p12_path, sha1_holder, passphrase) = ensure_macos_codesign_identity(store_dir)?;
     let cert_sha1 = sha1_holder.to_string_lossy().to_string();
 
-    // 在独立临时目录创建一次性隔离钥匙串执行签名，完成后立即调用 delete-keychain 销毁，
-    // 零弹窗、不污染用户默认钥匙串列表，且不受跨系统升级钥匙串锁死影响。
-    let kc_dir = std::env::temp_dir().join(format!(
+    // 在独立临时目录创建一次性隔离钥匙串执行签名（canonicalize 消除 /var -> /private/var 软链差异），
+    // 临时挂载进当前域 keychain search list 供 macOS 14/15 Security.framework 检索身份，
+    // 完成后在 Drop 中严格恢复原钥匙串列表并调用 delete-keychain 销毁，零弹窗、零残留。
+    let raw_kc_dir = std::env::temp_dir().join(format!(
         "my_remote_kc_{}_{}",
         std::process::id(),
         rand::random::<u32>()
     ));
-    fs::create_dir_all(&kc_dir)?;
-    let _ = fs::set_permissions(&kc_dir, fs::Permissions::from_mode(0o700));
+    fs::create_dir_all(&raw_kc_dir)?;
+    let _ = fs::set_permissions(&raw_kc_dir, fs::Permissions::from_mode(0o700));
+    let kc_dir = fs::canonicalize(&raw_kc_dir).unwrap_or(raw_kc_dir);
     let kc_path = kc_dir.join("ephemeral_cs.keychain-db");
+
+    let orig_user_kcs = read_macos_keychain_search_list("user");
+    let orig_system_kcs = if crate::engine::is_process_elevated() {
+        Some(read_macos_keychain_search_list("system"))
+    } else {
+        None
+    };
 
     struct EphemeralKeychainGuard {
         kc_dir: PathBuf,
         kc_path: PathBuf,
+        orig_user_kcs: Vec<String>,
+        orig_system_kcs: Option<Vec<String>>,
     }
     impl Drop for EphemeralKeychainGuard {
         fn drop(&mut self) {
+            restore_macos_keychain_search_list("user", &self.orig_user_kcs);
+            if let Some(ref sys_kcs) = self.orig_system_kcs {
+                restore_macos_keychain_search_list("system", sys_kcs);
+            }
             let _ = Command::new("/usr/bin/security")
                 .args(["delete-keychain", &self.kc_path.to_string_lossy()])
                 .output();
@@ -1480,6 +1533,8 @@ fn sign_macos_app_bundle_with_store(
     let _guard = EphemeralKeychainGuard {
         kc_dir: kc_dir.clone(),
         kc_path: kc_path.clone(),
+        orig_user_kcs: orig_user_kcs.clone(),
+        orig_system_kcs: orig_system_kcs.clone(),
     };
 
     let kc_str = kc_path.to_string_lossy().to_string();
@@ -1496,8 +1551,30 @@ fn sign_macos_app_bundle_with_store(
     };
 
     run_sec(&["create-keychain", "-p", &passphrase, &kc_str])?;
-    run_sec(&["set-keychain-settings", &kc_str])?;
+    run_sec(&["set-keychain-settings", "-lut", "7200", &kc_str])?;
     run_sec(&["unlock-keychain", "-p", &passphrase, &kc_str])?;
+
+    // 关键修复：macOS 14/15 的 codesign 即便显式传入 --keychain，也仅在当前激活的 keychain search list
+    // 中枚举 SecIdentity；必须将临时钥匙串前置加入搜索列表（并在 _guard Drop 时无损还原）。
+    let mut user_list_args: Vec<&str> = Vec::with_capacity(5 + orig_user_kcs.len());
+    user_list_args.extend_from_slice(&["list-keychains", "-d", "user", "-s", &kc_str]);
+    for existing in &orig_user_kcs {
+        if existing != &kc_str {
+            user_list_args.push(existing.as_str());
+        }
+    }
+    run_sec(&user_list_args)?;
+    if let Some(ref sys_kcs) = orig_system_kcs {
+        let mut sys_list_args: Vec<&str> = Vec::with_capacity(5 + sys_kcs.len());
+        sys_list_args.extend_from_slice(&["list-keychains", "-d", "system", "-s", &kc_str]);
+        for existing in sys_kcs {
+            if existing != &kc_str {
+                sys_list_args.push(existing.as_str());
+            }
+        }
+        let _ = Command::new("/usr/bin/security").args(&sys_list_args).output();
+    }
+
     run_sec(&[
         "import",
         &p12_path.to_string_lossy(),
@@ -1505,8 +1582,13 @@ fn sign_macos_app_bundle_with_store(
         &kc_str,
         "-P",
         &passphrase,
+        "-f",
+        "pkcs12",
+        "-A",
         "-T",
         "/usr/bin/codesign",
+        "-T",
+        "/usr/bin/security",
     ])?;
     run_sec(&[
         "set-key-partition-list",
@@ -1523,22 +1605,44 @@ fn sign_macos_app_bundle_with_store(
         .args(["-cr", &app_bundle.to_string_lossy()])
         .output();
 
-    let cs_out = Command::new("/usr/bin/codesign")
+    let bundle_str = app_bundle.to_string_lossy().to_string();
+    let mut cs_out = Command::new("/usr/bin/codesign")
         .args([
             "--force",
             "--deep",
+            "--timestamp=none",
             "--keychain",
             &kc_str,
             "--sign",
             &cert_sha1,
-            &app_bundle.to_string_lossy(),
+            &bundle_str,
         ])
         .output()
         .context("调用 /usr/bin/codesign 执行持久证书签名失败")?;
     if !cs_out.status.success() {
+        // 兼容回退：部分 root/daemon 会话下不带 --keychain 直接按已挂载 search list + 唯一 40 位 SHA-1 匹配
+        cs_out = Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--deep",
+                "--timestamp=none",
+                "--sign",
+                &cert_sha1,
+                &bundle_str,
+            ])
+            .output()
+            .context("回退调用 /usr/bin/codesign 执行持久证书签名失败")?;
+    }
+    if !cs_out.status.success() {
+        let diag_ident = Command::new("/usr/bin/security")
+            .args(["find-identity", "-v", &kc_str])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
         bail!(
-            "codesign 签名失败: {}",
-            String::from_utf8_lossy(&cs_out.stderr).trim()
+            "codesign 签名失败: {} (find-identity: {})",
+            String::from_utf8_lossy(&cs_out.stderr).trim(),
+            diag_ident
         );
     }
 
@@ -1763,6 +1867,8 @@ mod tests {
             fs::write(app.join("Contents/Info.plist"), plist).unwrap();
         };
 
+        let kcs_before = read_macos_keychain_search_list("user");
+
         // 模拟 v1.0.0（故意在 Contents/MacOS 混入旧版污染文件验证自动清理）
         let exe_path = macos_dir.join("my-remote-app");
         compile_dummy(11, &exe_path);
@@ -1773,6 +1879,11 @@ mod tests {
         let sha1_v1 = sign_macos_app_bundle_with_store(&app, &store, false).unwrap();
         assert!(!macos_dir.join("README_DEPLOY.txt").exists());
         assert!(!macos_dir.join("run_mesh_unix.sh").exists());
+        assert_eq!(
+            read_macos_keychain_search_list("user"),
+            kcs_before,
+            "一次性签名完成后必须无损还原用户原钥匙串搜索列表，严禁残留临时钥匙串"
+        );
 
         let extract_dr = |bundle: &Path| -> String {
             let out = Command::new("/usr/bin/codesign")
