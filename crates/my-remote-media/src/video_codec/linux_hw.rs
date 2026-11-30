@@ -92,8 +92,9 @@ impl LinuxH264Encoder {
         }
         let gop_str = cfg.gop_frames.max(60).to_string();
         let maxrate_str = cfg.bitrate_bps.to_string();
-        // 将 0..=100 质量映射到 H.264 QP/CRF（quality=72 -> QP 26，静态桌面省流且文字清晰）
-        let qp = (51u32.saturating_sub((cfg.quality.clamp(10, 100) * 35) / 100)).clamp(16, 40);
+        let bufsize_str = cfg.bitrate_bps.saturating_mul(2).to_string();
+        // 将 0..=100 质量映射到 H.264 QP/CRF，并限制最差量化参数 <= 30（杜绝大范围切屏退化出 16×16 宏块方框）
+        let qp = (51u32.saturating_sub((cfg.quality.clamp(10, 100) * 35) / 100)).clamp(16, 30);
         let qp_str = qp.to_string();
 
         cmd.args(["-c:v", codec, "-g", &gop_str, "-bf", "0"]);
@@ -110,12 +111,14 @@ impl LinuxH264Encoder {
                     "vbr",
                     "-cq",
                     &qp_str,
+                    "-qmax",
+                    "30",
                     "-b:v",
                     "0",
                     "-maxrate",
                     &maxrate_str,
                     "-bufsize",
-                    &maxrate_str,
+                    &bufsize_str,
                 ]);
             }
             "h264_vaapi" => {
@@ -129,10 +132,12 @@ impl LinuxH264Encoder {
                     "0",
                     "-global_quality",
                     &qp_str,
+                    "-qmax",
+                    "30",
                     "-maxrate",
                     &maxrate_str,
                     "-bufsize",
-                    &maxrate_str,
+                    &bufsize_str,
                 ]);
             }
             "libx264" => {
@@ -143,10 +148,12 @@ impl LinuxH264Encoder {
                     "zerolatency",
                     "-crf",
                     &qp_str,
+                    "-qmax",
+                    "30",
                     "-maxrate",
                     &maxrate_str,
                     "-bufsize",
-                    &maxrate_str,
+                    &bufsize_str,
                 ]);
             }
             _ => {

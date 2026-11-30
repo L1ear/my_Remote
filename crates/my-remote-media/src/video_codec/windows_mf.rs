@@ -28,6 +28,9 @@ use windows::Win32::System::Variant::VARIANT;
 
 static MF_INIT: Once = Once::new();
 
+/// 硬件 H.264 帧级最高允许量化参数上限（严禁大面积切窗/深浅色切换时退化为 QP 40~51 的 16×16 粗糙宏块方框）
+const MAX_ALLOWED_FRAME_QP: u32 = 30;
+
 fn ensure_mf_started() -> Result<()> {
     let mut init_err: Option<String> = None;
     MF_INIT.call_once(|| unsafe {
@@ -234,6 +237,7 @@ impl MfH264Encoder {
     ) -> Result<Self> {
         let max_fps = cfg.max_fps;
         let bitrate_bps = cfg.bitrate_bps;
+        let peak_bitrate_bps = bitrate_bps.saturating_mul(2);
         let quality = cfg.quality.clamp(10, 100);
         let gop_frames = cfg.gop_frames.max(60);
         unsafe {
@@ -259,13 +263,13 @@ impl MfH264Encoder {
                 }
             }
 
-            // 2. 配置低延迟 + 长 GOP + 质量优先码控 ICodecAPI 参数（关闭 B 帧、半静态不注水、无 2s 周期 IDR 尖峰）
+            // 2. 配置低延迟 + 长 GOP + 质量优先码控 + MaxQP=30 上限（关闭 B 帧、半静态不注水、杜绝大运动 16×16 宏块崩塌）
             let codec_api = transform.cast::<ICodecAPI>().ok();
             let configure_codec_api = |api: &ICodecAPI| -> &'static str {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
-                // 优先采用 Quality 质量码控（静止背景全部编为近 0 字节 P_SKIP）；不支持时平滑回退到 PeakConstrainedVBR / LowDelayVBR
+                // 优先采用 Quality 质量码控（静止背景全部编为近 0 字节 P_SKIP）；不支持时平滑回退到 2.0× 突发窗口的 PeakConstrainedVBR / LowDelayVBR
                 let rc_mode = if api
                     .SetValue(
                         &CODECAPI_AVEncCommonRateControlMode,
@@ -274,7 +278,10 @@ impl MfH264Encoder {
                     .is_ok()
                 {
                     let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(quality));
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bitrate_bps));
+                    let _ = api.SetValue(
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        &VARIANT::from(peak_bitrate_bps),
+                    );
                     "Quality"
                 } else if api
                     .SetValue(
@@ -283,23 +290,31 @@ impl MfH264Encoder {
                     )
                     .is_ok()
                 {
+                    let _ =
+                        api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
                     let _ = api.SetValue(
-                        &CODECAPI_AVEncCommonMeanBitRate,
-                        &VARIANT::from((bitrate_bps / 2).max(1_500_000)),
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        &VARIANT::from(peak_bitrate_bps),
                     );
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(bitrate_bps));
                     "PeakConstrainedVBR"
                 } else {
                     let _ = api.SetValue(
                         &CODECAPI_AVEncCommonRateControlMode,
                         &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
                     );
+                    let _ =
+                        api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bitrate_bps));
                     let _ = api.SetValue(
-                        &CODECAPI_AVEncCommonMeanBitRate,
-                        &VARIANT::from((bitrate_bps / 2).max(1_500_000)),
+                        &CODECAPI_AVEncCommonMaxBitRate,
+                        &VARIANT::from(peak_bitrate_bps),
                     );
                     "LowDelayVBR"
                 };
+                // 锁死最差帧量化参数上限（MaxQP=30），防止 Win+Tab / 深浅色大窗口切换瞬时退化出 16×16 马赛克
+                let _ = api.SetValue(
+                    &CODECAPI_AVEncVideoMaxQP,
+                    &VARIANT::from(MAX_ALLOWED_FRAME_QP),
+                );
                 rc_mode
             };
             let mut active_rc = "Default";
@@ -1058,6 +1073,91 @@ mod tests {
         assert!(
             first_psnr_db >= 30.0,
             "硬件 H.264 文本清晰度 Y-PSNR 过低: {first_psnr_db:.2} dB"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_mf_large_scene_change_stays_high_psnr_without_macroblock_collapse() -> Result<()> {
+        let (w, h) = (2560u32, 1440u32);
+        let make_ui_screen = |light_theme: bool, scroll_y: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let sy = y + scroll_y;
+                let in_line = (sy % 26) >= 6 && (sy % 26) <= 19;
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let glyph = x > 200
+                        && x < w - 200
+                        && in_line
+                        && (((x * 13 + (sy / 26) * 37) % 19) < 8)
+                        && (x % 8 < 5);
+                    let v = if light_theme {
+                        if glyph { 32 } else { 234 }
+                    } else if glyph {
+                        216
+                    } else {
+                        24
+                    };
+                    buf[off] = v;
+                    buf[off + 1] = v;
+                    buf[off + 2] = v;
+                    buf[off + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let mut enc = MfH264Encoder::new(VideoEncoderConfig::for_display(w, h))?;
+        let mut dec = MfH264Decoder::new()?;
+        dec.configure_dimensions(w, h)?;
+
+        let dark_0 = make_ui_screen(false, 0);
+        let light_0 = make_ui_screen(true, 0);
+        let light_scroll = make_ui_screen(true, 48);
+
+        // Windows 异步硬件 MFT 首帧可能缓冲 1 帧后吐包，因此依次送入暗色基线、整屏亮色突变与大幅滚屏并校验最后两帧质量
+        let inputs = [
+            (&dark_0, 0u64, true),
+            (&light_0, 16_667u64, false),
+            (&light_scroll, 33_333u64, false),
+            (&light_scroll, 50_000u64, false),
+        ];
+        let mut decoded_seq = Vec::new();
+        for (src, ts, idr) in inputs {
+            if let Some(pkt) = enc.encode_bgra(src, w, h, ts, idr)? {
+                if let Some(nv12) = dec.decode(&pkt.annex_b, ts)? {
+                    decoded_seq.push(nv12);
+                }
+            }
+        }
+        assert!(
+            decoded_seq.len() >= 2,
+            "Windows MF 大场景切换测试解码产出帧数不足: {}",
+            decoded_seq.len()
+        );
+
+        let mut ref_nv12 = Vec::new();
+        bgra_to_nv12(&light_scroll, w, h, w, h, &mut ref_nv12);
+        let last = decoded_seq.last().unwrap();
+        let mut sse = 0.0f64;
+        for y in 0..h as usize {
+            let rs = &ref_nv12[y * w as usize..(y + 1) * w as usize];
+            let ds = &last.y_plane[y * last.y_stride as usize..y * last.y_stride as usize + w as usize];
+            for (&a, &b) in rs.iter().zip(ds.iter()) {
+                let d = (a as f64) - (b as f64);
+                sse += d * d;
+            }
+        }
+        let mse = sse / (w as f64 * h as f64);
+        let psnr = if mse <= 1e-9 {
+            99.0
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        };
+        assert!(
+            psnr >= 33.0,
+            "Windows MF 大范围深浅色切换+滚屏后 Y-PSNR 过低会出现 16×16 宏块方框: {psnr:.2} dB"
         );
         Ok(())
     }

@@ -954,7 +954,50 @@ fn clear_rects_in_refine_map(
     }
 }
 
+/// 在布尔位图中去重标记绕过硬件 H.264 直通更新过的 32×32 瓦片，维护唯一失步瓦片总数。
+/// 终端连续打字、光标闪烁或小加载图标反复更新同一批瓦片不会重复计数；
+/// 仅当真正有 >= 1/3 屏幕面积与 H.264 参考帧失步（如缓存命中切页）时才触发重同步 IDR。
+fn mark_rects_in_unsynced_grid(
+    unsynced_grid: &mut [bool],
+    unsynced_count: &mut usize,
+    width: u32,
+    height: u32,
+    cols: u32,
+    rects: &[DirtyRect],
+) {
+    if unsynced_grid.is_empty() || cols == 0 {
+        return;
+    }
+    if rects.is_empty() {
+        unsynced_grid.fill(true);
+        *unsynced_count = unsynced_grid.len();
+        return;
+    }
+    let rows = (unsynced_grid.len() / cols as usize) as u32;
+    for rect in rects {
+        let right = rect.x.saturating_add(rect.width).min(width);
+        let bottom = rect.y.saturating_add(rect.height).min(height);
+        if right <= rect.x || bottom <= rect.y {
+            continue;
+        }
+        let r0 = rect.y / DEFAULT_TILE_SIZE;
+        let r1 = bottom.div_ceil(DEFAULT_TILE_SIZE).min(rows);
+        let c0 = (rect.x / DEFAULT_TILE_SIZE) as usize;
+        let c1 = (right.div_ceil(DEFAULT_TILE_SIZE) as usize).min(cols as usize);
+        for row in r0..r1 {
+            let base = (row * cols) as usize;
+            for cell in &mut unsynced_grid[base + c0..base + c1] {
+                if !*cell {
+                    *cell = true;
+                    *unsynced_count += 1;
+                }
+            }
+        }
+    }
+}
+
 /// 仅提取已经静止超过 `min_age_ms` 的成熟脏瓦片（逐瓦片独立老化，不因屏幕其他区域微动而被饿死）
+/// 返回 `(本批成熟瓦片, 是否仍有任何待锐化瓦片, 是否仍有已成熟待排空的下一批瓦片)`
 fn take_next_mature_refine_chunk(
     refine_at_ms: &mut [u64],
     width: u32,
@@ -964,9 +1007,10 @@ fn take_next_mature_refine_chunk(
     now_ms: u64,
     min_age_ms: u64,
     max_tiles: usize,
-) -> (Vec<DirtyRect>, bool) {
+) -> (Vec<DirtyRect>, bool, bool) {
     let mut chunk = Vec::new();
     let mut any_remaining = false;
+    let mut more_mature = false;
     for row in 0..rows {
         let y = row * DEFAULT_TILE_SIZE;
         let th = (height - y).min(DEFAULT_TILE_SIZE);
@@ -977,22 +1021,27 @@ fn take_next_mature_refine_chunk(
                 continue;
             }
             let mature = stamp == 1 || now_ms.saturating_sub(stamp) >= min_age_ms;
-            if mature && chunk.len() < max_tiles {
-                refine_at_ms[idx] = 0;
-                let x = col * DEFAULT_TILE_SIZE;
-                let tw = (width - x).min(DEFAULT_TILE_SIZE);
-                chunk.push(DirtyRect {
-                    x,
-                    y,
-                    width: tw,
-                    height: th,
-                });
+            if mature {
+                if chunk.len() < max_tiles {
+                    refine_at_ms[idx] = 0;
+                    let x = col * DEFAULT_TILE_SIZE;
+                    let tw = (width - x).min(DEFAULT_TILE_SIZE);
+                    chunk.push(DirtyRect {
+                        x,
+                        y,
+                        width: tw,
+                        height: th,
+                    });
+                } else {
+                    any_remaining = true;
+                    more_mature = true;
+                }
             } else {
                 any_remaining = true;
             }
         }
     }
-    (chunk, any_remaining)
+    (chunk, any_remaining, more_mature)
 }
 
 #[derive(Clone)]
@@ -1057,6 +1106,7 @@ async fn video(
         let mut actively_draining_refine = false;
         let mut has_captured_any = false;
         let mut need_h264_idr = true;
+        let mut h264_unsynced_grid = vec![false; (cols * rows) as usize];
         let mut h264_unsynced_tiles: usize = 0;
         let mut last_h264_idr_ms: u64 = 0;
         let mut last_mode = u8_to_color_mode(mode_atomic.load(Ordering::Relaxed));
@@ -1092,7 +1142,7 @@ async fn video(
                 if bgra.len() != (width as usize) * (height as usize) * 4 {
                     return Ok(true);
                 }
-                let (chunk, more) = take_next_mature_refine_chunk(
+                let (chunk, any_remaining, more_mature) = take_next_mature_refine_chunk(
                     pending_refine_at_ms,
                     width,
                     height,
@@ -1102,11 +1152,11 @@ async fn video(
                     REFINE_IDLE_DELAY_MS,
                     REFINE_CHUNK_MAX_TILES,
                 );
-                *has_pending_refine = more;
+                *has_pending_refine = any_remaining;
                 if chunk.is_empty() {
                     return Ok(true);
                 }
-                *actively_draining_refine = more;
+                *actively_draining_refine = more_mature;
                 if let Some((pkt, stats)) = tile_encoder.encode_batch_cached(
                     *id,
                     now_us(),
@@ -1186,6 +1236,7 @@ async fn video(
                 actively_draining_refine = false;
                 has_captured_any = false;
                 need_h264_idr = true;
+                h264_unsynced_grid = vec![false; (cols * rows) as usize];
                 h264_unsynced_tiles = 0;
                 last_h264_idr_ms = 0;
                 ambient_small_streak = 0;
@@ -1323,7 +1374,14 @@ async fn video(
 
                         if direct_batch_444 {
                             consecutive_h264_frames = 0;
-                            h264_unsynced_tiles = h264_unsynced_tiles.saturating_add(changed.len());
+                            mark_rects_in_unsynced_grid(
+                                &mut h264_unsynced_grid,
+                                &mut h264_unsynced_tiles,
+                                width,
+                                height,
+                                cols,
+                                &changed,
+                            );
                             if let Some((pkt, _stats)) = tile_encoder.encode_batch_cached(
                                 id,
                                 timestamp_us,
@@ -1381,7 +1439,10 @@ async fn video(
                             Ok(Some(h264)) => {
                                 let was_full = force_full;
                                 need_h264_idr = false;
-                                h264_unsynced_tiles = 0;
+                                if h264_unsynced_tiles > 0 {
+                                    h264_unsynced_grid.fill(false);
+                                    h264_unsynced_tiles = 0;
+                                }
                                 if h264.is_keyframe {
                                     last_h264_idr_ms = tick_ms;
                                 }
@@ -1531,8 +1592,14 @@ async fn video(
                                 );
                             }
                             need_h264_idr = false;
-                            h264_unsynced_tiles =
-                                h264_unsynced_tiles.saturating_add(changed.len());
+                            mark_rects_in_unsynced_grid(
+                                &mut h264_unsynced_grid,
+                                &mut h264_unsynced_tiles,
+                                width,
+                                height,
+                                cols,
+                                if force_full { &[] } else { &changed },
+                            );
                             if tx.blocking_send(pkt).is_err() {
                                 break;
                             }
@@ -1680,5 +1747,78 @@ mod tests {
         observed.context("未观察到远端 F24 按下")?;
         assert!(!is_down(), "断线后 F24 仍被按住");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod refine_sync_tests {
+    use super::*;
+
+    #[test]
+    fn unsynced_grid_deduplicates_repeated_typing_and_detects_large_tab_switch() {
+        let (w, h) = (1920u32, 1080u32);
+        let cols = w.div_ceil(DEFAULT_TILE_SIZE);
+        let rows = h.div_ceil(DEFAULT_TILE_SIZE);
+        let total = (cols * rows) as usize;
+        let mut grid = vec![false; total];
+        let mut count = 0usize;
+
+        // 模拟终端同一行连续打字 300 帧（每次 8 块瓦片）：若简单累加会达到 2400 > total/3，去重后恒为 8
+        let typing_line: Vec<DirtyRect> = (0..8u32)
+            .map(|c| DirtyRect {
+                x: c * 32,
+                y: 64,
+                width: 32,
+                height: 32,
+            })
+            .collect();
+        for _ in 0..300 {
+            mark_rects_in_unsynced_grid(&mut grid, &mut count, w, h, cols, &typing_line);
+        }
+        assert_eq!(count, 8);
+        assert!(count * 3 < total, "连续打字不应误触发整屏重同步 IDR");
+
+        // 模拟 Alt+Tab 缓存切窗覆盖上半屏：唯一失步瓦片数立即达到 >= 1/3 屏幕阈值
+        mark_rects_in_unsynced_grid(
+            &mut grid,
+            &mut count,
+            w,
+            h,
+            cols,
+            &[DirtyRect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h / 2,
+            }],
+        );
+        assert!(count * 3 >= total, "大范围直通切页后应准确触发 H.264 参考帧重同步");
+    }
+
+    #[test]
+    fn refine_chunk_only_requests_1ms_burst_when_mature_tiles_remain() {
+        let (w, h) = (320u32, 160u32); // 10×5 = 50 tiles
+        let (cols, rows) = (10u32, 5u32);
+        let mut stamps = vec![0u64; 50];
+        // 前 6 块已满 120ms（stamp=100, now=250），最后 2 块刚进入 NV12 未成熟（stamp=220）
+        for s in &mut stamps[0..6] {
+            *s = 100;
+        }
+        stamps[48] = 220;
+        stamps[49] = 220;
+
+        // 第 1 批限额 4 块：取出 4 块成熟瓦片，还剩 2 块成熟瓦片 -> more_mature=true
+        let (c1, rem1, mature1) =
+            take_next_mature_refine_chunk(&mut stamps, w, h, cols, rows, 250, 120, 4);
+        assert_eq!(c1.len(), 4);
+        assert!(rem1);
+        assert!(mature1, "仍有已成熟瓦片待排空时应保持 1ms 极速节拍");
+
+        // 第 2 批限额 4 块：取出剩余 2 块成熟瓦片，仅剩 2 块未成熟瓦片 -> rem2=true 但 more_mature=false
+        let (c2, rem2, mature2) =
+            take_next_mature_refine_chunk(&mut stamps, w, h, cols, rows, 250, 120, 4);
+        assert_eq!(c2.len(), 2);
+        assert!(rem2, "仍有未满 120ms 的瓦片待后续老化");
+        assert!(!mature2, "仅剩未成熟瓦片时应恢复 16ms 常态节拍而非 1ms 空轮询");
     }
 }
