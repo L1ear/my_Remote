@@ -554,6 +554,27 @@ impl EngineRuntime {
         )
     }
 
+    /// 自动回收已自然退出（对端断开、拨号超时或退回密码框）的会话任务句柄，防止残留僵尸 `ActiveSessionTask`
+    fn reap_finished_session(&mut self) {
+        if self
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.task.is_finished())
+        {
+            self.active_session = None;
+        }
+    }
+
+    /// 判定当前是否存在真正已建立且运行中的远控会话（排除已结束的旧句柄、拨号中与密码弹窗态）
+    fn has_live_connected_session(&mut self) -> bool {
+        self.reap_finished_session();
+        self.active_session.is_some()
+            && matches!(
+                self.state.lock().unwrap().session_status,
+                SessionStatus::Connected(_)
+            )
+    }
+
     /// 连接建立期间以 200ms 轻量刷新对端链路模式，确保 P2P 打洞成功瞬间触发 QUIC 快速竞速重探
     async fn refresh_peer_modes_fast(&mut self) {
         if win_service::query_service_state().is_active() {
@@ -1871,6 +1892,7 @@ async fn engine_loop(
     fast_connect_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        rt.reap_finished_session();
         let connecting_now = rt.is_connecting();
         tokio::select! {
             _ = ticker.tick() => {
@@ -2190,10 +2212,17 @@ async fn engine_loop(
                         let Some(upd) = available else {
                             continue;
                         };
-                        // 正在远控会话中先提醒断开，避免热替换中途直接关窗丢操作
-                        if rt.active_session.is_some() {
+                        // 仅当存在已建立且运行中的远控桌面会话时提醒先断开，避免热替换中途直接关窗丢操作；
+                        // 若历史会话早已自然结束、或仅停留在未建连的拨号/密码框阶段，则自动清理后直接更新。
+                        if rt.has_live_connected_session() {
                             rt.set_toast("请先断开当前远控会话后再执行更新安装", true);
                             continue;
+                        }
+                        if rt.active_session.is_some()
+                            || !matches!(rt.state.lock().unwrap().session_status, SessionStatus::Idle)
+                        {
+                            rt.cancel_or_disconnect_session().await;
+                            rt.state.lock().unwrap().session_status = SessionStatus::Idle;
                         }
                         let mirror = rt.config.update_mirror_prefix.clone();
                         let state_c = rt.state.clone();
@@ -2303,6 +2332,7 @@ async fn engine_loop(
                         rt.cancel_or_disconnect_session().await;
                     }
                     EngineCommand::DismissPasswordPrompt => {
+                        rt.reap_finished_session();
                         rt.state.lock().unwrap().session_status = SessionStatus::Idle;
                         rt.notify(GuiWake::StateChanged);
                     }
@@ -2328,5 +2358,87 @@ async fn engine_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_runtime() -> EngineRuntime {
+        let cfg = AppConfig::default();
+        EngineRuntime {
+            state: Arc::new(Mutex::new(EngineUiSnapshot::new(cfg.clone()))),
+            config: cfg,
+            frames: Arc::new(Mutex::new(FrameBufferState::default())),
+            input_tx: Arc::new(Mutex::new(None)),
+            clipboard_sync: Arc::new(Mutex::new(None)),
+            wake: Arc::new(|_| {}),
+            running_host: None,
+            active_session: None,
+            latest_peer_modes: Arc::new(Mutex::new(HashMap::new())),
+            last_host_bind_attempt: Instant::now(),
+            synced_user_creds_to_svc: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn finished_or_non_connected_session_never_blocks_update() {
+        let mut rt = dummy_runtime();
+
+        // 1. 模拟历史远控任务因对端断开/拨号超时/密码提示已自然结束
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
+        let finished_task = tokio::spawn(async {});
+        tokio::task::yield_now().await;
+        assert!(finished_task.is_finished());
+
+        rt.active_session = Some(ActiveSessionTask {
+            cancel_tx,
+            ctrl_tx,
+            task: finished_task,
+        });
+        assert!(!rt.has_live_connected_session());
+        assert!(rt.active_session.is_none());
+
+        // 2. 即使后台拨号任务仍在运行，只要尚未进入 Connected 状态也不应误报“正在远控”
+        let (cancel_tx2, mut cancel_rx2) = watch::channel(false);
+        let (ctrl_tx2, _ctrl_rx2) = mpsc::channel(4);
+        let pending_task = tokio::spawn(async move {
+            let _ = cancel_rx2.changed().await;
+        });
+        rt.active_session = Some(ActiveSessionTask {
+            cancel_tx: cancel_tx2,
+            ctrl_tx: ctrl_tx2,
+            task: pending_task,
+        });
+        rt.state.lock().unwrap().session_status = SessionStatus::Connecting {
+            target_name: "peer".to_string(),
+            target_ip: "10.126.126.2".to_string(),
+            stage: "dialing".to_string(),
+        };
+        assert!(!rt.has_live_connected_session());
+
+        // 3. 真正处于 Connected 且任务存活时，正确拦截提醒先断开
+        rt.state.lock().unwrap().session_status = SessionStatus::Connected(ConnectedSessionInfo {
+            host_name: "peer".to_string(),
+            host_ip: "10.126.126.2".to_string(),
+            host_os: PlatformOs::Windows,
+            desktop_size: (1920, 1080),
+            view_only: false,
+            color_mode: ColorMode::BuildToLossless444,
+            codec_label: "H.264 硬解 + 4:4:4".to_string(),
+            rtt_ms: 5.0,
+            fps: 60.0,
+            mbps: 8.0,
+            link_mode: LinkMode::P2pDirect,
+            display_state: None,
+            remote_cursor: ResolvedCursor::Standard(my_remote_proto::StandardCursor::Default),
+            clipboard_transfer: None,
+        });
+        assert!(rt.has_live_connected_session());
+
+        rt.cancel_or_disconnect_session().await;
+        assert!(!rt.has_live_connected_session());
     }
 }
