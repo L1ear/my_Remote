@@ -589,7 +589,11 @@ impl VideoEncoder for MfH264Encoder {
                 }
             }
 
-            if let Some(annex_b) = latest_annex_b {
+            if let Some(mut annex_b) = latest_annex_b {
+                if let Some(rewritten) = super::sps_vui::rewrite_annex_b_sps_zero_latency(&annex_b)
+                {
+                    annex_b = rewritten;
+                }
                 let is_keyframe = annex_b_contains_idr(&annex_b);
                 return Ok(Some(EncodedH264Frame {
                     annex_b,
@@ -620,7 +624,10 @@ impl VideoEncoder for MfH264Encoder {
                 combined = Some(bytes);
             }
         }
-        if let Some(annex_b) = combined {
+        if let Some(mut annex_b) = combined {
+            if let Some(rewritten) = super::sps_vui::rewrite_annex_b_sps_zero_latency(&annex_b) {
+                annex_b = rewritten;
+            }
             let is_keyframe = annex_b_contains_idr(&annex_b);
             Ok(Some(EncodedH264Frame {
                 annex_b,
@@ -646,6 +653,7 @@ pub struct MfH264Decoder {
     target_w: u32,
     target_h: u32,
     stride: u32,
+    has_decoded_any: bool,
 }
 
 unsafe impl Send for MfH264Decoder {}
@@ -685,9 +693,10 @@ impl MfH264Decoder {
         unsafe {
             let transform: IMFTransform = act.ActivateObject()?;
 
-            // 开启极速低延迟解码（不囤帧，收到一帧立解一帧）
+            // 开启极速低延迟解码 + 单工作线程零流水线排队（不囤帧，收到一帧立解一帧）
             if let Ok(api) = transform.cast::<ICodecAPI>() {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
+                let _ = api.SetValue(&CODECAPI_AVDecNumWorkerThreads, &VARIANT::from(1u32));
             }
             if let Ok(attrs) = transform.GetAttributes() {
                 let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
@@ -712,6 +721,7 @@ impl MfH264Decoder {
                 target_w: 0,
                 target_h: 0,
                 stride: 0,
+                has_decoded_any: false,
             };
             this.configure_nv12_output()?;
             this.transform
@@ -918,13 +928,24 @@ impl VideoDecoder for MfH264Decoder {
         if annex_b.is_empty() {
             return Ok(None);
         }
+        // WebRTC SpsVuiRewriter 同款兜底：无论发送端是新版还是旧版 macOS VideoToolbox / FFmpeg，
+        // 均在送入 CMSH264DecoderMFT 前确保 SPS 带有 max_num_reorder_frames=0，彻底杜绝 DPB 扣留旧帧导致闪回！
+        let rewritten = super::sps_vui::rewrite_annex_b_sps_zero_latency(annex_b);
+        let payload = rewritten.as_deref().unwrap_or(annex_b);
+        let is_idr = annex_b_contains_idr(payload);
+
         unsafe {
-            let buf = MFCreateMemoryBuffer(annex_b.len() as u32)?;
+            // 新一轮 IDR 关键帧独立成组：送入前先清空解码器内部 DPB 残留历史帧，双重杜绝跨段旧画面闪出
+            if self.has_decoded_any && is_idr {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            }
+
+            let buf = MFCreateMemoryBuffer(payload.len() as u32)?;
             let mut ptr = std::ptr::null_mut();
             buf.Lock(&mut ptr, None, None)?;
-            std::ptr::copy_nonoverlapping(annex_b.as_ptr(), ptr, annex_b.len());
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
             buf.Unlock()?;
-            buf.SetCurrentLength(annex_b.len() as u32)?;
+            buf.SetCurrentLength(payload.len() as u32)?;
 
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buf)?;
@@ -943,6 +964,9 @@ impl VideoDecoder for MfH264Decoder {
         let mut latest = None;
         while let Some(frame) = self.pull_decoded_frame()? {
             latest = Some(frame);
+        }
+        if latest.is_some() {
+            self.has_decoded_any = true;
         }
         Ok(latest)
     }
@@ -1159,6 +1183,66 @@ mod tests {
             psnr >= 33.0,
             "Windows MF 大范围深浅色切换+滚屏后 Y-PSNR 过低会出现 16×16 宏块方框: {psnr:.2} dB"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_mf_decoder_never_flashes_back_old_frame_across_paused_episodes() -> Result<()> {
+        let (w, h) = (1280u32, 720u32);
+        let solid = |v: u8| -> Vec<u8> {
+            let mut b = vec![v; (w * h * 4) as usize];
+            for px in b.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            b
+        };
+        let dark = solid(20); // Y ≈ 33
+        let bright = solid(232); // Y ≈ 215
+        let mid = solid(128); // Y ≈ 126
+
+        let mut enc = MfH264Encoder::new(VideoEncoderConfig::for_display(w, h))?;
+        let mut dec = MfH264Decoder::new()?;
+        dec.configure_dimensions(w, h)?;
+
+        // 采集 4 个确定性编码包：F0(IDR 暗色)、F1(P 暗色)、F2(P 亮色突变，模拟暂停数秒后恢复大运动)、F3(IDR 中灰)
+        let mut raw_pkts = Vec::new();
+        for (src, ts, idr) in [
+            (&dark, 0u64, true),
+            (&dark, 16_667u64, false),
+            (&bright, 5_000_000u64, false),
+            (&mid, 6_000_000u64, true),
+            (&mid, 6_016_667u64, false),
+        ] {
+            if let Some(pkt) = enc.encode_bgra(src, w, h, ts, idr)? {
+                raw_pkts.push((ts, pkt));
+            }
+        }
+        assert!(raw_pkts.len() >= 4, "编码测试包不足: {}", raw_pkts.len());
+
+        // 将首帧 SPS 的 VUI restriction 剥离，模拟外部未打补丁硬件编码器（如旧版裸 VideoToolbox）发来的码流，
+        // 验证 MfH264Decoder 内置 SpsVuiRewriter 兜底后每一帧均严格 1-in-1-out 当场输出，绝不吐出上一轮囤积的旧暗色帧！
+        for (idx, (ts, pkt)) in raw_pkts.iter().enumerate() {
+            let stream_bytes = if idx == 0 {
+                crate::video_codec::sps_vui::tests::strip_annex_b_sps_vui_for_test(&pkt.annex_b)
+            } else {
+                pkt.annex_b.clone()
+            };
+            let decoded = dec
+                .decode(&stream_bytes, *ts)?
+                .unwrap_or_else(|| panic!("第 {idx} 帧送入后应立即 1-in-1-out 解码输出，不得滞留在 DPB"));
+            let avg_y: f64 = decoded.y_plane.iter().take(4096).map(|&y| y as f64).sum::<f64>() / 4096.0;
+            if *ts == 5_000_000 {
+                assert!(
+                    avg_y > 185.0,
+                    "暂停后大范围切亮色 P 帧不得闪回旧暗色帧！实测 avg_y={avg_y:.1}"
+                );
+            } else if *ts == 6_000_000 {
+                assert!(
+                    (105.0..=145.0).contains(&avg_y),
+                    "新 IDR 帧前必须清空 DPB，直接呈现中灰新画面！实测 avg_y={avg_y:.1}"
+                );
+            }
+        }
         Ok(())
     }
 }

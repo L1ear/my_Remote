@@ -422,9 +422,26 @@ impl Default for CursorMonitor {
     }
 }
 
+/// 将明确为预乘 Alpha (`PremultipliedLast` RGBA) 的像素原地还原为直通 RGBA（不做启发式提前跳过，免疫 ColorSync 1-ulp 舍入）
+#[cfg(any(target_os = "macos", test))]
+fn unpremultiply_rgba_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+}
+
 /// 若 32bpp 光标像素为 Windows/X11 常见的预乘 Alpha（所有半透明像素均满足 R,G,B <= A），
 /// 转为直通 RGBA，避免主控端 `from_rgba_unmultiplied` 二次预乘产生黑边发灰。
-#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn unpremultiply_cursor_rgba_if_needed(rgba: &mut [u8]) {
     let mut has_partial = false;
     for px in rgba.chunks_exact(4) {
@@ -890,8 +907,12 @@ mod macos_cursor {
     use std::ffi::{c_char, c_void};
     use std::ptr;
 
-    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
-    const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 2 << 12;
+    // Apple CoreGraphics <CGImage.h>:
+    // - kCGImageAlphaPremultipliedLast = 1
+    // - kCGBitmapByteOrder32Big = 4 << 12 (0x4000) -> 内存中严格按 [R, G, B, A] 字节排列
+    //   （注意：2 << 12 为 kCGBitmapByteOrder32Little，会导致字节变为 [A, B, G, R]，使黑底 R=0 被误作 Alpha=0 镂空！）
+    pub(super) const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    pub(super) const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -1011,17 +1032,30 @@ mod macos_cursor {
             let cgimg_fn: unsafe extern "C" fn(
                 *const c_void,
                 *const c_void,
-                *mut c_void,
+                *mut CGRect,
                 *const c_void,
                 *const c_void,
             ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-            let cgimg = cgimg_fn(
-                img,
-                sel_registerName(b"CGImageForProposedRect:context:hints:\0".as_ptr().cast()),
-                ptr::null_mut(),
-                ptr::null(),
-                ptr::null(),
-            );
+            let cgimg_sel =
+                sel_registerName(b"CGImageForProposedRect:context:hints:\0".as_ptr().cast());
+            let mut proposed_2x = CGRect {
+                x: 0.0,
+                y: 0.0,
+                w: (ns_sz.width * 2.0).round(),
+                h: (ns_sz.height * 2.0).round(),
+            };
+            let mut cgimg = if ns_sz.width >= 8.0
+                && ns_sz.width <= 64.0
+                && ns_sz.height >= 8.0
+                && ns_sz.height <= 64.0
+            {
+                cgimg_fn(img, cgimg_sel, &mut proposed_2x, ptr::null(), ptr::null())
+            } else {
+                ptr::null_mut()
+            };
+            if cgimg.is_null() {
+                cgimg = cgimg_fn(img, cgimg_sel, ptr::null_mut(), ptr::null(), ptr::null());
+            }
             if cgimg.is_null() {
                 return None;
             }
@@ -1062,7 +1096,7 @@ mod macos_cursor {
             );
             CGContextRelease(ctx);
 
-            super::unpremultiply_cursor_rgba_if_needed(&mut rgba);
+            super::unpremultiply_rgba_in_place(&mut rgba);
             super::compute_visible_bounds(w as u16, h as u16, &rgba)?;
 
             let sx = if ns_sz.width > 0.5 {
@@ -1535,5 +1569,19 @@ mod tests {
         assert_eq!((dw, dh, hx, hy), (96, 96, 20, 10));
         assert_eq!(out.len(), 96 * 96 * 4);
         assert_eq!(&out[0..4], &[255, 255, 255, 255]);
+
+        // macOS PremultipliedLast + ByteOrder32Big (4 << 12 = 0x4000) 黑底白边+半透明阴影像素校验：
+        // 黑底 (0,0,0,255) 必须保持 Alpha=255 实心黑，绝不可退化为镂空透明！
+        let mut mac_arrow = vec![
+            0, 0, 0, 255, // 实心黑内部
+            255, 255, 255, 255, // 实心白描边
+            0, 0, 0, 64, // 半透明黑投影
+            128, 128, 128, 128, // 50% 抗锯齿白边
+        ];
+        unpremultiply_rgba_in_place(&mut mac_arrow);
+        assert_eq!(&mac_arrow[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&mac_arrow[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&mac_arrow[8..12], &[0, 0, 0, 64]);
+        assert_eq!(&mac_arrow[12..16], &[255, 255, 255, 128]);
     }
 }

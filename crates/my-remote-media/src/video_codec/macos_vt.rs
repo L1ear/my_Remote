@@ -338,8 +338,19 @@ extern "C" fn vt_encode_callback(
                     && !ptr_ps.is_null()
                     && sz_ps > 0
                 {
+                    let ps_slice = std::slice::from_raw_parts(ptr_ps, sz_ps);
                     annex_b.extend_from_slice(&[0, 0, 0, 1]);
-                    annex_b.extend_from_slice(std::slice::from_raw_parts(ptr_ps, sz_ps));
+                    if (ps_slice[0] & 0x1F) == 7 {
+                        if let Some(rewritten) =
+                            super::sps_vui::rewrite_sps_nal_zero_latency(ps_slice)
+                        {
+                            annex_b.extend_from_slice(&rewritten);
+                        } else {
+                            annex_b.extend_from_slice(ps_slice);
+                        }
+                    } else {
+                        annex_b.extend_from_slice(ps_slice);
+                    }
                 }
             }
         }
@@ -417,18 +428,55 @@ impl VtH264Encoder {
                 CFDictionarySetValue(src_attrs, kCVPixelBufferPixelFormatTypeKey, pix_num);
             }
 
-            let status = VTCompressionSessionCreate(
+            // 优先在创建会话时启用 Apple Silicon 专用低延迟硬件码控规范（EnableLowLatencyRateControl），
+            // 若旧款机型不支持则平滑回退到默认硬件会话创建。
+            let enc_spec = CFDictionaryCreateMutable(
+                ptr::null(),
+                1,
+                ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
+            );
+            let ll_rc_key = CFStringCreateWithCString(
+                ptr::null(),
+                c"EnableLowLatencyRateControl".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if !enc_spec.is_null() && !ll_rc_key.is_null() {
+                CFDictionarySetValue(enc_spec, ll_rc_key, kCFBooleanTrue);
+            }
+            let mut status = VTCompressionSessionCreate(
                 ptr::null(),
                 enc_w as i32,
                 enc_h as i32,
                 K_CM_VIDEO_CODEC_H264,
-                ptr::null(),
+                enc_spec as CFDictionaryRef,
                 src_attrs as CFDictionaryRef,
                 ptr::null(),
                 vt_encode_callback,
                 slot_ptr,
                 &mut session,
             );
+            if status != 0 || session.is_null() {
+                session = ptr::null_mut();
+                status = VTCompressionSessionCreate(
+                    ptr::null(),
+                    enc_w as i32,
+                    enc_h as i32,
+                    K_CM_VIDEO_CODEC_H264,
+                    ptr::null(),
+                    src_attrs as CFDictionaryRef,
+                    ptr::null(),
+                    vt_encode_callback,
+                    slot_ptr,
+                    &mut session,
+                );
+            }
+            if !ll_rc_key.is_null() {
+                CFRelease(ll_rc_key);
+            }
+            if !enc_spec.is_null() {
+                CFRelease(enc_spec as CFTypeRef);
+            }
             if !pix_num.is_null() {
                 CFRelease(pix_num);
             }
@@ -446,6 +494,38 @@ impl VtH264Encoder {
                 kVTCompressionPropertyKey_AllowFrameReordering,
                 kCFBooleanFalse,
             );
+            // 强制锁死内部最大帧延迟为 0（不支持 0 的驱动回退为 1），彻底禁止编码器内部 lookahead 囤帧
+            let delay_key = CFStringCreateWithCString(
+                ptr::null(),
+                c"MaxFrameDelayCount".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if !delay_key.is_null() {
+                let zero_delay: i32 = 0;
+                let zero_num = CFNumberCreate(
+                    ptr::null(),
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&zero_delay as *const i32).cast(),
+                );
+                let mut set_ok = false;
+                if !zero_num.is_null() {
+                    set_ok = VTSessionSetProperty(session, delay_key, zero_num) == 0;
+                    CFRelease(zero_num);
+                }
+                if !set_ok {
+                    let one_delay: i32 = 1;
+                    let one_num = CFNumberCreate(
+                        ptr::null(),
+                        K_CF_NUMBER_SINT32_TYPE,
+                        (&one_delay as *const i32).cast(),
+                    );
+                    if !one_num.is_null() {
+                        let _ = VTSessionSetProperty(session, delay_key, one_num);
+                        CFRelease(one_num);
+                    }
+                }
+                CFRelease(delay_key);
+            }
             if VTSessionSetProperty(
                 session,
                 kVTCompressionPropertyKey_ProfileLevel,
@@ -719,7 +799,8 @@ impl VideoEncoder for VtH264Encoder {
             }
             CVPixelBufferRelease(pb);
             ensure!(status == 0, "VTCompressionSessionEncodeFrame 失败 ({status})");
-            let _ = VTCompressionSessionCompleteFrames(self.session, pts);
+            // 传入 CMTime::invalid() 强制同步排空全部在途帧，确保暂停前绝无尾帧残留于编码器内部
+            let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::invalid());
         }
 
         if let Some(annex_b) = self.slot.last_packet.lock().unwrap().take() {
@@ -928,8 +1009,10 @@ impl VideoDecoder for VtH264Decoder {
             }
             match nal[0] & 0x1F {
                 7 => {
-                    if self.sps != nal {
-                        self.sps = nal.to_vec();
+                    let normalized = super::sps_vui::rewrite_sps_nal_zero_latency(nal)
+                        .unwrap_or_else(|| nal.to_vec());
+                    if self.sps != normalized {
+                        self.sps = normalized;
                         sps_changed = true;
                     }
                 }

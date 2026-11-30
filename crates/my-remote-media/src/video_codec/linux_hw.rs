@@ -259,6 +259,10 @@ impl VideoEncoder for LinuxH264Encoder {
                 while let Ok(more) = self.rx.try_recv() {
                     annex_b.extend_from_slice(&more);
                 }
+                if let Some(rewritten) = super::sps_vui::rewrite_annex_b_sps_zero_latency(&annex_b)
+                {
+                    annex_b = rewritten;
+                }
                 let is_keyframe = annex_b_contains_idr(&annex_b);
                 Ok(Some(EncodedH264Frame {
                     annex_b,
@@ -317,6 +321,8 @@ impl LinuxH264Decoder {
                 "nobuffer",
                 "-flags",
                 "low_delay",
+                "-threads",
+                "1",
                 "-hwaccel",
                 "auto",
                 "-f",
@@ -391,7 +397,8 @@ impl VideoDecoder for LinuxH264Decoder {
             return Ok(None);
         }
         if let Some(stdin) = &mut self.stdin {
-            stdin.write_all(annex_b)?;
+            let rewritten = super::sps_vui::rewrite_annex_b_sps_zero_latency(annex_b);
+            stdin.write_all(rewritten.as_deref().unwrap_or(annex_b))?;
             stdin.flush()?;
         }
         let Some(rx) = &self.rx else {

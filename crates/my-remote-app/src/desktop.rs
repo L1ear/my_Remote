@@ -1109,6 +1109,7 @@ async fn video(
         let mut h264_unsynced_grid = vec![false; (cols * rows) as usize];
         let mut h264_unsynced_tiles: usize = 0;
         let mut last_h264_idr_ms: u64 = 0;
+        let mut last_h264_emit_ms: u64 = 0;
         let mut last_mode = u8_to_color_mode(mode_atomic.load(Ordering::Relaxed));
         let mut id = 0u64;
         let mut ambient_small_streak = 0u32;
@@ -1239,6 +1240,7 @@ async fn video(
                 h264_unsynced_grid = vec![false; (cols * rows) as usize];
                 h264_unsynced_tiles = 0;
                 last_h264_idr_ms = 0;
+                last_h264_emit_ms = 0;
                 ambient_small_streak = 0;
                 tile_encoder.reset();
                 if let VideoOutput::Primary {
@@ -1427,18 +1429,31 @@ async fn video(
                         }
 
                         // 4. 动态大变化 / 首帧 / 滚动 / 拖窗 / 视频：走长 GOP 高质量硬件 H.264 60 FPS！
-                        // 若此前通过 4:4:4 直通路径累计改写了 >= 1/3 屏幕（如缓存命中切页），而硬件 H.264 参考帧仍停留在旧窗口，
-                        // 主动请求一次 IDR 重建干净参考帧，避免跨窗口强编 P 帧残差造成宏块劣化。
+                        // 在以下三种跨态跃迁下主动请求干净 IDR（400ms 冷却保护），彻底杜绝旧参考帧残差与跨段旧帧闪回：
+                        // a) 4:4:4 直通已累计改写 >= 1/3 屏幕；
+                        // b) H.264 刚从静默/4:4:4 唤醒，且历史失步瓦片 + 本帧变化合计 >= 1/3 屏幕；
+                        // c) H.264 已静默 >= 500ms 后突发 >= 35% 整屏切页（如 Cmd+Tab、Mission Control、浏览器切页）。
                         let total_tiles = (cols as usize) * (rows as usize);
-                        let resync_idr = h264_unsynced_tiles * 3 >= total_tiles
-                            && (last_h264_idr_ms == 0
-                                || tick_ms.saturating_sub(last_h264_idr_ms) >= 400);
+                        let idr_cooldown_ok = last_h264_idr_ms == 0
+                            || tick_ms.saturating_sub(last_h264_idr_ms) >= 400;
+                        let wake_combined_resync = consecutive_h264_frames == 0
+                            && h264_unsynced_tiles > 0
+                            && h264_unsynced_tiles.saturating_add(changed.len()) * 3 >= total_tiles;
+                        let wake_scene_cut_idr = consecutive_h264_frames == 0
+                            && last_h264_emit_ms > 0
+                            && tick_ms.saturating_sub(last_h264_emit_ms) >= 500
+                            && changed.len().saturating_mul(100) >= total_tiles.saturating_mul(35);
+                        let resync_idr = idr_cooldown_ok
+                            && (h264_unsynced_tiles * 3 >= total_tiles
+                                || wake_combined_resync
+                                || wake_scene_cut_idr);
                         let want_idr = need_h264_idr || resync_idr;
                         let enc = hw_encoder.as_mut().unwrap();
                         match enc.encode_bgra(bgra, width, height, timestamp_us, want_idr) {
                             Ok(Some(h264)) => {
                                 let was_full = force_full;
                                 need_h264_idr = false;
+                                last_h264_emit_ms = tick_ms;
                                 if h264_unsynced_tiles > 0 {
                                     h264_unsynced_grid.fill(false);
                                     h264_unsynced_tiles = 0;

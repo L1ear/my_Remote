@@ -3,6 +3,7 @@
 //! 统一线协议格式：标准 Annex-B H.264 码流（`00 00 00 01` 起始码，IDR 帧自动附带 SPS+PPS，0 B 帧零重排延迟），
 //! 任意两台 Windows / macOS / Linux 设备均可直接互通硬编硬解。
 
+pub mod sps_vui;
 #[cfg(windows)]
 pub mod windows_mf;
 #[cfg(target_os = "macos")]
