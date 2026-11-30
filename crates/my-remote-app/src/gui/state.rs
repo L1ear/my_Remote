@@ -184,6 +184,8 @@ pub struct UiLocalState {
     pub scale_mode: ScaleMode,
     /// 远控聚焦时是否接管全局快捷键（F1~F12 / Win / Alt+Tab 直达远端；本地全屏/缩放改用 Ctrl+Alt+F11/F10）
     pub capture_hotkeys: bool,
+    pub persisted_scale_mode: ScaleMode,
+    pub persisted_capture_hotkeys: bool,
     pub pan_mode: bool,
     pub pan_origin: [i32; 2],
     pub middle_dragging: bool,
@@ -205,13 +207,26 @@ pub struct UiLocalState {
 }
 
 impl UiLocalState {
-    pub fn new_session(cfg: &AppConfig, appearance: AppearanceState) -> Self {
+    pub fn new_session(
+        cfg: &AppConfig,
+        peer_ip: Option<&str>,
+        appearance: AppearanceState,
+    ) -> Self {
         let mut hud = HudState::default();
         hud.reset_for_session();
+        let peer = peer_ip.and_then(|ip| cfg.find_saved_peer(ip));
+        let scale_mode = peer
+            .and_then(|p| p.scale_mode)
+            .unwrap_or(cfg.default_scale_mode);
+        let capture_hotkeys = peer
+            .and_then(|p| p.capture_hotkeys)
+            .unwrap_or(cfg.default_capture_hotkeys);
         Self {
             hud,
-            scale_mode: cfg.default_scale_mode,
-            capture_hotkeys: true,
+            scale_mode,
+            capture_hotkeys,
+            persisted_scale_mode: scale_mode,
+            persisted_capture_hotkeys: capture_hotkeys,
             pan_mode: false,
             pan_origin: [0, 0],
             middle_dragging: false,

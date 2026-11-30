@@ -68,7 +68,11 @@ pub enum WebIpcCommand {
     /// 从记忆列表中移除离线设备
     RemoveSavedPeer { virtual_ipv4: String },
     /// 保存设置页配置草稿并立即应用到引擎与系统服务
-    SaveConfig { draft: WebConfigDraft },
+    SaveConfig {
+        draft: WebConfigDraft,
+        #[serde(default)]
+        silent: bool,
+    },
     /// 安装/修复并启动跨平台系统守护服务
     InstallService {
         #[serde(default)]

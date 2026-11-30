@@ -1596,44 +1596,60 @@ body.t-light .os-linux { color:#CA8A04; }
     toggleSecretReveal("showModalPw", ["pwModalInput"], ["btnToggleModalPw"])
   );
 
+  function autoSaveDiscreteIfValid() {
+    if (!ui.draft || !portValid()) {
+      markDirty();
+      return;
+    }
+    const emptyPw = ui.draft.require_access_password && !ui.draft.access_password.trim();
+    if (emptyPw) {
+      markDirty();
+      return;
+    }
+    ui.dirty = false;
+    renderSettingsDirtyState();
+    if (ui.snap) renderNavBadges(ui.snap);
+    sendIpc({ cmd: "save_config", draft: buildDraftIpc(), silent: true });
+  }
+
   $("segAuthPolicy").addEventListener("click", e => {
     const b = e.target.closest("button[data-auth]");
     if (!b || !ui.draft) return;
     ui.draft.require_access_password = b.getAttribute("data-auth") === "pw";
     syncFormInputsFromDraft(false);
-    markDirty();
+    autoSaveDiscreteIfValid();
   });
   $("segScaleMode").addEventListener("click", e => {
     const b = e.target.closest("button[data-scale]");
     if (!b || !ui.draft) return;
     ui.draft.default_scale_mode = b.getAttribute("data-scale");
     syncFormInputsFromDraft(false);
-    markDirty();
+    autoSaveDiscreteIfValid();
   });
   $("segCloseTray").addEventListener("click", e => {
     const b = e.target.closest("button[data-tray]");
     if (!b || !ui.draft) return;
     ui.draft.close_to_tray = b.getAttribute("data-tray") === "1";
     syncFormInputsFromDraft(false);
-    markDirty();
+    autoSaveDiscreteIfValid();
   });
   $("rowAutoCheckUpd").addEventListener("click", () => {
     if (!ui.draft) return;
     ui.draft.auto_check_updates = !ui.draft.auto_check_updates;
     syncFormInputsFromDraft(false);
-    markDirty();
+    autoSaveDiscreteIfValid();
   });
   $("rowPrivacyDefault").addEventListener("click", () => {
     if (!ui.draft) return;
     ui.draft.privacy_mode_default = !ui.draft.privacy_mode_default;
     syncFormInputsFromDraft(false);
-    markDirty();
+    autoSaveDiscreteIfValid();
   });
   $("rowAutoLockDisconnect").addEventListener("click", () => {
     if (!ui.draft) return;
     ui.draft.auto_lock_on_disconnect = !ui.draft.auto_lock_on_disconnect;
     syncFormInputsFromDraft(false);
-    markDirty();
+    autoSaveDiscreteIfValid();
   });
 
   $("btnResetDraft").addEventListener("click", () => {
