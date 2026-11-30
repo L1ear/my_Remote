@@ -7,7 +7,6 @@
 //! - Stream 3 (Bi, prio -10) : 双向大容量图片/文件剪贴板分块传输流（低优先级后台让路，零阻塞键鼠与视频）
 
 use anyhow::{anyhow, Result};
-use quinn::{ClientConfig, Connection, Endpoint, IdleTimeout, ServerConfig, TransportConfig};
 pub use quinn::{Connection as QuicConnection, RecvStream, SendStream};
 use quinn::{ClientConfig, Connection, Endpoint, IdleTimeout, ServerConfig, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};

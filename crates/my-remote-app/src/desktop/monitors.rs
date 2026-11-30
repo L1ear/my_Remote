@@ -1,4 +1,4 @@
-use super::{video, ScreenCapturer};
+use super::{video, ScreenCapturer, VideoOutput, VideoSettings};
 use anyhow::{ensure, Context, Result};
 use my_remote_net::quic_transport::{QuicConnection, RecvStream, SendStream};
 use my_remote_proto::{
@@ -6,7 +6,6 @@ use my_remote_proto::{
     MAX_ADDITIONAL_DISPLAYS,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::{task::JoinSet, time::timeout};
@@ -78,7 +77,7 @@ pub(super) fn available() -> Vec<(RemoteMonitor, DisplaySource)> {
         .collect()
 }
 
-type InputArea = Arc<Mutex<Option<DisplayInputArea>>>;
+pub(super) type InputArea = Arc<Mutex<Option<DisplayInputArea>>>;
 pub(super) type DisplayInputs = Arc<Mutex<HashMap<u32, InputArea>>>;
 
 pub(super) fn input_area(inputs: &DisplayInputs, id: u32) -> Option<DisplayInputArea> {
@@ -109,13 +108,6 @@ impl Drop for OpenDisplay {
     fn drop(&mut self) {
         self.inputs.lock().unwrap().remove(&self.id);
     }
-}
-
-#[derive(Clone)]
-pub(super) struct VideoSettings {
-    pub mode: Arc<AtomicU8>,
-    pub last_input_us: Arc<AtomicU64>,
-    pub left_button_down: Arc<AtomicBool>,
 }
 
 pub(super) async fn serve(
@@ -183,14 +175,9 @@ async fn stream(
         .map(|(_, _, size)| *size)
         .map_err(|err| format!("{err:#}"));
     write_framed_msg(&mut send, &welcome).await?;
-    let (display, capture, size) = setup?;
-    let packed = (u64::from(size.0) << 32) | u64::from(size.1);
+    let (display, capture, _) = setup?;
     tokio::select! {
-        result = video(
-            &mut send, capture, settings.mode, Arc::new(AtomicBool::new(false)),
-            settings.last_input_us, settings.left_button_down, Arc::new(AtomicU64::new(packed)),
-            Arc::new(AtomicU64::new(0)), Some(display.area.clone()),
-        ) => result,
+        result = video(&mut send, capture, settings, VideoOutput::Secondary(display.area.clone())) => result,
         _ = recv.read(&mut unexpected) => Ok(()),
     }
 }
@@ -198,6 +185,7 @@ async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
     use my_remote_net::quic_transport::{QuicHostServer, QuicViewerClient};
     use my_remote_proto::{read_framed_msg, ColorMode, VideoFramePacket};
 

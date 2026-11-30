@@ -1728,7 +1728,7 @@ async fn drive_display_windows(
                     (wake)(GuiWake::StateChanged);
                 }
                 None => break,
-            }
+            },
             Some(result) = streams.join_next_with_id(), if !streams.is_empty() => {
                 if let Ok((task_id, (id, result))) = result {
                     if active.get(&id).is_some_and(|(worker, _)| worker.id() == task_id) {
@@ -1845,11 +1845,11 @@ async fn receive_video(
 
             match packet.codec {
                 FrameCodec::H264AnnexB => {
-                    let Some(primary) = packet.tiles.first() else {
+                    let Some(encoded) = packet.tiles.first() else {
                         continue;
                     };
-                    let enc_w = primary.rect.width;
-                    let enc_h = primary.rect.height;
+                    let enc_w = encoded.rect.width;
+                    let enc_h = encoded.rect.height;
                     let dirty_hints: Vec<DirtyRect> =
                         packet.tiles[1..].iter().map(|t| t.rect).collect();
 
@@ -1865,7 +1865,7 @@ async fn receive_video(
                     // 完全在锁外执行 H.264 解码！
                     let dec = h264_decoder.as_mut().unwrap();
                     dec.configure_dimensions(enc_w, enc_h)?;
-                    if let Some(nv12) = dec.decode(&primary.data, packet.timestamp_us)? {
+                    if let Some(nv12) = dec.decode(&encoded.data, packet.timestamp_us)? {
                         let mut switched = false;
                         let mut fb = frames.lock().unwrap();
                         if pending_res_switch {

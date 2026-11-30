@@ -123,10 +123,7 @@ pub async fn connect(
     );
     let desktop = (welcome.display_width, welcome.display_height);
     ensure!(
-        desktop.0 > 0
-            && desktop.1 > 0
-            && desktop.0.max(desktop.1) <= 8192
-            && u64::from(desktop.0) * u64::from(desktop.1) <= 16_777_216,
+        crate::desktop_size_supported(desktop),
         "不支持的桌面尺寸"
     );
     let events = EventLoopBuilder::<Update>::with_user_event().build()?;

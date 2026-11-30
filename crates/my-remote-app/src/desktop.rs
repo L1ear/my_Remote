@@ -12,10 +12,7 @@ use my_remote_net::quic_transport::{QuicConnection, QuicHostServer, SendStream};
 use my_remote_proto::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     sync::{mpsc, watch, Semaphore},
     task::JoinSet,
@@ -416,11 +413,12 @@ async fn session(
     };
     let inputs = monitors::DisplayInputs::default();
     let inputs_for_input = inputs.clone();
-    let secondary_video = monitors::VideoSettings {
+    let video_settings = VideoSettings {
         mode: mode_atomic.clone(),
         last_input_us: last_input_us.clone(),
         left_button_down: left_button_down.clone(),
     };
+    let secondary_video = video_settings.clone();
     if !display_catalog.is_empty() {
         let _ = ctrl_out_tx.try_send(ControlMsg::MonitorList(
             display_catalog
@@ -736,8 +734,11 @@ async fn session(
         result = input => result,
         result = async {
             let mut stream = conn.open_uni().await?;
-            video(&mut stream, capture, mode_atomic, force_idr, last_input_us,
-                left_button_down, active_desktop_size, display_epoch_for_video, None).await
+            video(&mut stream, capture, video_settings, VideoOutput::Primary {
+                force_idr,
+                desktop_size: active_desktop_size,
+                display_epoch: display_epoch_for_video,
+            }).await
         } => result,
         _ = conn.closed() => Ok(()),
     };
@@ -838,18 +839,33 @@ fn take_next_mature_refine_chunk(
     (chunk, any_remaining)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone)]
+struct VideoSettings {
+    mode: Arc<AtomicU8>,
+    last_input_us: Arc<AtomicU64>,
+    left_button_down: Arc<AtomicBool>,
+}
+
+enum VideoOutput {
+    Primary {
+        force_idr: Arc<AtomicBool>,
+        desktop_size: Arc<AtomicU64>,
+        display_epoch: Arc<AtomicU64>,
+    },
+    Secondary(monitors::InputArea),
+}
+
 async fn video(
     stream: &mut SendStream,
     mut capture: Box<dyn ScreenCapturer>,
-    mode_atomic: Arc<AtomicU8>,
-    force_idr: Arc<AtomicBool>,
-    last_input_us: Arc<AtomicU64>,
-    left_button_down: Arc<AtomicBool>,
-    active_desktop_size: Arc<AtomicU64>,
-    display_epoch: Arc<AtomicU64>,
-    input_area: Option<Arc<Mutex<Option<DisplayInputArea>>>>,
+    settings: VideoSettings,
+    output: VideoOutput,
 ) -> Result<()> {
+    let VideoSettings {
+        mode: mode_atomic,
+        last_input_us,
+        left_button_down,
+    } = settings;
     let (tx, mut rx) = mpsc::channel::<VideoFramePacket>(4);
 
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -969,14 +985,16 @@ async fn video(
                     need_h264_idr = true;
                 }
             }
-            if force_idr.swap(false, Ordering::Relaxed) {
+            if matches!(&output, VideoOutput::Primary { force_idr, .. }
+                if force_idr.swap(false, Ordering::Relaxed))
+            {
                 need_h264_idr = true;
                 ambient_small_streak = 0;
             }
 
             // 16ms 捕获节拍：既有 60fps 极速响应，也能在局部静止 120ms 时及时触发 4:4:4 锐化补帧
             let captured = capture.capture_in_place(16)?;
-            if let Some(shared) = &input_area {
+            if let VideoOutput::Secondary(shared) = &output {
                 let area = capture.input_area();
                 if area != last_area {
                     *shared.lock().unwrap() = area;
@@ -1005,9 +1023,18 @@ async fn video(
                 need_h264_idr = true;
                 ambient_small_streak = 0;
                 tile_encoder.reset();
-                active_desktop_size
-                    .store(((width as u64) << 32) | (height as u64), Ordering::Relaxed);
-                display_epoch.fetch_add(1, Ordering::Relaxed);
+                if let VideoOutput::Primary {
+                    desktop_size,
+                    display_epoch,
+                    ..
+                } = &output
+                {
+                    desktop_size.store(
+                        (u64::from(width) << 32) | u64::from(height),
+                        Ordering::Relaxed,
+                    );
+                    display_epoch.fetch_add(1, Ordering::Relaxed);
+                }
                 hw_encoder = match create_video_encoder(VideoEncoderConfig::for_display(width, height)) {
                     Ok(enc) => {
                         tracing::info!(
