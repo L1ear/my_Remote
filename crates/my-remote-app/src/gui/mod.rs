@@ -316,7 +316,8 @@ impl ActiveSessionWindow {
             None,
         );
 
-        let mut ui_state = UiLocalState::new_session(&snap.config, appearance);
+        let peer_ip = (!info.assisted).then_some(info.host_ip.as_str());
+        let mut ui_state = UiLocalState::new_session(&snap.config, peer_ip, appearance);
         ui_state.remote_monitor_id = display_id;
         renderer.set_scale_mode(ui_state.scale_mode);
         renderer.set_top_inset_px(session_top_inset_px(&window, true));
@@ -679,19 +680,25 @@ impl HybridGuiController {
                     self.engine
                         .send(EngineCommand::RemoveSavedPeer(virtual_ipv4));
                 }
-                WebIpcCommand::SaveConfig { draft } => {
+                WebIpcCommand::SaveConfig { draft, silent } => {
                     let base = self.engine.snapshot().config;
                     let new_cfg = draft.apply_into(&base);
                     if let Some(tray) = &self.tray_handle {
                         tray.set_allow_incoming(new_cfg.allow_incoming);
                     }
-                    self.engine.send(EngineCommand::SaveConfig(new_cfg));
+                    self.engine.send(EngineCommand::SaveConfig {
+                        config: new_cfg,
+                        silent,
+                    });
                 }
                 WebIpcCommand::InstallService { draft } => {
                     if let Some(d) = draft {
                         let base = self.engine.snapshot().config;
                         let new_cfg = d.apply_into(&base);
-                        self.engine.send(EngineCommand::SaveConfig(new_cfg));
+                        self.engine.send(EngineCommand::SaveConfig {
+                            config: new_cfg,
+                            silent: true,
+                        });
                     }
                     self.engine.send(EngineCommand::InstallWindowsService);
                 }
@@ -702,7 +709,10 @@ impl HybridGuiController {
                     if let Some(d) = draft {
                         let base = self.engine.snapshot().config;
                         let new_cfg = d.apply_into(&base);
-                        self.engine.send(EngineCommand::SaveConfig(new_cfg));
+                        self.engine.send(EngineCommand::SaveConfig {
+                            config: new_cfg,
+                            silent: true,
+                        });
                     }
                     self.engine
                         .send(EngineCommand::CheckForUpdates { manual: true });
@@ -1038,6 +1048,23 @@ impl HybridGuiController {
                         );
                         if !renderer::can_pan_viewport(vp, desktop_size, sess.ui_state.scale_mode) {
                             sess.ui_state.pan_mode = false;
+                        }
+                    }
+
+                    if sess.ui_state.remote_monitor_id.is_none() && !info.assisted {
+                        let scale_changed =
+                            sess.ui_state.scale_mode != sess.ui_state.persisted_scale_mode;
+                        let hotkeys_changed = sess.ui_state.capture_hotkeys
+                            != sess.ui_state.persisted_capture_hotkeys;
+                        if scale_changed || hotkeys_changed {
+                            sess.ui_state.persisted_scale_mode = sess.ui_state.scale_mode;
+                            sess.ui_state.persisted_capture_hotkeys = sess.ui_state.capture_hotkeys;
+                            self.engine.send(EngineCommand::RememberSessionUiPrefs {
+                                host_ip: info.host_ip.clone(),
+                                scale_mode: scale_changed.then_some(sess.ui_state.scale_mode),
+                                capture_hotkeys: hotkeys_changed
+                                    .then_some(sess.ui_state.capture_hotkeys),
+                            });
                         }
                     }
 

@@ -1,7 +1,7 @@
 //! 本地持久化配置、设备记忆与同私人网络免密/短密码鉴权令牌派生
 
 use anyhow::Result;
-use my_remote_proto::LinkMode;
+use my_remote_proto::{ColorMode, LinkMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -43,12 +43,33 @@ impl Default for ScaleMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SavedPeer {
     pub hostname: String,
     pub virtual_ipv4: String,
     pub os_hint: String,
     pub last_rtt_ms: Option<f64>,
+    /// 记忆对该设备最近使用的本地画面缩放模式
+    #[serde(default)]
+    pub scale_mode: Option<ScaleMode>,
+    /// 记忆对该设备最近使用的串流画质模式（极速 4:4:4 / 纯无损 4:4:4 / 极速视频 4:2:0）
+    #[serde(default)]
+    pub color_mode: Option<ColorMode>,
+    /// 记忆对该设备最近使用的全局热键透传状态
+    #[serde(default)]
+    pub capture_hotkeys: Option<bool>,
+    /// 记忆上次控制该设备时设置的「隐私屏保」开关偏好（重连自动同步恢复）
+    #[serde(default)]
+    pub privacy_curtain: Option<bool>,
+    /// 记忆上次控制该设备时设置的「断开连接自动锁屏」开关偏好（重连自动同步恢复）
+    #[serde(default)]
+    pub auto_lock_on_disconnect: Option<bool>,
+    /// 记忆上次控制该设备时设置的「断开连接自动恢复原显示设置」偏好
+    #[serde(default)]
+    pub restore_display_on_disconnect: Option<bool>,
+    /// 记忆上次控制该设备时设置的「拖窗仅显示线框」偏好
+    #[serde(default)]
+    pub drag_wireframe: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -92,6 +113,12 @@ pub struct AppConfig {
     /// 远控会话结束（含主动断开、主控崩溃或网络超时）后自动锁定本机系统桌面（默认 false）
     #[serde(default)]
     pub auto_lock_on_disconnect: bool,
+    /// 主控端默认串流画质偏好（在会话顶栏切换后自动记忆）
+    #[serde(default)]
+    pub default_color_mode: Option<ColorMode>,
+    /// 主控端默认全局热键透传偏好（默认 true，在会话顶栏切换后自动记忆）
+    #[serde(default = "default_true")]
+    pub default_capture_hotkeys: bool,
 }
 
 impl Default for AppConfig {
@@ -115,6 +142,8 @@ impl Default for AppConfig {
             close_to_tray: true,
             privacy_mode_default: false,
             auto_lock_on_disconnect: false,
+            default_color_mode: None,
+            default_capture_hotkeys: true,
         }
     }
 }
@@ -217,7 +246,43 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        Self::load_from(&Self::config_path())
+        let user_path = Self::config_path();
+        let svc_path = Self::service_config_path();
+        let mut cfg = Self::load_from(&user_path);
+
+        // 若后台系统服务配置（如 Windows ProgramData\my_Remote\config.json）在被控会话期间刚刚更新了
+        // 隐私屏保或断连自动锁屏默认值（mtime 新于用户配置），启动时自动合并回用户配置，防止后续保存将其冲掉！
+        if svc_path != user_path && svc_path.is_file() {
+            let svc_cfg = Self::load_from(&svc_path);
+            if !user_path.is_file() && svc_cfg.has_network_credentials() {
+                let _ = svc_cfg.save_to(&user_path);
+                return svc_cfg;
+            }
+            let svc_mtime = std::fs::metadata(&svc_path).and_then(|m| m.modified()).ok();
+            let usr_mtime = std::fs::metadata(&user_path).and_then(|m| m.modified()).ok();
+            if let (Some(sm), Some(um)) = (svc_mtime, usr_mtime) {
+                if sm > um {
+                    let mut changed = false;
+                    if cfg.privacy_mode_default != svc_cfg.privacy_mode_default {
+                        cfg.privacy_mode_default = svc_cfg.privacy_mode_default;
+                        changed = true;
+                    }
+                    if cfg.auto_lock_on_disconnect != svc_cfg.auto_lock_on_disconnect {
+                        cfg.auto_lock_on_disconnect = svc_cfg.auto_lock_on_disconnect;
+                        changed = true;
+                    }
+                    if !cfg.has_network_credentials() && svc_cfg.has_network_credentials() {
+                        cfg.network_name = svc_cfg.network_name;
+                        cfg.network_secret = svc_cfg.network_secret;
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = cfg.save_to(&user_path);
+                    }
+                }
+            }
+        }
+        cfg
     }
 
     /// 供被控端新会话动态读取最新隐私与锁屏默认策略（服务助手进程优先读取共享服务配置，支持免重启热生效）
@@ -225,9 +290,62 @@ impl AppConfig {
         if let Some(p) = ACTIVE_HOST_CONFIG_PATH.get() {
             return Self::load_from(p);
         }
+        let svc_path = Self::service_config_path();
+        let usr_path = Self::config_path();
+        if svc_path.is_file() {
+            let svc_mtime = std::fs::metadata(&svc_path).and_then(|m| m.modified()).ok();
+            let usr_mtime = std::fs::metadata(&usr_path).and_then(|m| m.modified()).ok();
+            if usr_mtime.is_none_or(|um| svc_mtime.is_some_and(|sm| sm >= um)) {
+                return Self::load_from(&svc_path);
+            }
+        }
         Self::load()
     }
 
+    /// 被控端在远控会话内收到主控切换「隐私屏保 / 断连自动锁屏」时立即持久化到本机配置，下次被控自动记住
+    pub fn persist_host_privacy_prefs(
+        privacy_curtain: Option<bool>,
+        auto_lock_on_disconnect: Option<bool>,
+    ) {
+        if privacy_curtain.is_none() && auto_lock_on_disconnect.is_none() {
+            return;
+        }
+        let mut target_paths: Vec<PathBuf> = Vec::new();
+        if let Some(active) = ACTIVE_HOST_CONFIG_PATH.get() {
+            target_paths.push(active.clone());
+        }
+        let svc_path = Self::service_config_path();
+        if svc_path.is_file() && !target_paths.iter().any(|p| p == &svc_path) {
+            target_paths.push(svc_path);
+        }
+        let usr_path = Self::config_path();
+        if (usr_path.is_file() || target_paths.is_empty())
+            && !target_paths.iter().any(|p| p == &usr_path)
+        {
+            target_paths.push(usr_path);
+        }
+        for path in target_paths {
+            let mut cfg = Self::load_from(&path);
+            let mut dirty = false;
+            if let Some(curtain) = privacy_curtain {
+                if cfg.privacy_mode_default != curtain {
+                    cfg.privacy_mode_default = curtain;
+                    dirty = true;
+                }
+            }
+            if let Some(lock) = auto_lock_on_disconnect {
+                if cfg.auto_lock_on_disconnect != lock {
+                    cfg.auto_lock_on_disconnect = lock;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                let _ = cfg.save_to(&path);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn set_active_host_config_path(path: PathBuf) {
         let _ = ACTIVE_HOST_CONFIG_PATH.set(path);
     }
@@ -242,6 +360,24 @@ impl AppConfig {
         if svc_path.exists() {
             let _ = self.save_to(&svc_path);
         }
+    }
+
+    pub fn find_saved_peer(&self, virtual_ipv4: &str) -> Option<&SavedPeer> {
+        if virtual_ipv4.is_empty() {
+            return None;
+        }
+        self.saved_peers
+            .iter()
+            .find(|p| p.virtual_ipv4 == virtual_ipv4)
+    }
+
+    pub fn find_saved_peer_mut(&mut self, virtual_ipv4: &str) -> Option<&mut SavedPeer> {
+        if virtual_ipv4.is_empty() {
+            return None;
+        }
+        self.saved_peers
+            .iter_mut()
+            .find(|p| p.virtual_ipv4 == virtual_ipv4)
     }
 
     pub fn upsert_saved_peer(
@@ -278,6 +414,7 @@ impl AppConfig {
                 virtual_ipv4: virtual_ipv4.to_string(),
                 os_hint: os_hint.to_string(),
                 last_rtt_ms: rtt_ms,
+                ..SavedPeer::default()
             });
         }
     }

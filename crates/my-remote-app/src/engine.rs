@@ -2,8 +2,8 @@
 
 use crate::assistance::{self, ShareStatus};
 use crate::config::{
-    derive_mesh_auth_token, guess_os_from_hostname, local_hostname, AppConfig, ServiceLiveStatus,
-    WorkerLiveStatus, NEED_PASSWORD_MARKER,
+    derive_mesh_auth_token, guess_os_from_hostname, local_hostname, AppConfig, ScaleMode,
+    ServiceLiveStatus, WorkerLiveStatus, NEED_PASSWORD_MARKER,
 };
 use crate::desktop::{
     run_host_server, HostAuthPolicy, HostStatusEvent, WRONG_PASSWORD_MARKER,
@@ -238,7 +238,10 @@ impl EngineUiSnapshot {
 
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
-    SaveConfig(AppConfig),
+    SaveConfig {
+        config: AppConfig,
+        silent: bool,
+    },
     ToggleAlwaysOnMesh(bool),
     ToggleAllowIncoming(bool),
     RunQuickDoctor,
@@ -274,6 +277,12 @@ pub enum EngineCommand {
     SetRemotePrivacyConfig {
         privacy_curtain: Option<bool>,
         auto_lock_on_disconnect: Option<bool>,
+    },
+    /// 静默记忆主控端会话窗口内的本地缩放模式与全局热键透传偏好
+    RememberSessionUiPrefs {
+        host_ip: String,
+        scale_mode: Option<ScaleMode>,
+        capture_hotkeys: Option<bool>,
     },
     /// 立即锁定远端主机屏幕并断开本次远控会话
     LockAndDisconnectRemote,
@@ -1487,12 +1496,31 @@ async fn run_viewer_session_task(
     };
 
     set_stage("正在验证会话并协商画面参数…");
+    let remembered_peer = if assisted {
+        None
+    } else {
+        state
+            .lock()
+            .unwrap()
+            .config
+            .find_saved_peer(&target_ip)
+            .cloned()
+    };
+    let preferred_color_mode = if assisted {
+        ColorMode::BuildToLossless444
+    } else {
+        remembered_peer
+            .as_ref()
+            .and_then(|p| p.color_mode)
+            .or_else(|| state.lock().unwrap().config.default_color_mode)
+            .unwrap_or(ColorMode::BuildToLossless444)
+    };
     let mut hello = ClientHello {
         protocol_version: DESKTOP_PROTOCOL_VERSION,
         client_name: local_hostname(),
         client_os: PlatformOs::current(),
         auth_token,
-        preferred_color_mode: ColorMode::BuildToLossless444,
+        preferred_color_mode,
         preferred_keymap: KeymapProfile::Native,
     };
     let (mut ctrl_tx, mut ctrl_rx, mut welcome) = exchange_desktop_hello(&conn, &hello).await?;
@@ -1659,12 +1687,16 @@ async fn run_viewer_session_task(
         Ok::<(), anyhow::Error>(())
     });
 
-    // 控制流接收任务（实时接收远端显示器状态、剪贴板文本与实时鼠标光标形态）
+    // 控制流接收任务（实时接收远端显示器状态、剪贴板文本与实时鼠标光标形态，并在首包自动对齐记忆偏好）
     let ctrl_rx_state = state.clone();
     let ctrl_rx_wake = wake.clone();
     let clip_for_recv = clipboard_sync.clone();
+    let ctrl_tx_for_recv = ctrl_cmd_tx.clone();
+    let remembered_for_recv = remembered_peer;
     let ctrl_recv_task = tokio::spawn(async move {
         let mut cursor_cache = RemoteCursorCache::new();
+        let mut synced_initial_display = assisted || view_only;
+        let mut synced_initial_privacy = assisted || view_only;
         loop {
             match read_framed_msg_limited::<_, ControlMsg>(
                 &mut ctrl_rx,
@@ -1673,6 +1705,26 @@ async fn run_viewer_session_task(
             .await
             {
                 Ok(ControlMsg::DisplayState(ds)) => {
+                    if !synced_initial_display {
+                        synced_initial_display = true;
+                        if let Some(peer) = &remembered_for_recv {
+                            let want_restore = peer
+                                .restore_display_on_disconnect
+                                .filter(|&w| w != ds.restore_on_disconnect);
+                            let want_wire = peer
+                                .drag_wireframe
+                                .filter(|&w| ds.supports_drag_wireframe && w != ds.drag_wireframe);
+                            if want_restore.is_some() || want_wire.is_some() {
+                                let _ = ctrl_tx_for_recv.try_send(ControlMsg::SetDisplayConfig {
+                                    width: None,
+                                    height: None,
+                                    scale_percent: None,
+                                    restore_on_disconnect: want_restore,
+                                    drag_wireframe: want_wire,
+                                });
+                            }
+                        }
+                    }
                     {
                         let mut st = ctrl_rx_state.lock().unwrap();
                         if let SessionStatus::Connected(info) = &mut st.session_status {
@@ -1684,6 +1736,23 @@ async fn run_viewer_session_task(
                     (ctrl_rx_wake)(GuiWake::StateChanged);
                 }
                 Ok(ControlMsg::PrivacyState(ps)) => {
+                    if !synced_initial_privacy {
+                        synced_initial_privacy = true;
+                        if let Some(peer) = &remembered_for_recv {
+                            let want_curtain = peer
+                                .privacy_curtain
+                                .filter(|&w| ps.supports_privacy_curtain && w != ps.privacy_curtain_enabled);
+                            let want_lock = peer
+                                .auto_lock_on_disconnect
+                                .filter(|&w| ps.supports_auto_lock && w != ps.auto_lock_on_disconnect);
+                            if want_curtain.is_some() || want_lock.is_some() {
+                                let _ = ctrl_tx_for_recv.try_send(ControlMsg::SetPrivacyConfig {
+                                    privacy_curtain: want_curtain,
+                                    auto_lock_on_disconnect: want_lock,
+                                });
+                            }
+                        }
+                    }
                     {
                         let mut st = ctrl_rx_state.lock().unwrap();
                         if let SessionStatus::Connected(info) = &mut st.session_status {
@@ -2285,14 +2354,21 @@ async fn engine_loop(
             }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
-                    EngineCommand::SaveConfig(new_cfg) => {
+                    EngineCommand::SaveConfig {
+                        config: new_cfg,
+                        silent,
+                    } => {
                         rt.config = new_cfg;
                         if let Err(e) = rt.config.save() {
                             rt.set_toast(format!("保存配置失败: {e:#}"), true);
                         } else {
                             rt.config.sync_to_service_config_if_present();
                             rt.state.lock().unwrap().config = rt.config.clone();
-                            rt.set_toast("配置已保存并同步到系统服务", false);
+                            if silent {
+                                rt.notify(GuiWake::StateChanged);
+                            } else {
+                                rt.set_toast("配置已保存并同步到系统服务", false);
+                            }
                         }
                         rt.reconcile_background_services().await;
                     }
@@ -2442,6 +2518,7 @@ async fn engine_loop(
                         if let Some(sess) = &rt.active_session {
                             let _ = sess.ctrl_tx.try_send(ControlMsg::SetColorMode(mode));
                         }
+                        let mut active_mesh_ip = None;
                         if let SessionStatus::Connected(info) =
                             &mut rt.state.lock().unwrap().session_status
                         {
@@ -2451,6 +2528,18 @@ async fn engine_loop(
                                 ColorMode::Yuv444 => "BGRA 4:4:4 无损".to_string(),
                                 ColorMode::Yuv420 => "H.264 极速 4:2:0".to_string(),
                             };
+                            if !info.assisted {
+                                active_mesh_ip = Some(info.host_ip.clone());
+                            }
+                        }
+                        if let Some(ip) = active_mesh_ip {
+                            rt.config.default_color_mode = Some(mode);
+                            if let Some(p) = rt.config.find_saved_peer_mut(&ip) {
+                                p.color_mode = Some(mode);
+                            }
+                            let _ = rt.config.save();
+                            rt.config.sync_to_service_config_if_present();
+                            rt.state.lock().unwrap().config = rt.config.clone();
                         }
                         rt.notify(GuiWake::StateChanged);
                     }
@@ -2475,6 +2564,27 @@ async fn engine_loop(
                                 drag_wireframe,
                             });
                         }
+                        if restore_on_disconnect.is_some() || drag_wireframe.is_some() {
+                            let mesh_ip = match &rt.state.lock().unwrap().session_status {
+                                SessionStatus::Connected(info) if !info.assisted => {
+                                    Some(info.host_ip.clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some(ip) = mesh_ip {
+                                if let Some(p) = rt.config.find_saved_peer_mut(&ip) {
+                                    if let Some(r) = restore_on_disconnect {
+                                        p.restore_display_on_disconnect = Some(r);
+                                    }
+                                    if let Some(w) = drag_wireframe {
+                                        p.drag_wireframe = Some(w);
+                                    }
+                                    let _ = rt.config.save();
+                                    rt.config.sync_to_service_config_if_present();
+                                    rt.state.lock().unwrap().config = rt.config.clone();
+                                }
+                            }
+                        }
                     }
                     EngineCommand::RestoreRemoteDisplay => {
                         if let Some(sess) = &rt.active_session {
@@ -2497,6 +2607,62 @@ async fn engine_loop(
                                 privacy_curtain,
                                 auto_lock_on_disconnect,
                             });
+                        }
+                        let mesh_ip = match &rt.state.lock().unwrap().session_status {
+                            SessionStatus::Connected(info) if !info.assisted => {
+                                Some(info.host_ip.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(ip) = mesh_ip {
+                            if let Some(p) = rt.config.find_saved_peer_mut(&ip) {
+                                if let Some(c) = privacy_curtain {
+                                    p.privacy_curtain = Some(c);
+                                }
+                                if let Some(l) = auto_lock_on_disconnect {
+                                    p.auto_lock_on_disconnect = Some(l);
+                                }
+                                let _ = rt.config.save();
+                                rt.config.sync_to_service_config_if_present();
+                                rt.state.lock().unwrap().config = rt.config.clone();
+                            }
+                        }
+                    }
+                    EngineCommand::RememberSessionUiPrefs {
+                        host_ip,
+                        scale_mode,
+                        capture_hotkeys,
+                    } => {
+                        let mut changed = false;
+                        if let Some(sm) = scale_mode {
+                            if rt.config.default_scale_mode != sm {
+                                rt.config.default_scale_mode = sm;
+                                changed = true;
+                            }
+                            if let Some(p) = rt.config.find_saved_peer_mut(&host_ip) {
+                                if p.scale_mode != Some(sm) {
+                                    p.scale_mode = Some(sm);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if let Some(hk) = capture_hotkeys {
+                            if rt.config.default_capture_hotkeys != hk {
+                                rt.config.default_capture_hotkeys = hk;
+                                changed = true;
+                            }
+                            if let Some(p) = rt.config.find_saved_peer_mut(&host_ip) {
+                                if p.capture_hotkeys != Some(hk) {
+                                    p.capture_hotkeys = Some(hk);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            let _ = rt.config.save();
+                            rt.config.sync_to_service_config_if_present();
+                            rt.state.lock().unwrap().config = rt.config.clone();
+                            rt.notify(GuiWake::StateChanged);
                         }
                     }
                     EngineCommand::LockAndDisconnectRemote => {

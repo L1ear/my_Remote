@@ -108,12 +108,14 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
             virtual_ipv4: "10.126.126.4".to_string(),
             os_hint: "Windows".to_string(),
             last_rtt_ms: Some(12.0),
+            ..SavedPeer::default()
         },
         SavedPeer {
             hostname: "iMac-Home".to_string(),
             virtual_ipv4: "10.126.126.5".to_string(),
             os_hint: "macOS".to_string(),
             last_rtt_ms: Some(18.0),
+            ..SavedPeer::default()
         },
     ];
 
@@ -293,7 +295,8 @@ fn web_ipc_commands_deserialize_all_variants() {
         }
     }"#;
     let parsed: ipc::WebIpcCommand = serde_json::from_str(draft_json).expect("parse save_config");
-    if let ipc::WebIpcCommand::SaveConfig { draft } = parsed {
+    if let ipc::WebIpcCommand::SaveConfig { draft, silent } = parsed {
+        assert!(!silent);
         let applied = draft.apply_into(&AppConfig::default());
         assert_eq!(applied.network_name, "my_lan");
         assert_eq!(applied.bootstrap_peers.len(), 2);
@@ -308,6 +311,7 @@ fn web_ipc_commands_deserialize_all_variants() {
 
     let draft_with_privacy = r#"{
         "cmd": "save_config",
+        "silent": true,
         "draft": {
             "network_name": "office_lan",
             "network_secret": "sec",
@@ -327,13 +331,45 @@ fn web_ipc_commands_deserialize_all_variants() {
     }"#;
     let parsed_priv: ipc::WebIpcCommand =
         serde_json::from_str(draft_with_privacy).expect("parse privacy draft");
-    if let ipc::WebIpcCommand::SaveConfig { draft } = parsed_priv {
+    if let ipc::WebIpcCommand::SaveConfig { draft, silent } = parsed_priv {
+        assert!(silent);
         let applied = draft.apply_into(&AppConfig::default());
         assert!(applied.privacy_mode_default);
         assert!(applied.auto_lock_on_disconnect);
     } else {
         panic!("expected SaveConfig");
     }
+
+    // 验证逐设备会话偏好（隐私屏保、断连锁屏、画质、缩放、热键透传）序列化往返与新会话继承
+    let mut cfg_peer = AppConfig::default();
+    cfg_peer.upsert_saved_peer("WIN-WORKSTATION", "10.126.126.8", "Windows", Some(9.5));
+    {
+        let p = cfg_peer.find_saved_peer_mut("10.126.126.8").unwrap();
+        p.privacy_curtain = Some(true);
+        p.auto_lock_on_disconnect = Some(true);
+        p.scale_mode = Some(ScaleMode::CustomPercent(125));
+        p.color_mode = Some(my_remote_proto::ColorMode::Yuv444);
+        p.capture_hotkeys = Some(false);
+        p.drag_wireframe = Some(true);
+        p.restore_display_on_disconnect = Some(false);
+    }
+    let json = serde_json::to_string(&cfg_peer).unwrap();
+    let reloaded: AppConfig = serde_json::from_str(&json).unwrap();
+    let rp = reloaded.find_saved_peer("10.126.126.8").unwrap();
+    assert_eq!(rp.privacy_curtain, Some(true));
+    assert_eq!(rp.auto_lock_on_disconnect, Some(true));
+    assert_eq!(rp.color_mode, Some(my_remote_proto::ColorMode::Yuv444));
+    assert_eq!(rp.drag_wireframe, Some(true));
+    assert_eq!(rp.restore_display_on_disconnect, Some(false));
+
+    let appearance = state::AppearanceState {
+        theme_mode: state::ThemeMode::Dark,
+        accent: theme::AccentPreset::Blue,
+        system_dark: true,
+    };
+    let sess_ui = state::UiLocalState::new_session(&reloaded, Some("10.126.126.8"), appearance);
+    assert_eq!(sess_ui.scale_mode, ScaleMode::CustomPercent(125));
+    assert!(!sess_ui.capture_hotkeys);
 }
 
 #[test]
@@ -357,7 +393,8 @@ fn headless_session_privacy_popover_smoke_test() {
         accent: theme::AccentPreset::Cyan,
         system_dark: true,
     };
-    let mut ui_state = state::UiLocalState::new_session(&snap.config, appearance);
+    let mut ui_state =
+        state::UiLocalState::new_session(&snap.config, Some(&info.host_ip), appearance);
     ui_state.hud.show_privacy = true;
 
     let raw = egui::RawInput {
@@ -406,7 +443,8 @@ fn headless_session_hud_layout_and_mip_atlas_smoke_test() {
         accent: theme::AccentPreset::Blue,
         system_dark: true,
     };
-    let mut ui_state = state::UiLocalState::new_session(&snap.config, appearance);
+    let mut ui_state =
+        state::UiLocalState::new_session(&snap.config, Some(&info.host_ip), appearance);
     ui_state.hud.show_stats = true;
 
     // 分别在 100% / 125% / 200% DPI 下跑通多级图标图集 (16/32/64) 与物理像素对齐布局
@@ -480,7 +518,8 @@ fn render_offscreen_session_png(
         accent: theme::AccentPreset::Blue,
         system_dark: true,
     };
-    let mut ui_state = state::UiLocalState::new_session(&snap.config, appearance);
+    let mut ui_state =
+        state::UiLocalState::new_session(&snap.config, Some(&info.host_ip), appearance);
     setup_state(&mut ui_state);
 
     theme::apply_appearance(

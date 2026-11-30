@@ -671,10 +671,15 @@ async fn session(
                     );
                     let p_ref = privacy_ctrl_for_ctrl.clone();
                     let snap = tokio::task::spawn_blocking(move || {
-                        p_ref
+                        let s = p_ref
                             .lock()
                             .unwrap()
-                            .apply_config(privacy_curtain, auto_lock_on_disconnect)
+                            .apply_config(privacy_curtain, auto_lock_on_disconnect);
+                        crate::config::AppConfig::persist_host_privacy_prefs(
+                            privacy_curtain.filter(|_| s.supports_privacy_curtain).map(|_| s.privacy_curtain_enabled),
+                            auto_lock_on_disconnect.filter(|_| s.supports_auto_lock).map(|_| s.auto_lock_on_disconnect),
+                        );
+                        s
                     })
                     .await?;
                     let _ = ctrl_out_for_reader
