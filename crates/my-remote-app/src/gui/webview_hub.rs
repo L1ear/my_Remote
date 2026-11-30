@@ -62,6 +62,8 @@ fn canvas_rgba(light: bool) -> (u8, u8, u8, u8) {
 }
 
 pub struct WebViewHub {
+    #[cfg(windows)]
+    windows_dpi: Option<windows_dpi::WebViewDpi>,
     // 注意：webview 必须声明在 _web_context 之前，保证 Drop 时先销毁 WebView 实例
     webview: wry::WebView,
     _web_context: wry::WebContext,
@@ -86,6 +88,7 @@ impl WebViewHub {
 
         let ipc_queue: Arc<Mutex<VecDeque<WebIpcCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
         let ipc_queue_cb = ipc_queue.clone();
+        let ipc_wake_fn = Arc::clone(&wake_fn);
 
         let initial_html = render_initial_hub_html(initial_payload);
         let initial_json = serde_json::to_string(initial_payload).unwrap_or_default();
@@ -109,7 +112,7 @@ impl WebViewHub {
                         if let Ok(mut q) = ipc_queue_cb.lock() {
                             q.push_back(cmd);
                         }
-                        (wake_fn)(GuiWake::WebIpc);
+                        ipc_wake_fn(GuiWake::WebIpc);
                     }
                     Err(e) => {
                         tracing::warn!("忽略无法解析的 WebView IPC 指令: {e}");
@@ -132,7 +135,18 @@ impl WebViewHub {
             "初始化系统原生 WebView 失败（Windows 需 Edge WebView2 Runtime，Linux 需 libwebkit2gtk-4.1）",
         )?;
 
+        #[cfg(windows)]
+        let windows_dpi = match windows_dpi::WebViewDpi::new(&webview, window.scale_factor(), wake_fn) {
+            Ok(dpi) => Some(dpi),
+            Err(error) => {
+                tracing::warn!(%error, "无法接管 WebView2 DPI 缩放，使用自动检测");
+                None
+            }
+        };
+
         Ok(Self {
+            #[cfg(windows)]
+            windows_dpi,
             webview,
             _web_context: web_context,
             ipc_queue,
@@ -177,6 +191,16 @@ impl WebViewHub {
         });
     }
 
+    pub fn sync_window_metrics(&self, window: &Window) {
+        self.sync_bounds(window);
+        #[cfg(windows)]
+        if let Some(dpi) = &self.windows_dpi {
+            if let Err(error) = dpi.sync_scale(window.scale_factor()) {
+                tracing::warn!(%error, "同步 WebView2 DPI 缩放失败");
+            }
+        }
+    }
+
     /// 同步 WebView 可见性（隐藏到系统托盘时挂起合成器，降低后台内存与功耗）
     pub fn set_visible(&self, visible: bool) {
         let _ = self.webview.set_visible(visible);
@@ -190,6 +214,75 @@ impl WebViewHub {
     /// 同步 WebView 原生底色（切换深浅主题时防止边缘缩放露出异色底）
     pub fn set_background_light(&self, light: bool) {
         let _ = self.webview.set_background_color(canvas_rgba(light));
+    }
+}
+
+#[cfg(windows)]
+mod windows_dpi {
+    use super::{GuiWake, Result};
+    use std::sync::Arc;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller3, COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS,
+    };
+    use windows::{core::IInspectable, Foundation::TypedEventHandler, UI::ViewManagement::UISettings};
+    use windows_core::Interface;
+    use wry::WebViewExtWindows;
+
+    pub(super) struct WebViewDpi {
+        controller: ICoreWebView2Controller3,
+        settings: UISettings,
+        text_scale_token: i64,
+    }
+
+    impl WebViewDpi {
+        pub(super) fn new(
+            webview: &wry::WebView,
+            monitor_scale: f64,
+            wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
+        ) -> Result<Self> {
+            let controller: ICoreWebView2Controller3 = webview.controller().cast()?;
+            let settings = UISettings::new()?;
+            let on_text_scale_changed =
+                TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
+                    // Access the WebView2 controller on the GUI thread.
+                    wake(GuiWake::SyncHubDpi);
+                    Ok(())
+                });
+            let text_scale_token = settings.TextScaleFactorChanged(&on_text_scale_changed)?;
+            let dpi = Self {
+                controller,
+                settings,
+                text_scale_token,
+            };
+            unsafe {
+                dpi.controller.SetBoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS)?;
+                dpi.controller.SetShouldDetectMonitorScaleChanges(false)?;
+            }
+            if let Err(error) = dpi.sync_scale(monitor_scale) {
+                let _ = unsafe { dpi.controller.SetShouldDetectMonitorScaleChanges(true) };
+                return Err(error);
+            }
+            Ok(dpi)
+        }
+
+        pub(super) fn sync_scale(&self, monitor_scale: f64) -> Result<()> {
+            let text_scale = self.settings.TextScaleFactor()?;
+            let rasterization_scale = monitor_scale * text_scale;
+            unsafe { self.controller.SetRasterizationScale(rasterization_scale)? };
+            tracing::debug!(
+                monitor_scale,
+                text_scale,
+                rasterization_scale,
+                "已同步 WebView2 DPI 缩放"
+            );
+            Ok(())
+        }
+    }
+
+    impl Drop for WebViewDpi {
+        fn drop(&mut self) {
+            let _ = self.settings.RemoveTextScaleFactorChanged(self.text_scale_token);
+        }
     }
 }
 
