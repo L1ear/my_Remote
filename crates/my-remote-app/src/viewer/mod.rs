@@ -311,10 +311,30 @@ pub async fn connect(
                             let mut frames = shared.lock().unwrap();
                             let wake = frames.pending_nv12.is_none()
                                 && frames.pending_lossless_rects.is_empty();
-                            if hints.is_empty() {
+                            let merged_hints = match frames.pending_nv12.take() {
+                                Some((_, prev_hints))
+                                    if !prev_hints.is_empty() && !hints.is_empty() =>
+                                {
+                                    let mut all = prev_hints;
+                                    all.extend(hints);
+                                    all
+                                }
+                                Some(_) => Vec::new(),
+                                None => hints,
+                            };
+                            if merged_hints.is_empty() {
                                 frames.pending_lossless_rects.clear();
+                            } else if !frames.pending_lossless_rects.is_empty() {
+                                frames.pending_lossless_rects.retain(|r| {
+                                    !merged_hints.iter().any(|h| {
+                                        r.x < h.x.saturating_add(h.width)
+                                            && r.x.saturating_add(r.width) > h.x
+                                            && r.y < h.y.saturating_add(h.height)
+                                            && r.y.saturating_add(r.height) > h.y
+                                    })
+                                });
                             }
-                            frames.pending_nv12 = Some((nv12, hints));
+                            frames.pending_nv12 = Some((nv12, merged_hints));
                             frames.bytes += pkt_bytes;
                             if wake {
                                 net_proxy

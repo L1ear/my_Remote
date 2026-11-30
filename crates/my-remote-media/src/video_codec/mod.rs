@@ -167,15 +167,15 @@ pub fn compute_encode_dimensions(src_w: u32, src_h: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// 按编码像素量分配桌面友好型质量 VBR 峰值码率上限（静态画面自动趋近 0，高运动给足清晰码率预算）
+/// 按编码像素量分配桌面友好型质量 VBR 码率预算（混合引擎下静止/微动为 0 bps，仅在大范围动态期间提供充足码率消除 16×16 宏块方框）
 pub fn compute_target_bitrate_bps(enc_w: u32, enc_h: u32) -> u32 {
     let pixels = u64::from(enc_w) * u64::from(enc_h);
     if pixels <= 1920 * 1080 {
-        8_000_000 // 8 Mbps 上限 (1080p)
+        12_000_000 // 12 Mbps (1080p)
     } else if pixels <= 2560 * 1600 {
-        14_000_000 // 14 Mbps 上限 (2K)
+        22_000_000 // 22 Mbps (2K)
     } else {
-        22_000_000 // 22 Mbps 上限 (4K)
+        36_000_000 // 36 Mbps (3K Retina / 4K)
     }
 }
 

@@ -979,10 +979,11 @@ pub fn merge_adjacent_rects_exact(rects: &[DirtyRect]) -> Vec<DirtyRect> {
     merged
 }
 
-/// 将行优先排列的 32×32 脏瓦片精确合并为紧凑矩形提示：
-/// - 优先 100% 零多余像素精确合并，绝不通过 `rect_union` 把不相邻变化之间的静态文字吞并进 H.264 4:2:0 蒙版！
-/// - 仅当精确矩形数超出 `max_rects` 时，才允许合并新增面积 `<= 4 块瓦片` 的紧邻小碎块；
-/// - 若实际覆盖面积 >= 85% 屏则返回空切片（表示全屏动态更新）。
+/// 将行优先排列的 32×32 脏瓦片合并为紧凑、无内部碎孔的运动蒙版矩形提示：
+/// - 在 32×32 瓦片网格上闭合滚动代码/文档行间的细小纯色空白孔洞（水平 <= 4 瓦片、垂直 <= 2 瓦片），
+///   彻底消除滚动区域内部“字变而字间空白未变”导致的 32×32 棋盘格小方框，同时绝不跨越远距离吞并分屏静态窗口；
+/// - 当运动区域覆盖面积 >= 40% 屏幕（或原始变化 >= 35% 屏幕，或闭合后仍超过 `max_rects` 处全屏离散动效）时返回空切片，
+///   由渲染端平滑切换整屏统一 NV12 动态层，零拼缝过渡。
 pub fn coalesce_tiles_to_rects(
     tiles: &[DirtyRect],
     max_rects: usize,
@@ -992,11 +993,112 @@ pub fn coalesce_tiles_to_rects(
     if tiles.is_empty() || screen_w == 0 || screen_h == 0 || max_rects == 0 {
         return Vec::new();
     }
-    let screen_area = u64::from(screen_w) * u64::from(screen_h);
-    let mut merged = merge_adjacent_rects_exact(tiles);
+    let ts = DEFAULT_TILE_SIZE;
+    let cols = screen_w.div_ceil(ts) as usize;
+    let rows = screen_h.div_ceil(ts) as usize;
+    let total_tiles = cols.saturating_mul(rows);
+    if total_tiles == 0 {
+        return Vec::new();
+    }
 
-    // 仅允许合并新增面积 <= 4 块 32×32 瓦片（4096 像素）的紧邻碎块，严格禁止跨大块静态区域合并
-    let max_slack_area: u64 = u64::from(DEFAULT_TILE_SIZE) * u64::from(DEFAULT_TILE_SIZE) * 4;
+    let mut grid = vec![false; total_tiles];
+    let mut raw_dirty = 0usize;
+    for r in tiles {
+        let right = r.x.saturating_add(r.width).min(screen_w);
+        let bottom = r.y.saturating_add(r.height).min(screen_h);
+        if right <= r.x || bottom <= r.y {
+            continue;
+        }
+        let c0 = (r.x / ts) as usize;
+        let c1 = (right.div_ceil(ts) as usize).min(cols);
+        let r0 = (r.y / ts) as usize;
+        let r1 = (bottom.div_ceil(ts) as usize).min(rows);
+        for row in r0..r1 {
+            let base = row * cols;
+            for cell in &mut grid[base + c0..base + c1] {
+                if !*cell {
+                    *cell = true;
+                    raw_dirty += 1;
+                }
+            }
+        }
+    }
+
+    if raw_dirty == 0 || raw_dirty.saturating_mul(100) >= total_tiles.saturating_mul(35) {
+        return Vec::new();
+    }
+
+    // 1) 水平闭合同一滚动行内相距 <= 4 瓦片（128px）的词间/列间空白孔洞
+    for row in 0..rows {
+        let base = row * cols;
+        let mut last_true: Option<usize> = None;
+        for col in 0..cols {
+            if grid[base + col] {
+                if let Some(prev) = last_true {
+                    let gap = col - prev - 1;
+                    if gap > 0 && gap <= 4 {
+                        grid[base + prev + 1..base + col].fill(true);
+                    }
+                }
+                last_true = Some(col);
+            }
+        }
+    }
+
+    // 2) 垂直闭合同一滚动面板内相距 <= 2 瓦片（64px）的段落/空行孔洞
+    for col in 0..cols {
+        let mut last_true: Option<usize> = None;
+        for row in 0..rows {
+            if grid[row * cols + col] {
+                if let Some(prev) = last_true {
+                    let gap = row - prev - 1;
+                    if gap > 0 && gap <= 2 {
+                        for fill_r in (prev + 1)..row {
+                            grid[fill_r * cols + col] = true;
+                        }
+                    }
+                }
+                last_true = Some(row);
+            }
+        }
+    }
+
+    let filled_dirty = grid.iter().filter(|&&v| v).count();
+    if filled_dirty.saturating_mul(100) >= total_tiles.saturating_mul(40) {
+        return Vec::new();
+    }
+
+    // 3) 将闭合后的网格还原为水平条带并做精确垂直合并
+    let mut strips: Vec<DirtyRect> = Vec::with_capacity(rows * 2);
+    for row in 0..rows {
+        let base = row * cols;
+        let y = (row as u32) * ts;
+        let h = (screen_h - y).min(ts);
+        let mut col = 0usize;
+        while col < cols {
+            if !grid[base + col] {
+                col += 1;
+                continue;
+            }
+            let start_col = col;
+            while col < cols && grid[base + col] {
+                col += 1;
+            }
+            let x = (start_col as u32) * ts;
+            let right = ((col as u32) * ts).min(screen_w);
+            strips.push(DirtyRect {
+                x,
+                y,
+                width: right - x,
+                height: h,
+            });
+        }
+    }
+    let mut merged = merge_adjacent_rects_exact(&strips);
+
+    // 4) 若矩形数量仍超出上限，仅允许合并新增面积 <= 8 块瓦片的紧邻碎块；
+    //    若大范围离散碎片在全屏超过 64 处且超出 max_rects，则直接切整屏统一 NV12 层避免方框碎片感
+    let max_slack_area: u64 = u64::from(ts) * u64::from(ts) * 8;
     if merged.len() > max_rects && merged.len() <= 256 {
         while merged.len() > max_rects {
             let mut best_i = 0usize;
@@ -1018,16 +1120,19 @@ pub fn coalesce_tiles_to_rects(
                 }
             }
             if best_cost > max_slack_area {
-                // 剩余矩形相距较远，宁可多传几个 16 字节矩形提示，也绝不把中间静态文字吞并变糊！
                 break;
             }
             merged[best_i] = rect_union(merged[best_i], merged[best_j]);
             merged.swap_remove(best_j);
         }
     }
+    if merged.len() > max_rects && merged.len() > 64 {
+        return Vec::new();
+    }
 
+    let screen_area = u64::from(screen_w) * u64::from(screen_h);
     let covered_area: u64 = merged.iter().map(|&r| rect_area(r)).sum();
-    if covered_area.saturating_mul(100) >= screen_area.saturating_mul(85) {
+    if covered_area.saturating_mul(100) >= screen_area.saturating_mul(40) {
         return Vec::new();
     }
     merged
@@ -1732,6 +1837,52 @@ mod tests {
                 width: 640,
                 height: 384,
             }
+        );
+    }
+
+    #[test]
+    fn coalesce_closes_swiss_cheese_holes_in_scrolling_pane_and_switches_fullscreen_on_large_motion() {
+        let (w, h) = (3420u32, 2214u32);
+        // 1) 模拟左侧代码面板 (x=64..960, y=128..1408) 滚屏：词间有 1~3 瓦片空白，段间有 1~2 瓦片空行
+        let mut pane_tiles = Vec::new();
+        for row in (4..44u32).filter(|r| r % 5 != 2 && r % 5 != 3) {
+            for col in (2..30u32).filter(|c| c % 4 != 2) {
+                pane_tiles.push(DirtyRect {
+                    x: col * 32,
+                    y: row * 32,
+                    width: 32,
+                    height: 32,
+                });
+            }
+        }
+        let merged = coalesce_tiles_to_rects(&pane_tiles, 128, w, h);
+        assert_eq!(
+            merged.len(),
+            1,
+            "滚动代码面板内部词间/行间空白孔洞应闭合为单一连续矩形，消除 32×32 方框拼图: {merged:?}"
+        );
+        assert!(
+            merged[0].x >= 64 && merged[0].x + merged[0].width <= 960,
+            "局部滚动闭合绝不能越界吞并右侧静态分屏: {:?}",
+            merged[0]
+        );
+
+        // 2) 模拟大范围画面变化（覆盖 >= 40% Retina 屏幕）：应返回空列表触发整屏统一 NV12 动态层
+        let mut large_tiles = Vec::new();
+        for row in 0..50u32 {
+            for col in (0..90u32).filter(|c| c % 3 != 1) {
+                large_tiles.push(DirtyRect {
+                    x: col * 32,
+                    y: row * 32,
+                    width: 32,
+                    height: 32,
+                });
+            }
+        }
+        let full_switch = coalesce_tiles_to_rects(&large_tiles, 128, w, h);
+        assert!(
+            full_switch.is_empty(),
+            "大面积变化应直接切回整屏统一 NV12 动态层而非局部镂空拼图"
         );
     }
 
