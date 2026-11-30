@@ -224,7 +224,11 @@ pub fn render_remote_hud(
                     }
                     widgets::tip(
                         r_disp,
-                        "切换远端显示器分辨率、系统 DPI 与本地画面缩放",
+                        if info.assisted {
+                            "调整本地画面缩放"
+                        } else {
+                            "切换远端显示器分辨率、系统 DPI 与本地画面缩放"
+                        },
                         Some(if ui_state.capture_hotkeys {
                             "Ctrl+Alt+F10"
                         } else {
@@ -295,7 +299,7 @@ pub fn render_remote_hud(
                     widgets::tip(r_rel, "释放远端所有可能卡住的按键与修饰键", None);
 
                     // 6. 发送 Windows 原生 Ctrl+Alt+Del（匹配 `[🔑 CAD]`）
-                    if info.host_os == PlatformOs::Windows && !info.view_only {
+                    if info.host_os == PlatformOs::Windows && !info.view_only && !info.assisted {
                         let r_cad = hud_chip_btn(ui, Icon::Key, Some("CAD"), false, None);
                         if r_cad.clicked() {
                             engine.send(EngineCommand::SendSecureAttentionSequence);
@@ -1229,7 +1233,7 @@ fn render_display_popover(
 
                 widgets::divider(ui, 1.0);
 
-                if let Some(ds) = &info.display_state {
+                if let Some(ds) = info.display_state.as_ref().filter(|_| !info.assisted) {
                     let is_modified = ds.current_width != ds.original_width
                         || ds.current_height != ds.original_height
                         || ds.current_scale_percent != ds.original_scale_percent;
@@ -1376,7 +1380,7 @@ fn render_display_popover(
                                 widgets::para(ui, notice, font(11.0), AMBER());
                             });
                     }
-                } else {
+                } else if !info.assisted {
                     Frame::none()
                         .fill(INSET())
                         .stroke(Stroke::new(1.0_f32, BORDER()))

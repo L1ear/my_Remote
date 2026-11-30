@@ -62,6 +62,8 @@ const H264_DIRTY_HINTS_MAX: usize = 128;
 pub enum HostAuthPolicy {
     /// CLI 传统模式：一次性随机配对码 + TLS 证书指纹锁定
     PairingCode(String),
+    /// Locally approved, single-connection assistance with screen and input only.
+    Assistance(String),
     /// GUI 私人组网模式：同网络免密一键直连，或启用 6~8 位固定访问密码
     MeshTrusted {
         network_token: String,
@@ -149,6 +151,26 @@ pub async fn run_host_server(
     serve_with_server(server, auth, shutdown, on_event).await
 }
 
+pub(crate) async fn serve_assistance(
+    server: &QuicHostServer,
+    token: String,
+    on_event: Arc<dyn Fn(HostStatusEvent) + Send + Sync>,
+) -> Result<()> {
+    let conn = timeout(Duration::from_secs(30), async {
+        let incoming = server.accept().await.context("协助监听已关闭")?;
+        Ok::<_, anyhow::Error>(incoming.await?)
+    })
+    .await
+    .context("协助连接超时")??;
+    session(
+        &conn,
+        &HostAuthPolicy::Assistance(token),
+        Arc::new(Semaphore::new(1)),
+        Some(on_event),
+    )
+    .await
+}
+
 async fn serve_with_server(
     server: QuicHostServer,
     auth: HostAuthPolicy,
@@ -233,6 +255,10 @@ fn verify_auth(policy: &HostAuthPolicy, hello: &ClientHello) -> Result<()> {
             ensure!(hello.auth_token == *token, "配对码不匹配");
             Ok(())
         }
+        HostAuthPolicy::Assistance(token) => {
+            ensure!(hello.auth_token == *token, "协助凭据无效");
+            Ok(())
+        }
         HostAuthPolicy::MeshTrusted {
             network_token,
             password_token,
@@ -279,6 +305,14 @@ fn create_platform_capturer() -> Result<Box<dyn ScreenCapturer>> {
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         Ok(Box::new(SyntheticCodeCapturer::new(1920, 1080)))
+    }
+}
+
+struct SessionStop(Arc<AtomicBool>);
+
+impl Drop for SessionStop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -341,8 +375,10 @@ async fn session(
     let (_permit, capture) = setup?;
     #[cfg(windows)]
     let _awake_guard = my_remote_input::win32::DisplayAwakeGuard::acquire();
-    let session_stop = Arc::new(AtomicBool::new(false));
-    let stop_for_cursor = session_stop.clone();
+    let session_stop = SessionStop(Arc::new(AtomicBool::new(false)));
+    let stop_for_cursor = session_stop.0.clone();
+    let stop_for_input = session_stop.0.clone();
+    let trusted_session = !matches!(auth, HostAuthPolicy::Assistance(_));
 
     tracing::info!(
         "已接受远控连接 {} ({})，共享主屏 {}×{}，画质模式={:?}",
@@ -390,20 +426,23 @@ async fn session(
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(64);
 
     // 双向全能剪贴板同步（文本走 Stream 0，图片与多文件/目录走独立低优先级 Stream 3）
-    let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start(
-        ctrl_out_tx.clone(),
-        false,
-        true,
-        "host",
-    ));
+    let clipboard_sync = trusted_session.then(|| {
+        Arc::new(crate::clipboard::ClipboardSyncHandle::start(
+            ctrl_out_tx.clone(),
+            false,
+            true,
+            "host",
+        ))
+    });
     let clip_for_ctrl = clipboard_sync.clone();
-    let clip_stream_conn = conn.clone();
-    let clip_stream_sync = clipboard_sync.clone();
-    let clip_stream_task = tokio::spawn(async move {
-        if let Ok((clip_tx, clip_rx)) = clip_stream_conn.accept_bi().await {
-            let _ = clip_tx.set_priority(-10);
-            let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
-        }
+    let clip_stream_task = clipboard_sync.clone().map(|sync| {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            if let Ok((tx, rx)) = conn.accept_bi().await {
+                let _ = tx.set_priority(-10);
+                let _ = sync.drive_bulk_io(tx, rx).await;
+            }
+        })
     });
 
     // 握手成功后立刻推送一次远端显示器完整分辨率列表与当前 DPI 缩放，主控端悬浮窗秒开可用
@@ -469,7 +508,7 @@ async fn session(
                     scale_percent,
                     restore_on_disconnect,
                     drag_wireframe,
-                } => {
+                } if trusted_session => {
                     tracing::info!(
                         "主控端请求显示配置: res={:?}x{:?}, scale={:?}%, restore_on_disconnect={:?}, drag_wireframe={:?}",
                         req_w,
@@ -500,7 +539,7 @@ async fn session(
                         .send(ControlMsg::DisplayState(snap))
                         .await;
                 }
-                ControlMsg::RestoreOriginalDisplay => {
+                ControlMsg::RestoreOriginalDisplay if trusted_session => {
                     tracing::info!("主控端请求一键恢复原始分辨率与 DPI 缩放");
                     let fb = current_fallback();
                     let ctrl_ref = display_ctrl_for_ctrl.clone();
@@ -515,9 +554,11 @@ async fn session(
                         .await;
                 }
                 ControlMsg::ClipboardText(text) => {
-                    clip_for_ctrl.apply_remote_text(text);
+                    if let Some(sync) = &clip_for_ctrl {
+                        sync.apply_remote_text(text);
+                    }
                 }
-                ControlMsg::SendSecureAttentionSequence => {
+                ControlMsg::SendSecureAttentionSequence if trusted_session => {
                     tracing::info!("主控端请求发送 Windows Ctrl+Alt+Del (SAS)");
                     #[cfg(windows)]
                     {
@@ -605,6 +646,9 @@ async fn session(
                 Some(ev) => Some(ev),
                 None => ev_rx.blocking_recv(),
             } {
+                if stop_for_input.load(Ordering::Relaxed) {
+                    break;
+                }
                 // 若网络抖动导致多条 MouseMoveAbs 在同一批次突发到达，仅对最后一条最新坐标执行 SendInput，
                 // 彻底避免堆积的旧鼠标坐标反复触发 Electron/Chromium 重型窗口重排！
                 let ev = match first_ev {
@@ -659,6 +703,7 @@ async fn session(
                     }
                 }
             }
+            let _ = injector.inject(InputEvent::ReleaseAll);
             Ok(())
         });
 
@@ -678,8 +723,10 @@ async fn session(
         result = video(conn, capture, mode_atomic, force_idr, last_input_us, left_button_down, active_desktop_size, display_epoch_for_video) => result,
         _ = conn.closed() => Ok(()),
     };
-    session_stop.store(true, Ordering::Relaxed);
-    clip_stream_task.abort();
+    drop(session_stop);
+    if let Some(task) = clip_stream_task {
+        task.abort();
+    }
     drop(clipboard_sync);
     drop(display_ctrl);
     res

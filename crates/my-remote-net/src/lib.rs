@@ -1,3 +1,4 @@
+pub mod assistance;
 pub mod bootstrap_pool;
 pub mod doh;
 pub mod mesh;

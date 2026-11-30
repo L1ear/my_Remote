@@ -437,3 +437,5 @@ pub async fn read_framed_msg_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(
     let msg = bincode::DefaultOptions::new().with_fixint_encoding().with_limit(len as u64).deserialize(&buf)?;
     Ok(msg)
 }
+
+pub mod assistance;

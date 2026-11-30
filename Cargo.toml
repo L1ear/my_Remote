@@ -6,6 +6,7 @@ members = [
     "crates/my-remote-media",
     "crates/my-remote-input",
     "crates/my-remote-app",
+    "crates/my-remote-assist-server",
 ]
 exclude = ["vendor/easytier"]
 

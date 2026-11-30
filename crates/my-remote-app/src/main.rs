@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod clipboard;
 mod config;
+mod assistance;
 mod desktop;
 mod engine;
 mod gui;

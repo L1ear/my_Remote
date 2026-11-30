@@ -181,6 +181,7 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         host_os: PlatformOs::Windows,
         desktop_size: (3840, 2160),
         view_only: false,
+        assisted: false,
         color_mode: ColorMode::BuildToLossless444,
         codec_label: "H.264 硬解 + 4:4:4".to_string(),
         rtt_ms: 1.8,
@@ -201,6 +202,7 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
         target_name: "STUDIO-4K".to_string(),
         target_ip: "10.126.126.2".to_string(),
         stage: "正在触发按需 P2P 打洞并建立加密连接…".to_string(),
+        assisted: false,
     };
 
     let payload = ipc::build_hub_payload(
@@ -248,6 +250,10 @@ fn web_ipc_commands_deserialize_all_variants() {
         r#"{"cmd":"toggle_always_on_mesh","enabled":false}"#,
         r#"{"cmd":"run_quick_doctor"}"#,
         r#"{"cmd":"connect_peer","target_name":"PC","target_ip":"10.126.126.2","view_only":false,"access_password":null}"#,
+        r#"{"cmd":"start_assistance"}"#,
+        r#"{"cmd":"connect_assistance","code":"01234567"}"#,
+        r#"{"cmd":"allow_assistance"}"#,
+        r#"{"cmd":"stop_assistance"}"#,
         r#"{"cmd":"cancel_or_disconnect"}"#,
         r#"{"cmd":"dismiss_password_prompt"}"#,
         r#"{"cmd":"dismiss_toast"}"#,
@@ -273,6 +279,7 @@ fn web_ipc_commands_deserialize_all_variants() {
             "require_access_password": true,
             "access_password": "888888",
             "desktop_port": 21180,
+            "assistance_server": "https://assist.example.com",
             "default_scale_mode": "1:1",
             "auto_check_updates": true,
             "update_repo": "owner/repo",
@@ -287,6 +294,7 @@ fn web_ipc_commands_deserialize_all_variants() {
         assert_eq!(applied.bootstrap_peers.len(), 2);
         assert_eq!(applied.default_scale_mode, ScaleMode::OneToOne);
         assert!(applied.require_access_password);
+        assert_eq!(applied.assistance_endpoint(), "https://assist.example.com");
     } else {
         panic!("expected SaveConfig");
     }

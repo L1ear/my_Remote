@@ -393,6 +393,7 @@ impl HybridGuiController {
     }
 
     fn handle_hub_close(&mut self) {
+        self.engine.send(EngineCommand::StopAssistance);
         let snap = self.engine.snapshot();
         if self.tray_handle.is_some() && snap.config.close_to_tray {
             // 关闭主工作台到系统托盘：仅取消尚未建立的握手/密码弹窗，绝不断开已建立的独立远控桌面窗口！
@@ -569,6 +570,18 @@ impl HybridGuiController {
                         view_only,
                         access_password,
                     });
+                }
+                WebIpcCommand::StartAssistance => {
+                    self.engine.send(EngineCommand::StartAssistance);
+                }
+                WebIpcCommand::AllowAssistance => {
+                    self.engine.send(EngineCommand::AllowAssistance);
+                }
+                WebIpcCommand::StopAssistance => {
+                    self.engine.send(EngineCommand::StopAssistance);
+                }
+                WebIpcCommand::ConnectAssistance { code } => {
+                    self.engine.send(EngineCommand::ConnectAssistance(code));
                 }
                 WebIpcCommand::CancelOrDisconnect => {
                     self.drop_session_window(true);
