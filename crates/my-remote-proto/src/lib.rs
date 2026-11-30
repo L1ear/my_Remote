@@ -520,6 +520,8 @@ pub async fn read_framed_msg_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(
     Ok(msg)
 }
 
+pub mod assistance;
+
 #[cfg(test)]
 mod display_tests {
     use super::*;

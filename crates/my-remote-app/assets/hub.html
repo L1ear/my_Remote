@@ -768,10 +768,31 @@ body.t-light .os-linux { color:#CA8A04; }
       <div class="wctl" id="winControls"></div>
     </header>
 
+    <div class="banner b-amber hidden" id="assistStatus" style="margin:10px 16px 0">
+      <div class="b-body">
+        <div class="b-title" id="assistTitle" aria-live="polite"></div>
+        <div class="b-desc" id="assistDetail"></div>
+      </div>
+      <button class="btn sec sm hidden" id="assistCopy" type="button">复制远控码</button>
+      <button class="btn pri sm hidden" id="assistAllow" type="button">允许控制</button>
+      <button class="btn danger sm" id="assistStop" type="button">取消</button>
+    </div>
+
     <!-- ================= 视图 1：我的设备 ================= -->
     <main class="view" id="viewDevices">
       <div class="chips" id="summaryChips"></div>
       <div class="banners" id="bannersArea"></div>
+
+      <form class="qc" id="assistForm">
+        <span class="lbl"><span data-ic="monitor" style="display:inline-flex"></span>临时协助</span>
+        <div class="field mono">
+          <input id="assistCode" class="mono" type="text" placeholder="8 位远控码" aria-label="8 位远控码"
+                 inputmode="numeric" maxlength="12" autocomplete="off" spellcheck="false">
+        </div>
+        <button class="btn pri" id="assistConnect" type="submit">连接</button>
+        <button class="btn sec" id="assistGenerate" type="button">生成远控码</button>
+        <button class="btn sec hidden" id="assistConfigure" type="button">配置协助服务器</button>
+      </form>
 
       <div class="qc">
         <span class="lbl"><span data-ic="link" style="display:inline-flex"></span>快速直连</span>
@@ -873,6 +894,12 @@ body.t-light .os-linux { color:#CA8A04; }
             </div>
           </div>
           <div class="callout" id="secPolicyNote"></div>
+          <div class="frow">
+            <label class="l" for="cfgAssistance">临时协助服务器<small>协助双方使用同一服务</small></label>
+            <div class="field">
+              <input id="cfgAssistance" type="url" placeholder="https://assist.example.com" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
           <div id="secPwRowWrap" class="hidden">
             <div class="frow" style="margin-top:4px">
               <div class="l">固定访问密码<small>建议 6~8 位数字或字母</small></div>
@@ -1362,6 +1389,7 @@ body.t-light .os-linux { color:#CA8A04; }
       network_secret: cfg.network_secret || "",
       virtual_ipv4: cfg.virtual_ipv4 || "",
       bootstrap_peers_text: cfg.bootstrap_peers_text || "",
+      assistance_server: cfg.assistance_server || "",
       require_access_password: !!cfg.require_access_password,
       access_password: cfg.access_password || "",
       desktop_port_text: String(cfg.desktop_port || 21180),
@@ -1390,6 +1418,7 @@ body.t-light .os-linux { color:#CA8A04; }
       network_secret: ui.draft.network_secret,
       virtual_ipv4: ui.draft.virtual_ipv4,
       bootstrap_peers_text: ui.draft.bootstrap_peers_text,
+      assistance_server: ui.draft.assistance_server,
       require_access_password: ui.draft.require_access_password,
       access_password: ui.draft.access_password,
       desktop_port: (Number.isInteger(p) && p >= 1 && p <= 65535) ? p : 21180,
@@ -1422,6 +1451,7 @@ body.t-light .os-linux { color:#CA8A04; }
     setVal("cfgNetSecretQuick", ui.draft.network_secret);
     setVal("cfgVip", ui.draft.virtual_ipv4);
     setVal("cfgPeers", ui.draft.bootstrap_peers_text);
+    setVal("cfgAssistance", ui.draft.assistance_server);
     setVal("cfgAccessPw", ui.draft.access_password);
     setVal("cfgPort", ui.draft.desktop_port_text);
     setVal("cfgUpdateRepo", ui.draft.update_repo);
@@ -1541,6 +1571,7 @@ body.t-light .os-linux { color:#CA8A04; }
   bindText("cfgNetSecretQuick", "network_secret", "cfgNetSecret");
   bindText("cfgVip", "virtual_ipv4");
   bindText("cfgPeers", "bootstrap_peers_text");
+  bindText("cfgAssistance", "assistance_server");
   bindText("cfgAccessPw", "access_password");
   bindText("cfgPort", "desktop_port_text");
   bindText("cfgUpdateRepo", "update_repo");
@@ -1772,6 +1803,72 @@ body.t-light .os-linux { color:#CA8A04; }
     else if (act === "max") sendIpc({ cmd: "window_toggle_maximize" });
     else if (act === "close") sendIpc({ cmd: "window_close" });
   });
+
+  $("assistForm").addEventListener("submit", e => {
+    e.preventDefault();
+    const input = $("assistCode");
+    const code = input.value.replace(/[ -]/g, "");
+    if (/^\d{8}$/.test(code)) {
+      sendIpc({ cmd: "connect_assistance", code });
+      input.value = "";
+    } else {
+      input.setCustomValidity("请输入 8 位数字远控码");
+      input.reportValidity();
+    }
+  });
+  $("assistCode").addEventListener("input", e => e.target.setCustomValidity(""));
+  $("assistGenerate").addEventListener("click", () => sendIpc({ cmd: "start_assistance" }));
+  $("assistAllow").addEventListener("click", () => sendIpc({ cmd: "allow_assistance" }));
+  $("assistStop").addEventListener("click", () => sendIpc({ cmd: "stop_assistance" }));
+  $("assistCopy").addEventListener("click", () => {
+    if (ui.snap?.share?.state === "waiting") {
+      copyWithFeedback("assistance_code", $("assistCopy"), ui.snap.share.code);
+    }
+  });
+  $("assistConfigure").addEventListener("click", () => {
+    switchTab("settings", "security");
+    $("cfgAssistance").focus();
+  });
+
+  function renderAssistance(snap) {
+    const configured = snap.config.assistance_configured;
+    const share = snap.share || { state: "idle" };
+    const idle = share.state === "idle";
+    $("assistCode").disabled = !configured;
+    $("assistConnect").classList.toggle("hidden", !configured);
+    $("assistGenerate").classList.toggle("hidden", !configured || snap.platform === "linux");
+    $("assistGenerate").disabled = !idle;
+    $("assistConfigure").classList.toggle("hidden", configured);
+    $("assistStatus").classList.toggle("hidden", idle);
+    $("assistCopy").classList.toggle("hidden", share.state !== "waiting");
+    $("assistAllow").classList.toggle("hidden", share.state !== "request");
+    $("assistStop").textContent = share.state === "active" ? "结束协助" :
+      share.state === "request" ? "拒绝" : "取消";
+
+    let title = "";
+    let detail = "";
+    switch (share.state) {
+      case "opening":
+        title = "正在生成远控码…";
+        break;
+      case "waiting":
+        title = "远控码 " + share.code.slice(0, 4) + " " + share.code.slice(4);
+        detail = "5 分钟内有效，只能用于一次协助。";
+        break;
+      case "request":
+        title = (share.name || "对方设备") + " 请求控制本机";
+        detail = "确认对方是与你联系的人。同意后会共享屏幕和键鼠控制。";
+        break;
+      case "connecting":
+        title = "正在建立加密协助会话…";
+        break;
+      case "active":
+        title = "正在被控 · 临时协助";
+        break;
+    }
+    if ($("assistTitle").textContent !== title) $("assistTitle").textContent = title;
+    if ($("assistDetail").textContent !== detail) $("assistDetail").textContent = detail;
+  }
 
   $("summaryChips").addEventListener("click", e => {
     const c = e.target.closest("[data-copy-summary]");
@@ -2308,6 +2405,7 @@ body.t-light .os-linux { color:#CA8A04; }
       $("connTitle").textContent = `正在连接 ${sess.target_name}`;
       $("connIp").textContent = sess.target_ip;
       $("connStage").textContent = sess.stage;
+      $("connSteps").classList.toggle("hidden", sess.assisted);
       document.querySelectorAll("#connSteps .step").forEach(st => {
         const idx = Number(st.getAttribute("data-step"));
         const c = st.querySelector(".c");
@@ -2376,6 +2474,7 @@ body.t-light .os-linux { color:#CA8A04; }
         ui.draft.network_secret = snap.config.network_secret || "";
         ui.draft.virtual_ipv4 = snap.config.virtual_ipv4 || "";
         ui.draft.bootstrap_peers_text = snap.config.bootstrap_peers_text || "";
+        ui.draft.assistance_server = snap.config.assistance_server || "";
         ui.draft.require_access_password = !!snap.config.require_access_password;
         ui.draft.access_password = snap.config.access_password || "";
         ui.draft.desktop_port_text = String(snap.config.desktop_port || 21180);
@@ -2391,6 +2490,7 @@ body.t-light .os-linux { color:#CA8A04; }
     renderSidebar(snap);
     renderNavBadges(snap);
     renderSummaryChips(snap);
+    renderAssistance(snap);
     renderBanners(snap);
     renderPeers(snap);
     renderSettingsMeta(snap);

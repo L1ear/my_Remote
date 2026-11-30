@@ -134,6 +134,7 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
             addr: Some("10.126.126.1:21180".to_string()),
             under_control_client: None,
         },
+        share_status: crate::assistance::ShareStatus::Idle,
         peers: vec![
             PeerCardModel {
                 hostname: "STUDIO-4K".to_string(),
@@ -181,6 +182,7 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         host_os: PlatformOs::Windows,
         desktop_size: (3840, 2160),
         view_only: false,
+        assisted: false,
         color_mode: ColorMode::BuildToLossless444,
         codec_label: "H.264 硬解 + 4:4:4".to_string(),
         rtt_ms: 1.8,
@@ -204,6 +206,7 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
         target_name: "STUDIO-4K".to_string(),
         target_ip: "10.126.126.2".to_string(),
         stage: "正在触发按需 P2P 打洞并建立加密连接…".to_string(),
+        assisted: false,
     };
 
     let payload = ipc::build_hub_payload(
@@ -218,6 +221,7 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert_eq!(payload.effective_theme, "light");
     assert_eq!(payload.accent, "cyan");
     assert_eq!(payload.peers.len(), 3);
+    assert!(matches!(payload.share, crate::assistance::ShareStatus::Idle));
     assert!(matches!(
         payload.session,
         ipc::SessionDto::Connecting { active_step: 1, .. }
@@ -251,6 +255,10 @@ fn web_ipc_commands_deserialize_all_variants() {
         r#"{"cmd":"toggle_always_on_mesh","enabled":false}"#,
         r#"{"cmd":"run_quick_doctor"}"#,
         r#"{"cmd":"connect_peer","target_name":"PC","target_ip":"10.126.126.2","view_only":false,"access_password":null}"#,
+        r#"{"cmd":"start_assistance"}"#,
+        r#"{"cmd":"connect_assistance","code":"01234567"}"#,
+        r#"{"cmd":"allow_assistance"}"#,
+        r#"{"cmd":"stop_assistance"}"#,
         r#"{"cmd":"cancel_or_disconnect"}"#,
         r#"{"cmd":"dismiss_password_prompt"}"#,
         r#"{"cmd":"dismiss_toast"}"#,
@@ -276,6 +284,7 @@ fn web_ipc_commands_deserialize_all_variants() {
             "require_access_password": true,
             "access_password": "888888",
             "desktop_port": 21180,
+            "assistance_server": "https://assist.example.com",
             "default_scale_mode": "1:1",
             "auto_check_updates": true,
             "update_repo": "owner/repo",
@@ -292,6 +301,7 @@ fn web_ipc_commands_deserialize_all_variants() {
         assert!(applied.require_access_password);
         assert!(!applied.privacy_mode_default);
         assert!(!applied.auto_lock_on_disconnect);
+        assert_eq!(applied.assistance_endpoint(), "https://assist.example.com");
     } else {
         panic!("expected SaveConfig");
     }

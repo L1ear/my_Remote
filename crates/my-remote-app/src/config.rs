@@ -70,6 +70,8 @@ pub struct AppConfig {
     pub require_access_password: bool,
     pub access_password: String,
     pub desktop_port: u16,
+    #[serde(default)]
+    pub assistance_server: String,
     pub default_scale_mode: ScaleMode,
     pub saved_peers: Vec<SavedPeer>,
     /// 启动时自动在后台检查 GitHub Releases 新版本（静默零打扰）
@@ -104,6 +106,7 @@ impl Default for AppConfig {
             require_access_password: false,
             access_password: String::new(),
             desktop_port: my_remote_net::quic_transport::DEFAULT_QUIC_PORT,
+            assistance_server: String::new(),
             default_scale_mode: ScaleMode::Fit,
             saved_peers: Vec::new(),
             auto_check_updates: true,
@@ -117,6 +120,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn assistance_endpoint(&self) -> &str {
+        let configured = self.assistance_server.trim();
+        if configured.is_empty() {
+            option_env!("LUCIDESK_ASSISTANCE_URL").unwrap_or_default()
+        } else {
+            configured
+        }
+    }
+
     pub fn has_network_credentials(&self) -> bool {
         !self.network_name.trim().is_empty() && !self.network_secret.trim().is_empty()
     }

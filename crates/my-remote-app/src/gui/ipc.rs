@@ -55,6 +55,10 @@ pub enum WebIpcCommand {
         #[serde(default)]
         access_password: Option<String>,
     },
+    StartAssistance,
+    AllowAssistance,
+    StopAssistance,
+    ConnectAssistance { code: String },
     /// 取消连接或断开当前远控会话
     CancelOrDisconnect,
     /// 关闭密码验证弹窗
@@ -85,6 +89,8 @@ pub enum WebIpcCommand {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebConfigDraft {
+    #[serde(default)]
+    pub assistance_server: String,
     pub network_name: String,
     pub network_secret: String,
     pub virtual_ipv4: String,
@@ -122,6 +128,7 @@ impl WebConfigDraft {
         }
         out.require_access_password = self.require_access_password;
         out.access_password = self.access_password.trim().to_string();
+        out.assistance_server = self.assistance_server.trim().to_string();
         if self.desktop_port > 0 {
             out.desktop_port = self.desktop_port;
         }
@@ -232,6 +239,7 @@ pub struct HubUiPayload {
     pub update: UpdateInfoDto,
     pub peers: Vec<PeerDto>,
     pub session: SessionDto,
+    pub share: crate::assistance::ShareStatus,
     pub doctor_summary: Option<String>,
     pub toast: Option<ToastDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,6 +286,8 @@ pub struct NetworkSummaryDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigDto {
+    pub assistance_server: String,
+    pub assistance_configured: bool,
     pub has_credentials: bool,
     pub network_name: String,
     pub network_secret: String,
@@ -349,6 +359,7 @@ pub enum SessionDto {
         target_ip: String,
         stage: String,
         active_step: u8,
+        assisted: bool,
     },
     NeedPassword {
         target_name: String,
@@ -766,11 +777,13 @@ pub fn build_hub_payload(
             target_name,
             target_ip,
             stage,
+            assisted,
         } => SessionDto::Connecting {
             target_name: target_name.clone(),
             target_ip: target_ip.clone(),
             stage: stage.clone(),
             active_step: infer_pipeline_step(stage),
+            assisted: *assisted,
         },
         SessionStatus::NeedPassword {
             target_name,
@@ -809,6 +822,7 @@ pub fn build_hub_payload(
         effective_theme: if effective_light { "light" } else { "dark" },
         accent: accent_key(accent),
         has_tray,
+        share: snap.share_status.clone(),
         local_node: LocalNodeDto {
             hostname: host_name,
             os_kind: local_os_kind,
@@ -837,6 +851,8 @@ pub fn build_hub_payload(
             default_scale_label: snap.config.default_scale_mode.short_label(),
         },
         config: ConfigDto {
+            assistance_server: snap.config.assistance_server.clone(),
+            assistance_configured: !snap.config.assistance_endpoint().is_empty(),
             has_credentials: snap.config.has_network_credentials(),
             network_name: snap.config.network_name.clone(),
             network_secret: snap.config.network_secret.clone(),

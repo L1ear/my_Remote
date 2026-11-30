@@ -90,6 +90,10 @@ impl QuicHostServer {
 
     pub fn certificate_fingerprint(&self) -> &str { &self.fingerprint }
 
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"session ended");
+    }
+
     pub async fn accept(&self) -> Option<quinn::Incoming> {
         self.endpoint.accept().await
     }
@@ -126,6 +130,10 @@ impl QuicViewerClient {
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
         endpoint.set_default_client_config(client_cfg);
         Ok(Self { endpoint })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.endpoint.local_addr()?)
     }
 
     pub async fn connect(&self, remote_addr: SocketAddr) -> Result<Connection> {

@@ -235,7 +235,11 @@ pub fn render_remote_hud(
                     }
                     widgets::tip(
                         r_disp,
-                        "切换远端显示器分辨率、系统 DPI 与本地画面缩放",
+                        if info.assisted {
+                            "调整本地画面缩放"
+                        } else {
+                            "切换远端显示器分辨率、系统 DPI 与本地画面缩放"
+                        },
                         Some(if ui_state.capture_hotkeys {
                             "Ctrl+Alt+F10"
                         } else {
@@ -306,7 +310,7 @@ pub fn render_remote_hud(
                     widgets::tip(r_rel, "释放远端所有可能卡住的按键与修饰键", None);
 
                     // 6. 发送 Windows 原生 Ctrl+Alt+Del（匹配 `[🔑 CAD]`）及远端隐私屏保与自动锁屏（`[👁 隐私]`）
-                    if info.host_os == PlatformOs::Windows && !info.view_only {
+                    if info.host_os == PlatformOs::Windows && !info.view_only && !info.assisted {
                         let priv_curtain_on = info
                             .privacy_state
                             .as_ref()
@@ -1270,7 +1274,7 @@ fn render_display_popover(
                 let display_state = info
                     .display_state
                     .as_ref()
-                    .filter(|_| ui_state.remote_monitor_id.is_none());
+                    .filter(|_| ui_state.remote_monitor_id.is_none() && !info.assisted);
                 let cur_res_badge = if let Some(ds) = display_state {
                     format!(
                         "{}×{} · {}Hz",
@@ -1295,7 +1299,7 @@ fn render_display_popover(
 
                 widgets::divider(ui, 1.0);
 
-                if !info.monitors.is_empty() {
+                if !info.monitors.is_empty() && !info.assisted {
                     widgets::text(ui, "远端屏幕", bold(12.0), TEXT());
                     ui.horizontal_wrapped(|ui| {
                         for monitor in &info.monitors {
@@ -1466,7 +1470,7 @@ fn render_display_popover(
                                 widgets::para(ui, notice, font(11.0), AMBER());
                             });
                     }
-                } else if ui_state.remote_monitor_id.is_none() {
+                } else if ui_state.remote_monitor_id.is_none() && !info.assisted {
                     Frame::none()
                         .fill(INSET())
                         .stroke(Stroke::new(1.0_f32, BORDER()))

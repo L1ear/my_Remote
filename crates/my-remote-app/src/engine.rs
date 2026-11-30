@@ -1,5 +1,6 @@
 //! 统一后台引擎：集成 EasyTier 组网、自动被控桌面服务、同网免密/短密码鉴权与一键按需串流
 
+use crate::assistance::{self, ShareStatus};
 use crate::config::{
     derive_mesh_auth_token, guess_os_from_hostname, local_hostname, AppConfig, ServiceLiveStatus,
     WorkerLiveStatus, NEED_PASSWORD_MARKER,
@@ -145,6 +146,7 @@ pub struct ConnectedSessionInfo {
     pub host_os: PlatformOs,
     pub desktop_size: (u32, u32),
     pub view_only: bool,
+    pub assisted: bool,
     pub color_mode: ColorMode,
     pub codec_label: String,
     pub rtt_ms: f64,
@@ -170,6 +172,7 @@ pub enum SessionStatus {
         target_name: String,
         target_ip: String,
         stage: String,
+        assisted: bool,
     },
     NeedPassword {
         target_name: String,
@@ -190,6 +193,7 @@ pub struct EngineUiSnapshot {
     pub win_service_state: WindowsServiceState,
     pub mesh_status: MeshStatus,
     pub host_status: HostServiceStatus,
+    pub share_status: ShareStatus,
     pub peers: Vec<PeerCardModel>,
     pub session_status: SessionStatus,
     pub toast: Option<(String, bool)>,
@@ -221,6 +225,7 @@ impl EngineUiSnapshot {
             win_service_state: win_service::query_service_state(),
             mesh_status: MeshStatus::Stopped,
             host_status: HostServiceStatus::Off,
+            share_status: ShareStatus::Idle,
             peers,
             session_status: SessionStatus::Idle,
             toast: None,
@@ -243,6 +248,10 @@ pub enum EngineCommand {
         view_only: bool,
         access_password: Option<String>,
     },
+    StartAssistance,
+    AllowAssistance,
+    StopAssistance,
+    ConnectAssistance(String),
     SetViewOnly(bool),
     SetColorMode(ColorMode),
     SetRemoteDisplayOpen {
@@ -421,6 +430,24 @@ pub fn spawn_engine(
     handle
 }
 
+struct ActiveShare {
+    stop: watch::Sender<bool>,
+    allow: mpsc::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+enum ViewerRequest {
+    Mesh {
+        target_addr: SocketAddr,
+        auth_token: String,
+        password_supplied: bool,
+    },
+    Assistance {
+        endpoint: String,
+        code: String,
+    },
+}
+
 struct EngineRuntime {
     config: AppConfig,
     state: Arc<Mutex<EngineUiSnapshot>>,
@@ -429,6 +456,7 @@ struct EngineRuntime {
     clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     running_host: Option<RunningHost>,
+    active_share: Option<ActiveShare>,
     active_session: Option<ActiveSessionTask>,
     latest_peer_modes: Arc<Mutex<HashMap<String, LinkMode>>>,
     last_host_bind_attempt: Instant,
@@ -580,7 +608,7 @@ impl EngineRuntime {
     fn is_connecting(&self) -> bool {
         matches!(
             self.state.lock().unwrap().session_status,
-            SessionStatus::Connecting { .. }
+            SessionStatus::Connecting { assisted: false, .. }
         )
     }
 
@@ -888,6 +916,7 @@ impl EngineRuntime {
                 target_name: target_name.clone(),
                 target_ip: target_ip_clean.clone(),
                 stage: "正在准备 P2P 虚拟组网...".to_string(),
+                assisted: false,
             };
         }
         self.notify(GuiWake::StateChanged);
@@ -913,6 +942,7 @@ impl EngineRuntime {
                     target_name: target_name.clone(),
                     target_ip: target_ip_clean.clone(),
                     stage: "正在等待系统服务分配虚拟 IP...".to_string(),
+                    assisted: false,
                 };
                 self.notify(GuiWake::StateChanged);
 
@@ -955,7 +985,124 @@ impl EngineRuntime {
         );
         let password_supplied = access_password.is_some();
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        // 记忆私人网络设备，便于下次离线也能一键拉起连接。
+        self.config.upsert_saved_peer(
+            &target_name,
+            &target_ip_clean,
+            guess_os_from_hostname(&target_name),
+            None,
+        );
+        let _ = self.config.save();
+
+        self.start_viewer_task(
+            ViewerRequest::Mesh {
+                target_addr,
+                auth_token,
+                password_supplied,
+            },
+            target_name,
+            target_ip_clean,
+            view_only,
+        );
+    }
+
+    async fn connect_assistance(&mut self, code: String) {
+        let code: String = code.chars().filter(|ch| !matches!(ch, ' ' | '-')).collect();
+        if !my_remote_proto::assistance::valid_code(&code) {
+            self.set_toast("请输入 8 位数字远控码", true);
+            return;
+        }
+        let endpoint = self.config.assistance_endpoint().to_owned();
+        if endpoint.is_empty() {
+            self.set_toast("请先在设置里填写临时协助服务器", true);
+            return;
+        }
+        self.cancel_or_disconnect_session().await;
+        let name = String::from("临时协助");
+        let target = String::from("协助中继");
+        {
+            let mut state = self.state.lock().unwrap();
+            state.toast = None;
+            state.session_status = SessionStatus::Connecting {
+                target_name: name.clone(),
+                target_ip: target.clone(),
+                stage: "正在匹配远控码并等待对方确认…".to_string(),
+                assisted: true,
+            };
+        }
+        self.notify(GuiWake::StateChanged);
+        self.start_viewer_task(
+            ViewerRequest::Assistance { endpoint, code },
+            name,
+            target,
+            false,
+        );
+    }
+
+    fn start_assistance(&mut self) {
+        if !cfg!(any(windows, target_os = "macos")) {
+            self.set_toast("临时协助的被控端支持 Windows 和 macOS", true);
+            return;
+        }
+        if self
+            .active_share
+            .as_ref()
+            .is_some_and(|share| !share.task.is_finished())
+        {
+            return;
+        }
+        let endpoint = self.config.assistance_endpoint().to_owned();
+        if endpoint.is_empty() {
+            self.set_toast("请先在设置里填写临时协助服务器", true);
+            return;
+        }
+
+        let (stop, stop_rx) = watch::channel(false);
+        let (allow, allow_rx) = mpsc::channel(1);
+        let state = self.state.clone();
+        let wake = self.wake.clone();
+        {
+            let mut snap = state.lock().unwrap();
+            snap.share_status = ShareStatus::Opening;
+            snap.toast = None;
+        }
+        self.notify(GuiWake::StateChanged);
+        let task = tokio::spawn(async move {
+            let state_for_update = state.clone();
+            let wake_for_update = wake.clone();
+            let update = Arc::new(move |status| {
+                state_for_update.lock().unwrap().share_status = status;
+                (wake_for_update)(GuiWake::StateChanged);
+            });
+            let result = assistance::share(&endpoint, stop_rx, allow_rx, update).await;
+            {
+                let mut snap = state.lock().unwrap();
+                snap.share_status = ShareStatus::Idle;
+                if let Err(err) = result {
+                    snap.toast = Some((format!("临时协助结束: {err:#}"), true));
+                }
+            }
+            (wake)(GuiWake::StateChanged);
+        });
+        self.active_share = Some(ActiveShare { stop, allow, task });
+    }
+
+    async fn stop_assistance(&mut self) {
+        if let Some(active) = self.active_share.take() {
+            let _ = active.stop.send(true);
+            let _ = active.task.await;
+        }
+    }
+
+    fn start_viewer_task(
+        &mut self,
+        request: ViewerRequest,
+        target_name: String,
+        target_ip_clean: String,
+        view_only: bool,
+    ) {
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let cancel_for_relay = cancel_tx.clone();
         let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::channel::<ControlMsg>(32);
         let (display_tx, display_rx) = mpsc::channel(32);
         let state = self.state.clone();
@@ -965,35 +1112,75 @@ impl EngineRuntime {
         let wake = self.wake.clone();
         let peer_modes = self.latest_peer_modes.clone();
 
-        // 记忆该设备，便于下次离线也能一键拉起连接
-        self.config.upsert_saved_peer(
-            &target_name,
-            &target_ip_clean,
-            guess_os_from_hostname(&target_name),
-            None,
-        );
-        let _ = self.config.save();
-
         let ctrl_cmd_tx_for_task = ctrl_cmd_tx.clone();
         let task = tokio::spawn(async move {
-            let outcome = run_viewer_session_task(
-                target_name.clone(),
-                target_ip_clean.clone(),
-                target_addr,
-                auth_token,
-                password_supplied,
-                view_only,
-                cancel_rx,
-                ctrl_cmd_tx_for_task,
-                ctrl_cmd_rx,
-                display_rx,
-                state.clone(),
-                frames,
-                input_slot.clone(),
-                clipboard_slot.clone(),
-                wake.clone(),
-                peer_modes,
-            )
+            let outcome = async {
+                let (client, target_addr, auth_token, password_supplied, relay_task, peer_modes) =
+                    match request {
+                        ViewerRequest::Mesh {
+                            target_addr,
+                            auth_token,
+                            password_supplied,
+                        } => (
+                            Arc::new(QuicViewerClient::new()?),
+                            target_addr,
+                            auth_token,
+                            password_supplied,
+                            None,
+                            peer_modes,
+                        ),
+                        ViewerRequest::Assistance { endpoint, code } => {
+                            let (relay, fingerprint, token) = tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
+                                result = assistance::request(&endpoint, code) => result?,
+                            };
+                            let client = Arc::new(QuicViewerClient::new_pinned(&fingerprint)?);
+                            let client_addr =
+                                SocketAddr::from(([127, 0, 0, 1], client.local_addr()?.port()));
+                            let bridge = my_remote_net::assistance::bind_bridge(client_addr).await?;
+                            let bridge_addr = bridge.local_addr()?;
+                            let relay_task =
+                                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                                    if let Err(error) = relay.forward(bridge).await {
+                                        tracing::debug!("临时协助中继断开: {error:#}");
+                                    }
+                                    let _ = cancel_for_relay.send(true);
+                                }));
+                            let link = LinkMode::CloudRelay { endpoint };
+                            let modes = HashMap::from([(target_ip_clean.clone(), link)]);
+                            (
+                                client,
+                                bridge_addr,
+                                token,
+                                false,
+                                Some(relay_task),
+                                Arc::new(Mutex::new(modes)),
+                            )
+                        }
+                    };
+                run_viewer_session_task(
+                    target_name.clone(),
+                    target_ip_clean.clone(),
+                    target_addr,
+                    client,
+                    auth_token,
+                    password_supplied,
+                    view_only,
+                    relay_task.is_some(),
+                    cancel_rx,
+                    ctrl_cmd_tx_for_task,
+                    ctrl_cmd_rx,
+                    display_rx,
+                    state.clone(),
+                    frames,
+                    input_slot.clone(),
+                    clipboard_slot.clone(),
+                    wake.clone(),
+                    peer_modes,
+                )
+                .await
+            }
             .await;
 
             // 清理输入与剪贴板同步句柄（先移出锁再 Drop，避免在持锁期间 join 后台线程）
@@ -1038,9 +1225,12 @@ impl EngineRuntime {
     }
 
     async fn cancel_or_disconnect_session(&mut self) {
-        if let Some(sess) = self.active_session.take() {
+        if let Some(mut sess) = self.active_session.take() {
             let _ = sess.cancel_tx.send(true);
-            let _ = timeout(Duration::from_secs(2), sess.task).await;
+            if timeout(Duration::from_secs(2), &mut sess.task).await.is_err() {
+                sess.task.abort();
+                let _ = sess.task.await;
+            }
         }
         *self.input_tx.lock().unwrap() = None;
         let old_clip = self.clipboard_sync.lock().unwrap().take();
@@ -1191,9 +1381,11 @@ async fn run_viewer_session_task(
     target_name: String,
     target_ip: String,
     target_addr: SocketAddr,
+    client: Arc<QuicViewerClient>,
     auth_token: String,
     password_supplied: bool,
     view_only: bool,
+    assisted: bool,
     mut cancel_rx: watch::Receiver<bool>,
     ctrl_cmd_tx: mpsc::Sender<ControlMsg>,
     mut ctrl_cmd_rx: mpsc::Receiver<ControlMsg>,
@@ -1210,78 +1402,91 @@ async fn run_viewer_session_task(
             target_name: target_name.clone(),
             target_ip: target_ip.clone(),
             stage: stage.to_string(),
+            assisted,
         };
         (wake)(GuiWake::StateChanged);
     };
 
-    let initially_direct = {
-        let map = peer_modes.lock().unwrap();
-        is_direct_link_mode(map.get(&target_ip))
-    };
-    if initially_direct {
-        set_stage("P2P 直连已就绪，正在建立加密会话...");
-    } else {
-        set_stage("正在通过控制面唤醒对端并建立 P2P 直连...");
-    }
-    let client = Arc::new(QuicViewerClient::new()?);
-
-    // 最多 3 次自动重试，覆盖按需拉起 Wintun 路由、跨 NAT 唤醒打洞或目标刚上线时的短暂暖机
-    let mut last_err = None;
-    let mut connected_conn = None;
-    for attempt in 1..=3 {
+    let mut conn = if assisted {
+        set_stage("正在建立端到端加密协助会话…");
         if *cancel_rx.borrow() {
             return Ok(SessionEnd::ClosedByUser);
         }
-        if attempt > 1 {
-            let now_direct = {
-                let map = peer_modes.lock().unwrap();
-                is_direct_link_mode(map.get(&target_ip))
-            };
-            if !now_direct {
-                fire_udp_wake_probe(target_addr.ip());
-                set_stage(&format!(
-                    "等待对端响应与 P2P 打洞收敛（第 {attempt}/3 次重试）..."
-                ));
-            } else {
-                set_stage(&format!(
-                    "P2P 直连已就绪，正在重连被控端（第 {attempt}/3 次重试）..."
-                ));
-            }
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
+            result = timeout(Duration::from_secs(12), client.connect(target_addr)) => result??,
         }
-        match connect_quic_attempt_with_reprobe(
-            &client,
-            &target_ip,
-            target_addr,
-            Duration::from_secs(7),
-            &mut cancel_rx,
-            &peer_modes,
-            &set_stage,
-        )
-        .await
-        {
-            Ok(Some(c)) => {
-                connected_conn = Some(c);
-                break;
-            }
-            Ok(None) => return Ok(SessionEnd::ClosedByUser),
-            Err(e) => last_err = Some(e),
+    } else {
+        let initially_direct = {
+            let map = peer_modes.lock().unwrap();
+            is_direct_link_mode(map.get(&target_ip))
+        };
+        if initially_direct {
+            set_stage("P2P 直连已就绪，正在建立加密会话...");
+        } else {
+            set_stage("正在通过控制面唤醒对端并建立 P2P 直连...");
         }
-        if attempt < 3 {
-            tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        return Ok(SessionEnd::ClosedByUser);
-                    }
+
+        // 最多 3 次自动重试，覆盖按需拉起 Wintun 路由、跨 NAT 唤醒打洞或目标刚上线时的短暂暖机
+        let mut last_err = None;
+        let mut connected_conn = None;
+        for attempt in 1..=3 {
+            if *cancel_rx.borrow() {
+                return Ok(SessionEnd::ClosedByUser);
+            }
+            if attempt > 1 {
+                let now_direct = {
+                    let map = peer_modes.lock().unwrap();
+                    is_direct_link_mode(map.get(&target_ip))
+                };
+                if !now_direct {
+                    fire_udp_wake_probe(target_addr.ip());
+                    set_stage(&format!(
+                        "等待对端响应与 P2P 打洞收敛（第 {attempt}/3 次重试）..."
+                    ));
+                } else {
+                    set_stage(&format!(
+                        "P2P 直连已就绪，正在重连被控端（第 {attempt}/3 次重试）..."
+                    ));
                 }
-                _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
+            }
+            match connect_quic_attempt_with_reprobe(
+                &client,
+                &target_ip,
+                target_addr,
+                Duration::from_secs(7),
+                &mut cancel_rx,
+                &peer_modes,
+                &set_stage,
+            )
+            .await
+            {
+                Ok(Some(c)) => {
+                    connected_conn = Some(c);
+                    break;
+                }
+                Ok(None) => return Ok(SessionEnd::ClosedByUser),
+                Err(e) => last_err = Some(e),
+            }
+            if attempt < 3 {
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            return Ok(SessionEnd::ClosedByUser);
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
+                }
             }
         }
-    }
 
-    let mut conn = connected_conn
-        .ok_or_else(|| last_err.unwrap_or_else(|| anyhow!("无法连接到 {}", target_addr)))?;
+        connected_conn.ok_or_else(|| {
+            last_err.unwrap_or_else(|| anyhow!("无法连接到 {}", target_addr))
+        })?
+    };
 
-    set_stage("正在完成同网安全握手与 60fps 硬件流 + 4:4:4 协商...");
+    set_stage("正在验证会话并协商画面参数…");
     let mut hello = ClientHello {
         protocol_version: DESKTOP_PROTOCOL_VERSION,
         client_name: local_hostname(),
@@ -1291,7 +1496,7 @@ async fn run_viewer_session_task(
         preferred_keymap: KeymapProfile::Native,
     };
     let (mut ctrl_tx, mut ctrl_rx, mut welcome) = exchange_desktop_hello(&conn, &hello).await?;
-    if rejected_by_legacy_host(&welcome) {
+    if !assisted && rejected_by_legacy_host(&welcome) {
         conn.close(0u32.into(), b"retry legacy desktop protocol");
         hello.protocol_version = LEGACY_DESKTOP_PROTOCOL_VERSION;
         conn = timeout(Duration::from_secs(10), client.connect(target_addr)).await??;
@@ -1380,26 +1585,28 @@ async fn run_viewer_session_task(
         }
     });
 
-    let clipboard_sync = Arc::new(crate::clipboard::ClipboardSyncHandle::start_with_progress(
-        ctrl_cmd_tx.clone(),
-        !view_only,
-        !view_only,
-        "viewer",
-        Some(progress_cb),
-    ));
-    let prev_clip = clipboard_slot
-        .lock()
-        .unwrap()
-        .replace(clipboard_sync.clone());
+    let clipboard_sync = (!assisted).then(|| {
+        Arc::new(crate::clipboard::ClipboardSyncHandle::start_with_progress(
+            ctrl_cmd_tx.clone(),
+            !view_only,
+            !view_only,
+            "viewer",
+            Some(progress_cb),
+        ))
+    });
+    let prev_clip = std::mem::replace(&mut *clipboard_slot.lock().unwrap(), clipboard_sync.clone());
     drop(prev_clip);
 
-    // Reserve the clipboard stream before the GUI can open any display streams.
-    let (clip_tx, clip_rx) = conn.open_bi().await?;
-    let clip_stream_sync = clipboard_sync.clone();
-    let clip_stream_task = tokio::spawn(async move {
-        let _ = clip_tx.set_priority(-10);
-        let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
-    });
+    let clip_stream_task = if let Some(sync) = clipboard_sync.clone() {
+        // Reserve the clipboard stream before the GUI can open any secondary display streams.
+        let (clip_tx, clip_rx) = conn.open_bi().await?;
+        Some(tokio::spawn(async move {
+            let _ = clip_tx.set_priority(-10);
+            let _ = sync.drive_bulk_io(clip_tx, clip_rx).await;
+        }))
+    } else {
+        None
+    };
 
     let initial_mode = peer_modes
         .lock()
@@ -1427,6 +1634,7 @@ async fn run_viewer_session_task(
             host_os: welcome.host_os,
             desktop_size: desktop,
             view_only,
+            assisted,
             color_mode: welcome.active_color_mode,
             codec_label: init_codec_label,
             rtt_ms: conn.rtt().as_secs_f64() * 1000.0,
@@ -1517,7 +1725,9 @@ async fn run_viewer_session_task(
                     }
                 }
                 Ok(ControlMsg::ClipboardText(text)) => {
-                    clip_for_recv.apply_remote_text(text);
+                    if let Some(sync) = &clip_for_recv {
+                        sync.apply_remote_text(text);
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -1689,7 +1899,9 @@ async fn run_viewer_session_task(
     video_task.abort();
     ctrl_task.abort();
     ctrl_recv_task.abort();
-    clip_stream_task.abort();
+    if let Some(task) = clip_stream_task {
+        task.abort();
+    }
     stats_task.abort();
     drop(old_clip);
     drop(clipboard_sync);
@@ -2029,6 +2241,7 @@ async fn engine_loop(
         clipboard_sync,
         wake,
         running_host: None,
+        active_share: None,
         active_session: None,
         latest_peer_modes: Arc::new(Mutex::new(HashMap::new())),
         last_host_bind_attempt: Instant::now() - Duration::from_secs(10),
@@ -2097,12 +2310,17 @@ async fn engine_loop(
                                 },
                                 false,
                             );
+                        } else if rt.config.has_network_credentials() {
+                            rt.set_toast("配置已保存，请启动系统守护服务以应用私人网络设置", true);
                         } else {
-                            rt.set_toast("配置已保存，请先启动系统守护服务以生效", true);
+                            rt.set_toast("配置已保存", false);
                         }
                         rt.reconcile_background_services().await;
                     }
                     EngineCommand::ToggleAllowIncoming(enabled) => {
+                        if !enabled {
+                            rt.stop_assistance().await;
+                        }
                         rt.config.allow_incoming = enabled;
                         let _ = rt.config.save();
                         rt.config.sync_to_service_config_if_present();
@@ -2194,6 +2412,19 @@ async fn engine_loop(
                         )
                         .await;
                     }
+                    EngineCommand::StartAssistance => rt.start_assistance(),
+                    EngineCommand::AllowAssistance => {
+                        if matches!(
+                            rt.state.lock().unwrap().share_status,
+                            ShareStatus::Request { .. }
+                        ) {
+                            if let Some(active) = &rt.active_share {
+                                let _ = active.allow.try_send(());
+                            }
+                        }
+                    }
+                    EngineCommand::StopAssistance => rt.stop_assistance().await,
+                    EngineCommand::ConnectAssistance(code) => rt.connect_assistance(code).await,
                     EngineCommand::SetViewOnly(vo) => {
                         if let SessionStatus::Connected(info) =
                             &mut rt.state.lock().unwrap().session_status
@@ -2410,6 +2641,14 @@ async fn engine_loop(
                         };
                         // 仅当存在已建立且运行中的远控桌面会话时提醒先断开，避免热替换中途直接关窗丢操作；
                         // 若历史会话早已自然结束、或仅停留在未建连的拨号/密码框阶段，则自动清理后直接更新。
+                        if matches!(
+                            rt.state.lock().unwrap().share_status,
+                            ShareStatus::Connecting | ShareStatus::Active
+                        ) {
+                            rt.set_toast("请先结束临时协助再安装更新", true);
+                            continue;
+                        }
+                        rt.stop_assistance().await;
                         if rt.has_live_connected_session() {
                             rt.set_toast("请先断开当前远控会话后再执行更新安装", true);
                             continue;
@@ -2547,6 +2786,7 @@ async fn engine_loop(
                         rt.notify(GuiWake::StateChanged);
                     }
                     EngineCommand::Shutdown => {
+                        rt.stop_assistance().await;
                         rt.cancel_or_disconnect_session().await;
                         rt.stop_host().await;
                         break;
@@ -2571,6 +2811,7 @@ mod tests {
             clipboard_sync: Arc::new(Mutex::new(None)),
             wake: Arc::new(|_| {}),
             running_host: None,
+            active_share: None,
             active_session: None,
             latest_peer_modes: Arc::new(Mutex::new(HashMap::new())),
             last_host_bind_attempt: Instant::now(),
@@ -2613,6 +2854,7 @@ mod tests {
         rt.state.lock().unwrap().session_status = SessionStatus::Connecting {
             target_name: "peer".to_string(),
             target_ip: "10.126.126.2".to_string(),
+            assisted: false,
             stage: "dialing".to_string(),
         };
         assert!(!rt.has_live_connected_session());
@@ -2624,6 +2866,7 @@ mod tests {
             host_os: PlatformOs::Windows,
             desktop_size: (1920, 1080),
             view_only: false,
+            assisted: false,
             color_mode: ColorMode::BuildToLossless444,
             codec_label: "H.264 硬解 + 4:4:4".to_string(),
             rtt_ms: 5.0,
