@@ -3888,7 +3888,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "my-remote-app"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3922,7 +3922,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-input"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "my-remote-proto",
@@ -3931,7 +3931,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-media"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "libloading 0.8.9",
@@ -3944,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-net"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3970,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-proto"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "anyhow",
  "bincode",

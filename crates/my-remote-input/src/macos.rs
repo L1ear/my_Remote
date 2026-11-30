@@ -124,16 +124,28 @@ extern "C" {
     static kAXTrustedCheckOptionPrompt: CFStringRef;
 }
 
+#[repr(C)]
+struct CFDictionaryKeyCallBacks {
+    _opaque: [usize; 6],
+}
+
+#[repr(C)]
+struct CFDictionaryValueCallBacks {
+    _opaque: [usize; 5],
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFBooleanTrue: CFTypeRef;
+    static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
+    static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
         keys: *const CFTypeRef,
         values: *const CFTypeRef,
         num_values: isize,
-        key_callbacks: *const c_void,
-        value_callbacks: *const c_void,
+        key_callbacks: *const CFDictionaryKeyCallBacks,
+        value_callbacks: *const CFDictionaryValueCallBacks,
     ) -> CFDictionaryRef;
     fn CFStringCreateWithCString(
         alloc: CFTypeRef,
@@ -175,8 +187,8 @@ pub fn prompt_accessibility_if_needed() -> bool {
             keys.as_ptr(),
             vals.as_ptr(),
             1,
-            ptr::null(),
-            ptr::null(),
+            ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+            ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
         );
         if dict.is_null() {
             return false;
@@ -254,6 +266,7 @@ impl ModifierTrack {
 }
 
 pub struct MacOsInjector {
+    event_source: CGEventSourceRef,
     translator: CoderKeymapTranslator,
     size: (u32, u32),
     releases: Vec<InputEvent>,
@@ -266,15 +279,20 @@ pub struct MacOsInjector {
     click_count: i64,
 }
 
+// `CGEventSourceRef` 为 CoreFoundation 引用计数对象，仅在独占键鼠注入线程内持有并在 Drop 释放
+unsafe impl Send for MacOsInjector {}
+
 impl MacOsInjector {
     pub fn new(profile: KeymapProfile, size: (u32, u32)) -> Self {
         let _ = prompt_accessibility_if_needed();
+        let event_source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
         let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
         let center = CGPoint {
             x: bounds.origin.x + bounds.size.width * 0.5,
             y: bounds.origin.y + bounds.size.height * 0.5,
         };
         Self {
+            event_source,
             translator: CoderKeymapTranslator::new(profile),
             size,
             releases: Vec::new(),
@@ -349,12 +367,18 @@ impl MacOsInjector {
         }
 
         unsafe {
-            let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+            let source = self.event_source;
 
-            let res = match *event {
+            match *event {
                 InputEvent::MouseMoveAbs { x, y } => {
                     let pt = self.map_pixel_to_global_point(x, y)?;
                     self.last_cursor_pt = pt;
+                    if self.buttons_down.iter().any(|&b| b)
+                        && ((pt.x - self.last_click_pt.x).abs() > 6.0
+                            || (pt.y - self.last_click_pt.y).abs() > 6.0)
+                    {
+                        self.click_count = 1;
+                    }
                     let (ev_type, cg_btn) = if self.buttons_down[0] {
                         (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
                     } else if self.buttons_down[1] {
@@ -379,7 +403,6 @@ impl MacOsInjector {
                         );
                     }
                     self.post_with_flags(ev);
-                    let _ = CGDisplayShowCursor(CGMainDisplayID());
                     Ok(())
                 }
                 InputEvent::MouseButton { button, pressed } => {
@@ -472,12 +495,7 @@ impl MacOsInjector {
                     Ok(())
                 }
                 InputEvent::ReleaseAll => Ok(()),
-            };
-
-            if !source.is_null() {
-                CFRelease(source.cast());
             }
-            res
         }
     }
 }
@@ -539,6 +557,12 @@ impl InputInjector for MacOsInjector {
 impl Drop for MacOsInjector {
     fn drop(&mut self) {
         let _ = self.release_all();
+        if !self.event_source.is_null() {
+            unsafe {
+                CFRelease(self.event_source.cast());
+            }
+            self.event_source = ptr::null_mut();
+        }
     }
 }
 

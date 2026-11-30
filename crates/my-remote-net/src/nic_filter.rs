@@ -159,12 +159,108 @@ fn enumerate_nics_platform() -> Result<Vec<NicInfo>> {
     Ok(result)
 }
 
+#[cfg(target_os = "macos")]
+fn unix_iface_has_scoped_gateway(_name: &str, if_index: u32, local_ip: Ipv4Addr) -> bool {
+    let Some(nz) = std::num::NonZeroU32::new(if_index) else {
+        return false;
+    };
+    let Ok(sock) = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return false;
+    };
+    if sock.bind_device_by_index_v4(Some(nz)).is_err() {
+        return false;
+    }
+    let bind_addr = std::net::SocketAddrV4::new(local_ip, 0);
+    if sock.bind(&bind_addr.into()).is_err() {
+        return false;
+    }
+    let probe_dst = std::net::SocketAddrV4::new(Ipv4Addr::new(223, 5, 5, 5), 80);
+    sock.connect(&probe_dst.into()).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn unix_physical_service_order() -> Vec<String> {
+    let mut ordered = Vec::new();
+    if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--nwi")
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("Network interfaces:") {
+                    for dev in rest.split_whitespace() {
+                        let clean = dev.trim_matches(',');
+                        if !clean.is_empty()
+                            && detect_virtual_keyword(clean, "").is_none()
+                            && !ordered.iter().any(|x| x == clean)
+                        {
+                            ordered.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ordered
+}
+
+#[cfg(target_os = "linux")]
+fn unix_iface_has_scoped_gateway(name: &str, _if_index: u32, _local_ip: Ipv4Addr) -> bool {
+    unix_physical_service_order().iter().any(|x| x == name)
+}
+
+#[cfg(target_os = "linux")]
+fn unix_physical_service_order() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(u32, String)> = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let iface = cols[0];
+        let dest = cols[1];
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        if dest == "00000000" && (flags & 0x3) == 0x3 && detect_virtual_keyword(iface, "").is_none()
+        {
+            candidates.push((metric, iface.to_string()));
+        }
+    }
+    candidates.sort_by_key(|(m, _)| *m);
+    let mut ordered = Vec::new();
+    for (_, iface) in candidates {
+        if !ordered.iter().any(|x| x == &iface) {
+            ordered.push(iface);
+        }
+    }
+    ordered
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn unix_iface_has_scoped_gateway(_name: &str, _if_index: u32, _local_ip: Ipv4Addr) -> bool {
+    true
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn unix_physical_service_order() -> Vec<String> {
+    Vec::new()
+}
+
 #[cfg(unix)]
 fn enumerate_nics_platform() -> Result<Vec<NicInfo>> {
     use std::ffi::CString;
     use std::net::IpAddr;
 
     let addrs = if_addrs::get_if_addrs()?;
+    let service_order = unix_physical_service_order();
     let mut result = Vec::new();
 
     for iface in addrs {
@@ -182,19 +278,38 @@ fn enumerate_nics_platform() -> Result<Vec<NicInfo>> {
             reject_reason = Some(reason.to_string());
         } else if let Some(kw) = detect_virtual_keyword(&name, "") {
             reject_reason = Some(format!("matched virtual keyword '{}'", kw));
-        } else if name.starts_with("lo")
-            || name.starts_with("br-")
-            || name.starts_with("veth")
-            || name.starts_with("virbr")
-            || name.starts_with("awdl")
-            || name.starts_with("llw")
+        } else if [
+            "lo", "tun", "tap", "br-", "bridge", "veth", "virbr", "awdl", "llw", "gif", "stf",
+            "anpi", "nan", "wg",
+        ]
+        .iter()
+        .any(|pfx| name.starts_with(pfx))
         {
             reject_reason = Some("system/container virtual interface".to_string());
         }
+        #[cfg(target_os = "linux")]
+        if reject_reason.is_none()
+            && std::path::Path::new(&format!("/sys/class/net/{name}/tun_flags")).exists()
+        {
+            reject_reason = Some("Linux TUN/TAP virtual interface".to_string());
+        }
 
         let is_physical = reject_reason.is_none() && if_index > 0;
+        let has_gateway = is_physical && unix_iface_has_scoped_gateway(&name, if_index, v4);
         let mut score = if is_physical { 100 } else { -100 };
-        if name.starts_with("en") || name.starts_with("eth") || name.starts_with("enp") {
+        if has_gateway {
+            score += 50;
+        }
+        if let Some(rank) = service_order.iter().position(|d| d == &name) {
+            score += (60i32 - (rank as i32) * 10).max(15);
+        }
+        if name.starts_with("eth")
+            || name.starts_with("enp")
+            || name.starts_with("eno")
+            || name.starts_with("ens")
+        {
+            score += 25;
+        } else if name.starts_with("en") {
             score += 20;
         } else if name.starts_with("wl") {
             score += 10;
@@ -205,7 +320,7 @@ fn enumerate_nics_platform() -> Result<Vec<NicInfo>> {
             description: String::new(),
             if_index,
             ipv4: v4,
-            has_gateway: is_physical,
+            has_gateway,
             is_physical,
             reject_reason,
             priority_score: score,

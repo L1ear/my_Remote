@@ -298,43 +298,109 @@ static PRIMARY_PHYS_IFACE_CACHE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 #[cfg(target_os = "macos")]
-fn detect_default_gateway_iface_unix() -> Option<String> {
-    let out = std::process::Command::new("/sbin/route")
-        .args(["-n", "get", "default"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn macos_iface_has_scoped_ipv4_gateway(if_index: u32, local_ip: std::net::Ipv4Addr) -> bool {
+    let Some(nz) = std::num::NonZeroU32::new(if_index) else {
+        return false;
+    };
+    let Ok(sock) = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return false;
+    };
+    if sock.bind_device_by_index_v4(Some(nz)).is_err() {
+        return false;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("interface:") {
-            let dev = rest.trim();
-            if !dev.is_empty() && !is_virtual_iface_name(dev) {
-                return Some(dev.to_string());
+    let bind_addr = std::net::SocketAddrV4::new(local_ip, 0);
+    if sock.bind(&bind_addr.into()).is_err() {
+        return false;
+    }
+    // 纯内核 XNU rtalloc_scoped_ign 路由表查找（UDP connect 零发包），不受 Clash utun 全局默认路由劫持影响
+    let probe_dst = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(223, 5, 5, 5), 80);
+    sock.connect(&probe_dst.into()).is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn detect_physical_iface_order_unix() -> Vec<String> {
+    let mut ordered = Vec::new();
+    // 优先读取 macOS configd 维护的权威物理网络服务优先级（Network interfaces: en5 en0 ...），不受 utun 默认路由覆盖干扰
+    if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--nwi")
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("Network interfaces:") {
+                    for dev in rest.split_whitespace() {
+                        let clean = dev.trim_matches(',');
+                        if !clean.is_empty()
+                            && !is_virtual_iface_name(clean)
+                            && !ordered.iter().any(|x| x == clean)
+                        {
+                            ordered.push(clean.to_string());
+                        }
+                    }
+                }
             }
         }
     }
-    None
+    if ordered.is_empty() {
+        if let Ok(out) = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("interface:") {
+                        let dev = rest.trim();
+                        if !dev.is_empty() && !is_virtual_iface_name(dev) {
+                            ordered.push(dev.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ordered
 }
 
 #[cfg(target_os = "linux")]
-fn detect_default_gateway_iface_unix() -> Option<String> {
-    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+fn detect_physical_iface_order_unix() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(u32, String)> = Vec::new();
     for line in text.lines().skip(1) {
-        let mut cols = line.split_whitespace();
-        let Some(iface) = cols.next() else { continue };
-        let Some(dest) = cols.next() else { continue };
-        if dest == "00000000" && !is_virtual_iface_name(iface) {
-            return Some(iface.to_string());
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let iface = cols[0];
+        let dest = cols[1];
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        let metric = cols[6].parse::<u32>().unwrap_or(u32::MAX);
+        // RTF_UP (0x1) | RTF_GATEWAY (0x2) = 0x3
+        if dest == "00000000" && (flags & 0x3) == 0x3 && !is_virtual_iface_name(iface) {
+            candidates.push((metric, iface.to_string()));
         }
     }
-    None
+    candidates.sort_by_key(|(metric, _)| *metric);
+    let mut ordered = Vec::new();
+    for (_, iface) in candidates {
+        if !ordered.iter().any(|x| x == &iface) {
+            ordered.push(iface);
+        }
+    }
+    ordered
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn detect_default_gateway_iface_unix() -> Option<String> {
-    None
+fn detect_physical_iface_order_unix() -> Vec<String> {
+    Vec::new()
 }
 
 /// my_Remote patch: cached primary physical IPv4 interface `(name, if_index, ipv4)` across Windows, macOS, and Linux,
@@ -396,7 +462,7 @@ pub fn primary_physical_ipv4_iface_with_index() -> Option<(String, u32, std::net
 
     #[cfg(unix)]
     let chosen = {
-        let default_gw_dev = detect_default_gateway_iface_unix();
+        let gw_order = detect_physical_iface_order_unix();
         let mut best: Option<(i32, String, u32, std::net::Ipv4Addr)> = None;
         for iface in pnet::datalink::interfaces() {
             if !iface.is_up()
@@ -426,16 +492,19 @@ pub fn primary_physical_ipv4_iface_with_index() -> Option<(String, u32, std::net
                     continue;
                 }
                 let mut score = 50;
-                if default_gw_dev.as_deref() == Some(iface.name.as_str()) {
-                    score += 100;
+                #[cfg(target_os = "macos")]
+                if macos_iface_has_scoped_ipv4_gateway(iface.index, v4) {
+                    score += 80;
                 }
-                if iface.name == "en0"
-                    || iface.name.starts_with("eth")
+                if let Some(rank) = gw_order.iter().position(|d| d == &iface.name) {
+                    score += (120i32 - (rank as i32) * 15).max(30);
+                }
+                if iface.name.starts_with("eth")
                     || iface.name.starts_with("enp")
                     || iface.name.starts_with("eno")
                     || iface.name.starts_with("ens")
                 {
-                    score += 30;
+                    score += 25;
                 } else if iface.name.starts_with("en") {
                     score += 20;
                 } else if iface.name.starts_with("wl") {

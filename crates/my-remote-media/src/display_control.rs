@@ -820,6 +820,7 @@ fn win_set_primary_dpi(target_percent: u32) -> anyhow::Result<u32> {
 // ============================================================================
 #[cfg(target_os = "macos")]
 struct PlatformDisplayBackend {
+    original_display_id: macos_disp::CGDirectDisplayID,
     original_mode: *const std::ffi::c_void,
 }
 
@@ -864,16 +865,28 @@ mod macos_disp {
         pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
     }
 
+    #[repr(C)]
+    struct CFDictionaryKeyCallBacks {
+        _opaque: [usize; 6],
+    }
+
+    #[repr(C)]
+    struct CFDictionaryValueCallBacks {
+        _opaque: [usize; 5],
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: CFDictionaryKeyCallBacks;
+        static kCFTypeDictionaryValueCallBacks: CFDictionaryValueCallBacks;
         fn CFDictionaryCreate(
             allocator: CFTypeRef,
             keys: *const CFTypeRef,
             values: *const CFTypeRef,
             num_values: isize,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
+            key_callbacks: *const CFDictionaryKeyCallBacks,
+            value_callbacks: *const CFDictionaryValueCallBacks,
         ) -> CFDictionaryRef;
         fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
         fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
@@ -890,8 +903,8 @@ mod macos_disp {
             keys.as_ptr(),
             vals.as_ptr(),
             1,
-            ptr::null(),
-            ptr::null(),
+            ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+            ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
         );
         let arr = CGDisplayCopyAllDisplayModes(did, opts);
         if !opts.is_null() {
@@ -946,7 +959,7 @@ mod macos_disp {
                     if pw < 800 || ph < 600 || pw > 7680 || ph > 4320 {
                         continue;
                     }
-                    if lw > 0 {
+                    if lw > 0 && pw == cur_w && ph == cur_h {
                         let sc = ((pw as f64 / lw as f64) * 100.0).round() as u32;
                         if sc == 100 || sc == 200 {
                             scales_set.insert(sc);
@@ -1051,8 +1064,12 @@ mod macos_disp {
 #[cfg(target_os = "macos")]
 impl PlatformDisplayBackend {
     fn new() -> Self {
-        let original_mode = unsafe { macos_disp::CGDisplayCopyDisplayMode(macos_disp::CGMainDisplayID()) };
-        Self { original_mode }
+        let original_display_id = unsafe { macos_disp::CGMainDisplayID() };
+        let original_mode = unsafe { macos_disp::CGDisplayCopyDisplayMode(original_display_id) };
+        Self {
+            original_display_id,
+            original_mode,
+        }
     }
 
     fn query(&self, fallback_size: (u32, u32)) -> RawDisplaySnapshot {
@@ -1072,10 +1089,11 @@ impl PlatformDisplayBackend {
         _orig_hz: u32,
         orig_scale: u32,
     ) -> anyhow::Result<()> {
-        if !self.original_mode.is_null() {
+        let cur_did = unsafe { macos_disp::CGMainDisplayID() };
+        if !self.original_mode.is_null() && cur_did == self.original_display_id {
             let err = unsafe {
                 macos_disp::CGDisplaySetDisplayMode(
-                    macos_disp::CGMainDisplayID(),
+                    self.original_display_id,
                     self.original_mode,
                     std::ptr::null(),
                 )
