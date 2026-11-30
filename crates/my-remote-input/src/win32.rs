@@ -1,6 +1,6 @@
 use crate::{keymap::CoderKeymapTranslator, InputInjector};
 use anyhow::{bail, ensure, Result};
-use my_remote_proto::{InputEvent, KeymapProfile, LogicalKey, MouseButton};
+use my_remote_proto::{DisplayInputArea, InputEvent, KeymapProfile, LogicalKey, MouseButton};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::{s, w};
@@ -162,22 +162,9 @@ impl WindowsInjector {
                     x >= 0 && y >= 0 && (x as u32) < self.size.0 && (y as u32) < self.size.1,
                     "鼠标超出采集屏幕"
                 );
-                let (left, top, width, height) = unsafe {
-                    (
-                        GetSystemMetrics(SM_XVIRTUALSCREEN),
-                        GetSystemMetrics(SM_YVIRTUALSCREEN),
-                        GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                        GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                    )
-                };
-                ensure!(width > 0 && height > 0, "无可用桌面");
-                mouse(
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    absolute(x, left, width),
-                    absolute(y, top, height),
-                    0,
-                )
+                move_pointer(x, y)
             }
+            InputEvent::MouseMoveOnDisplay { .. } => anyhow::bail!("副屏坐标需要显示器边界"),
             InputEvent::MouseButton { button, pressed } => {
                 let (down, up, data) = match button {
                     MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
@@ -223,6 +210,12 @@ impl InputInjector for WindowsInjector {
         if size.0 > 0 && size.1 > 0 {
             self.size = size;
         }
+    }
+
+    fn move_on_display(&mut self, area: DisplayInputArea, x: i32, y: i32) -> Result<()> {
+        self.maybe_sync_desktop();
+        let (x, y) = area.map_pixel(x, y)?;
+        move_pointer(x.floor() as i32, y.floor() as i32)
     }
 
     fn inject(&mut self, event: InputEvent) -> Result<()> {
@@ -271,6 +264,24 @@ impl Drop for WindowsInjector {
     fn drop(&mut self) {
         let _ = self.release_all();
     }
+}
+
+fn move_pointer(x: i32, y: i32) -> Result<()> {
+    let (left, top, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    ensure!(width > 0 && height > 0, "无可用桌面");
+    mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        absolute(x, left, width),
+        absolute(y, top, height),
+        0,
+    )
 }
 
 // Aim at the pixel centre, including on virtual desktops with a negative origin.

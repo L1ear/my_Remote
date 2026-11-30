@@ -188,6 +188,8 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         mbps: 38.42,
         link_mode: LinkMode::LanDirect,
         display_state: None,
+        monitors: Vec::new(),
+        display_frames: Default::default(),
         remote_cursor: ResolvedCursor::Standard(StandardCursor::Default),
         clipboard_transfer: None,
     }

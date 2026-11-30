@@ -15,7 +15,7 @@ pub mod macos_capture;
 pub mod linux_capture;
 
 use anyhow::Result;
-use my_remote_proto::{ColorMode, DirtyRect};
+use my_remote_proto::{ColorMode, DirtyRect, DisplayInputArea};
 
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
@@ -41,6 +41,12 @@ pub struct EncoderConfig {
 /// 屏幕采集 Trait（Windows DXGI / macOS CoreGraphics / Linux X11 / 跨平台合成源）
 pub trait ScreenCapturer: Send {
     fn display_size(&self) -> (u32, u32);
+
+    /// Input area for secondary-display capture. A paused capture has no live area.
+    fn input_area(&self) -> Option<DisplayInputArea> {
+        None
+    }
+
     fn capture_next_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>>;
 
     /// 零克隆原地采集（更新内部持久 BGRA 缓存并返回时间戳与脏区，默认回退到 `capture_next_frame`）

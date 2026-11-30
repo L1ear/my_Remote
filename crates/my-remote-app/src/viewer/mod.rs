@@ -107,7 +107,7 @@ pub async fn connect(
     let conn = client.connect(addr).await?;
     let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
     let hello = ClientHello {
-        protocol_version: DESKTOP_PROTOCOL_VERSION,
+        protocol_version: LEGACY_DESKTOP_PROTOCOL_VERSION,
         client_name: format!("{:?} Viewer", PlatformOs::current()),
         client_os: PlatformOs::current(),
         auth_token: token.into(),

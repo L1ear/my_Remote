@@ -175,6 +175,7 @@ impl HudState {
 
 /// 独立远控桌面窗口的局部交互与叠加层状态
 pub struct UiLocalState {
+    pub remote_monitor_id: Option<u32>,
     pub hud: HudState,
     pub scale_mode: ScaleMode,
     /// 远控聚焦时是否接管全局快捷键（F1~F12 / Win / Alt+Tab 直达远端；本地全屏/缩放改用 Ctrl+Alt+F11/F10）
@@ -221,6 +222,7 @@ impl UiLocalState {
             accent: appearance.accent,
             system_dark: appearance.system_dark,
             window_cmd: None,
+            remote_monitor_id: None,
             window_maximized: false,
         }
     }

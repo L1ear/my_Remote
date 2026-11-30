@@ -245,6 +245,13 @@ fn init_logging(to_service_file: bool) {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
+fn desktop_size_supported((width, height): (u32, u32)) -> bool {
+    width > 0
+        && height > 0
+        && width.max(height) <= 8192
+        && u64::from(width) * u64::from(height) <= 16_777_216
+}
+
 fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

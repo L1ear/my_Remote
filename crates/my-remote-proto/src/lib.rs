@@ -4,7 +4,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Separate handshake version for paired desktop control (v10: Hybrid WebView+wgpu UI + QUIC Stream 3 bidirectional image & file clipboard transfer).
-pub const DESKTOP_PROTOCOL_VERSION: u16 = 10;
+pub const LEGACY_DESKTOP_PROTOCOL_VERSION: u16 = 10;
+pub const DESKTOP_PROTOCOL_VERSION: u16 = 11;
+/// Two bidirectional streams are reserved for session control and clipboard traffic.
+pub const MAX_ADDITIONAL_DISPLAYS: usize = 14;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
 
 /// Stream 3 剪贴板流式分块大小（256 KiB，兼顾大吞吐与 HUD 丝滑进度反馈）
@@ -148,6 +151,54 @@ pub enum InputEvent {
     Key { key: LogicalKey, pressed: bool },
     /// Release everything held by this session when the viewer loses focus.
     ReleaseAll,
+    /// Physical pixel relative to a secondary monitor opened in this session.
+    MouseMoveOnDisplay {
+        display_id: u32,
+        x: i32,
+        y: i32,
+    },
+}
+
+impl InputEvent {
+    pub fn is_absolute_move(&self) -> bool {
+        matches!(
+            self,
+            Self::MouseMoveAbs { .. } | Self::MouseMoveOnDisplay { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMonitor {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Capture pixels and their destination rectangle in global input coordinates.
+/// Windows uses virtual desktop pixels and macOS uses Quartz points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplayInputArea {
+    pub pixels: (u32, u32),
+    pub origin: (f64, f64),
+    pub extent: (f64, f64),
+}
+
+impl DisplayInputArea {
+    pub fn map_pixel(self, x: i32, y: i32) -> Result<(f64, f64)> {
+        anyhow::ensure!(
+            x >= 0 && y >= 0 && (x as u32) < self.pixels.0 && (y as u32) < self.pixels.1,
+            "鼠标超出采集屏幕"
+        );
+        anyhow::ensure!(
+            self.extent.0 > 0.0 && self.extent.1 > 0.0,
+            "无可用显示器边界"
+        );
+        Ok((
+            self.origin.0 + (f64::from(x) + 0.5) * self.extent.0 / f64::from(self.pixels.0),
+            self.origin.1 + (f64::from(y) + 0.5) * self.extent.1 / f64::from(self.pixels.1),
+        ))
+    }
 }
 
 /// 握手请求
@@ -280,6 +331,8 @@ pub enum ControlMsg {
     CursorShape(CursorShapeUpdate),
     /// 主控端请求在远端 Windows 触发原生 Ctrl+Alt+Del 安全注意序列 (SAS，需被控端运行在 SYSTEM 系统服务模式)
     SendSecureAttentionSequence,
+    /// Available secondary monitors on a negotiated v11 desktop connection.
+    MonitorList(Vec<RemoteMonitor>),
 }
 
 /// 文件剪贴板清单条目（相对路径统一使用 `/` 分隔，严禁 `..`、盘符或绝对路径）
@@ -436,4 +489,31 @@ pub async fn read_framed_msg_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader.read_exact(&mut buf).await?;
     let msg = bincode::DefaultOptions::new().with_fixint_encoding().with_limit(len as u64).deserialize(&buf)?;
     Ok(msg)
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_pixels_map_to_negative_origin_and_retina_points() -> Result<()> {
+        let left = DisplayInputArea {
+            pixels: (1920, 1080),
+            origin: (-1920.0, 100.0),
+            extent: (1920.0, 1080.0),
+        };
+        assert_eq!(left.map_pixel(0, 0)?, (-1919.5, 100.5));
+        assert_eq!(left.map_pixel(1919, 1079)?, (-0.5, 1179.5));
+        assert!(left.map_pixel(-1, 10).is_err());
+        assert!(left.map_pixel(1920, 10).is_err());
+
+        let above = DisplayInputArea {
+            pixels: (2880, 1800),
+            origin: (120.0, -900.0),
+            extent: (1440.0, 900.0),
+        };
+        assert_eq!(above.map_pixel(0, 0)?, (120.25, -899.75));
+        assert_eq!(above.map_pixel(2879, 1799)?, (1559.75, -0.25));
+        Ok(())
+    }
 }

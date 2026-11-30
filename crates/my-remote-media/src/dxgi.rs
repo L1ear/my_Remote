@@ -1,7 +1,7 @@
 use crate::win_desktop::sync_thread_to_input_desktop;
 use crate::{CapturedFrame, ScreenCapturer};
 use anyhow::{Context, Result};
-use my_remote_proto::DirtyRect;
+use my_remote_proto::{DirtyRect, DisplayInputArea};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_
 
 struct DxgiCore {
     duplication: IDXGIOutputDuplication,
+    rect: RECT,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
     width: u32,
@@ -201,6 +202,7 @@ impl Drop for GdiFallbackCapturer {
 /// - 解锁返回 `Default` 桌面后自动无断连切回 60 FPS DXGI 硬件采集；
 /// - 拦截未初始化全零黑帧并在恢复期保留旧画面，彻底杜绝闪黑屏。
 pub struct DxgiCapturer {
+    output_name: Option<[u16; 32]>,
     dxgi: Option<DxgiCore>,
     gdi: Option<GdiFallbackCapturer>,
     width: u32,
@@ -244,83 +246,120 @@ unsafe fn mapped_surface_is_all_zero(
     true
 }
 
-impl DxgiCore {
-    fn new() -> Result<Self> {
-        unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-            for index in 0.. {
-                let adapter = match factory.EnumAdapters1(index) {
+fn attached_outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC)>> {
+    let mut outputs = Vec::new();
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        for index in 0.. {
+            let adapter = match factory.EnumAdapters1(index) {
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                result => result?,
+            };
+            for output_index in 0.. {
+                let output = match adapter.EnumOutputs(output_index) {
                     Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
                     result => result?,
                 };
-                for output_index in 0.. {
-                    let output = match adapter.EnumOutputs(output_index) {
-                        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                        result => result?,
-                    };
-                    let desc = output.GetDesc()?;
-                    let rect = desc.DesktopCoordinates;
-                    if desc.AttachedToDesktop.as_bool() && rect.left == 0 && rect.top == 0 {
-                        let mut device = None;
-                        let mut context = None;
-                        D3D11CreateDevice(
-                            &adapter,
-                            D3D_DRIVER_TYPE_UNKNOWN,
-                            HMODULE::default(),
-                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                            None,
-                            D3D11_SDK_VERSION,
-                            Some(&mut device),
-                            None,
-                            Some(&mut context),
-                        )?;
-                        let device = device.context("D3D11 device missing")?;
-                        let duplication = output
-                            .cast::<IDXGIOutput1>()?
-                            .DuplicateOutput(&device)
-                            .context("DuplicateOutput 失败")?;
-                        let mode = duplication.GetDesc();
-                        let width = rect.right as u32;
-                        let height = rect.bottom as u32;
-                        let sideways = matches!(
-                            mode.Rotation,
-                            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
-                        );
-                        let (raw_w, raw_h) = if sideways {
-                            (height, width)
-                        } else {
-                            (width, height)
-                        };
-                        let desc = D3D11_TEXTURE2D_DESC {
-                            Width: raw_w,
-                            Height: raw_h,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC {
-                                Count: 1,
-                                Quality: 0,
-                            },
-                            Usage: D3D11_USAGE_STAGING,
-                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                            ..Default::default()
-                        };
-                        let mut staging = None;
-                        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
-                        return Ok(Self {
-                            duplication,
-                            context: context.context("D3D11 context missing")?,
-                            staging: staging.context("staging texture missing")?,
-                            width,
-                            height,
-                            rotation: mode.Rotation,
-                            first: true,
-                        });
-                    }
+                let desc = output.GetDesc()?;
+                let rect = desc.DesktopCoordinates;
+                if desc.AttachedToDesktop.as_bool()
+                    && rect.left < rect.right
+                    && rect.top < rect.bottom
+                {
+                    outputs.push((adapter.clone(), output, desc));
                 }
             }
         }
-        anyhow::bail!("找不到连接到交互式桌面的 DXGI 主显示器")
+    }
+    Ok(outputs)
+}
+
+pub fn additional_displays() -> Result<Vec<([u16; 32], u32, u32)>> {
+    let mut displays = Vec::new();
+    for (_, _, desc) in attached_outputs()? {
+        let rect = desc.DesktopCoordinates;
+        if (rect.left, rect.top) != (0, 0) {
+            displays.push((
+                desc.DeviceName,
+                (rect.right - rect.left) as u32,
+                (rect.bottom - rect.top) as u32,
+            ));
+        }
+    }
+    Ok(displays)
+}
+
+impl DxgiCore {
+    fn new(output_name: Option<[u16; 32]>) -> Result<Self> {
+        let (adapter, output, desc) = attached_outputs()?
+            .into_iter()
+            .find(|(_, _, desc)| match output_name {
+                Some(name) => {
+                    desc.DeviceName == name
+                        && (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top) != (0, 0)
+                }
+                None => (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top) == (0, 0),
+            })
+            .context("未发现可用的目标显示器")?;
+        let rect = desc.DesktopCoordinates;
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let device = device.context("D3D11 device missing")?;
+            let duplication = output
+                .cast::<IDXGIOutput1>()?
+                .DuplicateOutput(&device)
+                .context("DuplicateOutput 失败")?;
+            let mode = duplication.GetDesc();
+            let width = (rect.right - rect.left) as u32;
+            let height = (rect.bottom - rect.top) as u32;
+            let sideways = matches!(
+                mode.Rotation,
+                DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
+            );
+            let (raw_w, raw_h) = if sideways {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: raw_w,
+                Height: raw_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut staging = None;
+            device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            return Ok(Self {
+                duplication,
+                rect,
+                context: context.context("D3D11 context missing")?,
+                staging: staging.context("staging texture missing")?,
+                width,
+                height,
+                rotation: mode.Rotation,
+                first: true,
+            });
+        }
     }
 
     fn damage(&self, bytes: u32) -> Result<Vec<DirtyRect>> {
@@ -528,10 +567,11 @@ impl DxgiCapturer {
         let on_secure = desk.as_ref().map(|d| d.is_secure).unwrap_or(false);
 
         if !on_secure {
-            if let Ok(core) = DxgiCore::new() {
+            if let Ok(core) = DxgiCore::new(None) {
                 let w = core.width;
                 let h = core.height;
                 return Ok(Self {
+                    output_name: None,
                     dxgi: Some(core),
                     gdi: None,
                     width: w,
@@ -557,6 +597,7 @@ impl DxgiCapturer {
             on_secure
         );
         Ok(Self {
+            output_name: None,
             dxgi: None,
             gdi: Some(gdi),
             width: w,
@@ -564,6 +605,27 @@ impl DxgiCapturer {
             has_valid_cache: false,
             bgra_cache: vec![0u8; (w as usize) * (h as usize) * 4],
             on_secure_desktop: on_secure,
+            last_dxgi_retry: Instant::now(),
+        })
+    }
+
+    pub fn for_display(output_name: [u16; 32]) -> Result<Self> {
+        let desktop = sync_thread_to_input_desktop();
+        anyhow::ensure!(
+            !desktop.as_ref().is_some_and(|d| d.is_secure),
+            "锁屏或安全桌面期间只能使用主屏"
+        );
+        let core = DxgiCore::new(Some(output_name))?;
+        let (width, height) = (core.width, core.height);
+        Ok(Self {
+            output_name: Some(output_name),
+            dxgi: Some(core),
+            gdi: None,
+            width,
+            height,
+            has_valid_cache: false,
+            bgra_cache: vec![0; (width as usize) * (height as usize) * 4],
+            on_secure_desktop: false,
             last_dxgi_retry: Instant::now(),
         })
     }
@@ -592,7 +654,7 @@ impl DxgiCapturer {
 
         if self.on_secure_desktop {
             // 正在 Winlogon 锁屏/UAC 桌面，直接激活 GDI 采集器，无需反复尝试 DXGI
-            if self.gdi.is_none() {
+            if self.output_name.is_none() && self.gdi.is_none() {
                 if let Ok(g) = GdiFallbackCapturer::new() {
                     let (gw, gh) = (g.width, g.height);
                     self.gdi = Some(g);
@@ -607,7 +669,7 @@ impl DxgiCapturer {
             return false;
         }
 
-        match DxgiCore::new() {
+        match DxgiCore::new(self.output_name) {
             Ok(fresh) => {
                 let (fw, fh) = (fresh.width, fresh.height);
                 // 同分辨率重建输出复制会话时保留上一帧有效 BGRA 画面，
@@ -620,7 +682,7 @@ impl DxgiCapturer {
             }
             Err(e) => {
                 tracing::debug!("DXGI 桌面暂不可用，启用 GDI 兜底并等待恢复: {e:#}");
-                if self.gdi.is_none() {
+                if self.output_name.is_none() && self.gdi.is_none() {
                     if let Ok(g) = GdiFallbackCapturer::new() {
                         let (gw, gh) = (g.width, g.height);
                         self.gdi = Some(g);
@@ -672,7 +734,10 @@ impl DxgiCapturer {
     /// 零克隆捕获：直接更新内部持久 BGRA 缓存并返回引用，供硬件编码器与 4:4:4 脏瓦片共享
     pub fn acquire_in_place(&mut self, timeout_ms: u32) -> Result<Option<(u64, Vec<DirtyRect>)>> {
         if self.dxgi.is_none() {
-            return self.acquire_via_gdi(timeout_ms);
+            if self.output_name.is_none() {
+                return self.acquire_via_gdi(timeout_ms);
+            }
+            anyhow::ensure!(self.try_recover_dxgi(), "副屏已断开或暂不可用");
         }
 
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -772,6 +837,18 @@ fn is_recoverable_dxgi_error(code: windows::core::HRESULT) -> bool {
 impl ScreenCapturer for DxgiCapturer {
     fn display_size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn input_area(&self) -> Option<DisplayInputArea> {
+        let rect = self.dxgi.as_ref()?.rect;
+        Some(DisplayInputArea {
+            pixels: self.display_size(),
+            origin: (f64::from(rect.left), f64::from(rect.top)),
+            extent: (
+                f64::from(rect.right - rect.left),
+                f64::from(rect.bottom - rect.top),
+            ),
+        })
     }
 
     fn capture_next_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {

@@ -1205,7 +1205,11 @@ fn render_display_popover(
             prep.content_ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
 
-                let cur_res_badge = if let Some(ds) = &info.display_state {
+                let display_state = info
+                    .display_state
+                    .as_ref()
+                    .filter(|_| ui_state.remote_monitor_id.is_none());
+                let cur_res_badge = if let Some(ds) = display_state {
                     format!(
                         "{}×{} · {}Hz",
                         ds.current_width, ds.current_height, ds.current_refresh_hz
@@ -1229,7 +1233,31 @@ fn render_display_popover(
 
                 widgets::divider(ui, 1.0);
 
-                if let Some(ds) = &info.display_state {
+                if !info.monitors.is_empty() {
+                    widgets::text(ui, "远端屏幕", bold(12.0), TEXT());
+                    ui.horizontal_wrapped(|ui| {
+                        for monitor in &info.monitors {
+                            let id = monitor.id;
+                            let open = info.display_frames.contains_key(&id);
+                            let label = if open {
+                                format!("关闭屏幕 {id}")
+                            } else {
+                                format!("打开屏幕 {id}")
+                            };
+                            let response = compact_pill_btn(ui, &label, open, ACCENT_TEXT())
+                                .on_hover_text(format!("{}×{}", monitor.width, monitor.height));
+                            if response.clicked() {
+                                engine.send(EngineCommand::SetRemoteDisplayOpen {
+                                    display_id: id,
+                                    open: !open,
+                                });
+                            }
+                        }
+                    });
+                    widgets::divider(ui, 1.0);
+                }
+
+                if let Some(ds) = display_state {
                     let is_modified = ds.current_width != ds.original_width
                         || ds.current_height != ds.original_height
                         || ds.current_scale_percent != ds.original_scale_percent;
@@ -1376,7 +1404,7 @@ fn render_display_popover(
                                 widgets::para(ui, notice, font(11.0), AMBER());
                             });
                     }
-                } else {
+                } else if ui_state.remote_monitor_id.is_none() {
                     Frame::none()
                         .fill(INSET())
                         .stroke(Stroke::new(1.0_f32, BORDER()))
