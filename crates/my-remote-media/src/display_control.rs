@@ -139,14 +139,36 @@ impl DisplaySessionController {
                     if chosen.width != current.current_width
                         || chosen.height != current.current_height
                     {
-                        match self.platform.set_resolution(
-                            chosen.width,
-                            chosen.height,
-                            chosen.refresh_hz,
-                        ) {
+                        let is_returning_to_orig = chosen.width == self.original_width
+                            && chosen.height == self.original_height
+                            && scale_percent.is_none()
+                            && !self.modified_scale;
+                        let switch_res = if is_returning_to_orig {
+                            self.platform.restore_native_original(
+                                self.original_width,
+                                self.original_height,
+                                self.original_refresh_hz,
+                                self.original_scale_percent,
+                            )
+                        } else {
+                            self.platform.set_resolution(
+                                chosen.width,
+                                chosen.height,
+                                chosen.refresh_hz,
+                            )
+                        };
+                        match switch_res {
                             Ok(()) => {
                                 self.modified_resolution = chosen.width != self.original_width
                                     || chosen.height != self.original_height;
+                                if is_returning_to_orig {
+                                    let after = self.platform.query(fallback_size);
+                                    if after.current_scale_percent != self.original_scale_percent {
+                                        let _ = self
+                                            .platform
+                                            .set_scale_percent(self.original_scale_percent);
+                                    }
+                                }
                                 if !exact {
                                     notices.push(format!(
                                         "远端显示器不支持 {tw}×{th}，已自动适配为 {}×{}",
@@ -218,24 +240,39 @@ impl DisplaySessionController {
 
     pub fn restore_original(&mut self, fallback_size: (u32, u32)) -> RemoteDisplayState {
         let mut notices: Vec<String> = Vec::new();
-        if self.modified_resolution {
-            if let Err(e) = self.platform.set_resolution(
+        let cur = self.platform.query(fallback_size);
+        let need_res_restore = self.modified_resolution
+            || cur.current_width != self.original_width
+            || cur.current_height != self.original_height;
+
+        if need_res_restore {
+            if let Err(e) = self.platform.restore_native_original(
                 self.original_width,
                 self.original_height,
                 self.original_refresh_hz,
+                self.original_scale_percent,
             ) {
                 notices.push(format!("恢复原分辨率失败: {e}"));
             } else {
                 self.modified_resolution = false;
             }
         }
-        if self.modified_scale {
-            if let Err(e) = self.platform.set_scale_percent(self.original_scale_percent) {
-                notices.push(format!("恢复原缩放失败: {e}"));
+
+        let after_res = self.platform.query(fallback_size);
+        if self.modified_scale || after_res.current_scale_percent != self.original_scale_percent {
+            if after_res.current_scale_percent != self.original_scale_percent {
+                if let Err(e) = self.platform.set_scale_percent(self.original_scale_percent) {
+                    if self.modified_scale {
+                        notices.push(format!("恢复原缩放失败: {e}"));
+                    }
+                } else {
+                    self.modified_scale = false;
+                }
             } else {
                 self.modified_scale = false;
             }
         }
+
         if self.modified_drag_wireframe && self.supports_drag_wireframe {
             if let Err(e) = self.platform.set_drag_wireframe(self.original_drag_wireframe) {
                 notices.push(format!("恢复拖窗模式失败: {e}"));
@@ -273,17 +310,23 @@ impl Drop for DisplaySessionController {
             self.original_scale_percent
         );
         if self.modified_resolution {
-            if let Err(e) = self.platform.set_resolution(
+            if let Err(e) = self.platform.restore_native_original(
                 self.original_width,
                 self.original_height,
                 self.original_refresh_hz,
+                self.original_scale_percent,
             ) {
                 tracing::warn!("断连自动恢复分辨率失败: {e:#}");
             }
         }
-        if self.modified_scale {
-            if let Err(e) = self.platform.set_scale_percent(self.original_scale_percent) {
-                tracing::warn!("断连自动恢复系统 DPI 缩放失败: {e:#}");
+        let after = self.platform.query((self.original_width, self.original_height));
+        if self.modified_scale || after.current_scale_percent != self.original_scale_percent {
+            if after.current_scale_percent != self.original_scale_percent {
+                if let Err(e) = self.platform.set_scale_percent(self.original_scale_percent) {
+                    if self.modified_scale {
+                        tracing::warn!("断连自动恢复系统 DPI 缩放失败: {e:#}");
+                    }
+                }
             }
         }
     }
@@ -295,13 +338,37 @@ impl Drop for DisplaySessionController {
 #[cfg(windows)]
 struct PlatformDisplayBackend {
     primary_device_name: Option<Vec<u16>>,
+    original_devmode: Option<windows::Win32::Graphics::Gdi::DEVMODEW>,
 }
 
 #[cfg(windows)]
 impl PlatformDisplayBackend {
     fn new() -> Self {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        };
+        let primary_device_name = find_primary_device_name();
+        let dev = match &primary_device_name {
+            Some(buf) => windows::core::PCWSTR(buf.as_ptr()),
+            None => windows::core::PCWSTR::null(),
+        };
+        let original_devmode = unsafe {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+                && dm.dmPelsWidth > 0
+                && dm.dmPelsHeight > 0
+            {
+                Some(dm)
+            } else {
+                None
+            }
+        };
         Self {
-            primary_device_name: find_primary_device_name(),
+            primary_device_name,
+            original_devmode,
         }
     }
 
@@ -464,6 +531,18 @@ impl PlatformDisplayBackend {
                 target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
                 res = ChangeDisplaySettingsExW(dev, Some(&target), None, CDS_TYPE(0), None);
             }
+            if res != DISP_CHANGE_SUCCESSFUL {
+                // 兜底：使用完全零初始化的干净 DEVMODEW，消除旧非原生分辨率残留的 dmDisplayFixedOutput (GPU 拉伸/居中) 冲突
+                let mut clean_dm = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    dmPelsWidth: width,
+                    dmPelsHeight: height,
+                    dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+                    ..Default::default()
+                };
+                res = ChangeDisplaySettingsExW(dev, Some(&clean_dm), None, CDS_TYPE(0), None);
+                let _ = &mut clean_dm;
+            }
             anyhow::ensure!(
                 res == DISP_CHANGE_SUCCESSFUL,
                 "ChangeDisplaySettingsExW 返回错误码 {}",
@@ -477,6 +556,54 @@ impl PlatformDisplayBackend {
             );
             Ok(())
         }
+    }
+
+    fn restore_native_original(
+        &self,
+        orig_w: u32,
+        orig_h: u32,
+        orig_hz: u32,
+        _orig_scale: u32,
+    ) -> anyhow::Result<()> {
+        use windows::Win32::Graphics::Gdi::*;
+
+        let dev = self.device_pcwstr();
+        unsafe {
+            // 1. Win32 官方标准还原方式：传 lpDevMode = None, dwFlags = 0 直接回滚动态 CDS_TYPE(0) 变更至注册表原始模式
+            let reset_res = ChangeDisplaySettingsExW(dev, None, None, CDS_TYPE(0), None);
+            if reset_res == DISP_CHANGE_SUCCESSFUL {
+                let mut verify_dm = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                if EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &mut verify_dm).as_bool()
+                    && verify_dm.dmPelsWidth == orig_w
+                    && verify_dm.dmPelsHeight == orig_h
+                {
+                    tracing::info!(
+                        "已通过注册表默认模式精确恢复 Windows 主显示器分辨率 -> {}×{} @ {}Hz",
+                        verify_dm.dmPelsWidth,
+                        verify_dm.dmPelsHeight,
+                        verify_dm.dmDisplayFrequency
+                    );
+                    return Ok(());
+                }
+            }
+
+            // 2. 若初始会话启动时本身处于其他动态模式，回退至会话开始时快照的原始 DEVMODEW
+            if let Some(mut saved) = self.original_devmode {
+                saved.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+                if saved.dmDisplayFrequency > 0 {
+                    saved.dmFields |= DM_DISPLAYFREQUENCY;
+                }
+                if ChangeDisplaySettingsExW(dev, Some(&saved), None, CDS_TYPE(0), None)
+                    == DISP_CHANGE_SUCCESSFUL
+                {
+                    return Ok(());
+                }
+            }
+        }
+        self.set_resolution(orig_w, orig_h, orig_hz)
     }
 
     fn set_scale_percent(&self, scale_percent: u32) -> anyhow::Result<u32> {
@@ -689,10 +816,15 @@ fn win_set_primary_dpi(target_percent: u32) -> anyhow::Result<u32> {
 }
 
 // ============================================================================
-// macOS 原生后端（CoreGraphics CGDisplayCopyAllDisplayModes / CGDisplaySetDisplayMode）
+// macOS 原生后端（CoreGraphics 完整 Retina HiDPI 模式枚举 + 原始 CGDisplayModeRef 精确还原）
 // ============================================================================
 #[cfg(target_os = "macos")]
-struct PlatformDisplayBackend;
+struct PlatformDisplayBackend {
+    original_mode: *const std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for PlatformDisplayBackend {}
 
 #[cfg(target_os = "macos")]
 mod macos_disp {
@@ -701,21 +833,23 @@ mod macos_disp {
     use std::ffi::c_void;
     use std::ptr;
 
-    type CGDirectDisplayID = u32;
-    type CGDisplayModeRef = *const c_void;
+    pub type CGDirectDisplayID = u32;
+    pub type CGDisplayModeRef = *const c_void;
     type CFArrayRef = *const c_void;
     type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
     type CFTypeRef = *const c_void;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
-        fn CGMainDisplayID() -> CGDirectDisplayID;
-        fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
+        static kCGDisplayShowDuplicateLowResolutionModes: CFStringRef;
+        pub fn CGMainDisplayID() -> CGDirectDisplayID;
+        pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
         fn CGDisplayCopyAllDisplayModes(
             display: CGDirectDisplayID,
             options: CFDictionaryRef,
         ) -> CFArrayRef;
-        fn CGDisplaySetDisplayMode(
+        pub fn CGDisplaySetDisplayMode(
             display: CGDirectDisplayID,
             mode: CGDisplayModeRef,
             options: CFDictionaryRef,
@@ -726,14 +860,48 @@ mod macos_disp {
         fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
         fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
         fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
-        fn CGDisplayModeRelease(mode: CGDisplayModeRef);
+        fn CGDisplayModeIsUsableForDesktopGUI(mode: CGDisplayModeRef) -> bool;
+        pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
+        fn CFDictionaryCreate(
+            allocator: CFTypeRef,
+            keys: *const CFTypeRef,
+            values: *const CFTypeRef,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
         fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
         fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
         fn CFRelease(cf: CFTypeRef);
+    }
+
+    /// 传入 `kCGDisplayShowDuplicateLowResolutionModes = kCFBooleanTrue`，
+    /// 确保 Apple Silicon / Retina 屏幕完整返回所有 2x HiDPI 缩放模式（如 MacBook Air 原生 3420×2214）！
+    unsafe fn copy_all_display_modes_including_hidpi(did: CGDirectDisplayID) -> CFArrayRef {
+        let keys = [kCGDisplayShowDuplicateLowResolutionModes];
+        let vals = [kCFBooleanTrue];
+        let opts = CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            ptr::null(),
+            ptr::null(),
+        );
+        let arr = CGDisplayCopyAllDisplayModes(did, opts);
+        if !opts.is_null() {
+            CFRelease(opts);
+        }
+        if !arr.is_null() {
+            arr
+        } else {
+            CGDisplayCopyAllDisplayModes(did, ptr::null())
+        }
     }
 
     pub fn query(fallback: (u32, u32)) -> super::RawDisplaySnapshot {
@@ -764,12 +932,12 @@ mod macos_disp {
             let mut scales_set = std::collections::BTreeSet::new();
             scales_set.insert(cur_scale);
 
-            let arr = CGDisplayCopyAllDisplayModes(did, ptr::null());
+            let arr = copy_all_display_modes_including_hidpi(did);
             if !arr.is_null() {
                 let count = CFArrayGetCount(arr);
                 for i in 0..count {
                     let m = CFArrayGetValueAtIndex(arr, i) as CGDisplayModeRef;
-                    if m.is_null() {
+                    if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
                         continue;
                     }
                     let pw = CGDisplayModeGetPixelWidth(m) as u32;
@@ -823,10 +991,14 @@ mod macos_disp {
         }
     }
 
-    pub fn set_mode(target_pw: u32, target_ph: u32, target_scale: Option<u32>) -> anyhow::Result<u32> {
+    pub fn set_mode(
+        target_pw: u32,
+        target_ph: u32,
+        target_scale: Option<u32>,
+    ) -> anyhow::Result<u32> {
         unsafe {
             let did = CGMainDisplayID();
-            let arr = CGDisplayCopyAllDisplayModes(did, ptr::null());
+            let arr = copy_all_display_modes_including_hidpi(did);
             anyhow::ensure!(!arr.is_null(), "CGDisplayCopyAllDisplayModes 返回空");
 
             let mut chosen: CGDisplayModeRef = ptr::null();
@@ -836,7 +1008,7 @@ mod macos_disp {
             let count = CFArrayGetCount(arr);
             for i in 0..count {
                 let m = CFArrayGetValueAtIndex(arr, i) as CGDisplayModeRef;
-                if m.is_null() {
+                if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
                     continue;
                 }
                 let pw = CGDisplayModeGetPixelWidth(m) as u32;
@@ -853,7 +1025,9 @@ mod macos_disp {
                 let score = match target_scale {
                     Some(ts) => (sc as i64 - ts as i64).abs() * 1000
                         - (CGDisplayModeGetRefreshRate(m).round() as i64),
-                    None => -(CGDisplayModeGetRefreshRate(m).round() as i64),
+                    // 未指定缩放时默认优先选择 200% Retina HiDPI 清晰模式
+                    None => (sc as i64 - 200).abs() * 100
+                        - (CGDisplayModeGetRefreshRate(m).round() as i64),
                 };
                 if score < best_score {
                     best_score = score;
@@ -877,7 +1051,8 @@ mod macos_disp {
 #[cfg(target_os = "macos")]
 impl PlatformDisplayBackend {
     fn new() -> Self {
-        Self
+        let original_mode = unsafe { macos_disp::CGDisplayCopyDisplayMode(macos_disp::CGMainDisplayID()) };
+        Self { original_mode }
     }
 
     fn query(&self, fallback_size: (u32, u32)) -> RawDisplaySnapshot {
@@ -885,7 +1060,31 @@ impl PlatformDisplayBackend {
     }
 
     fn set_resolution(&self, width: u32, height: u32, _preferred_hz: u32) -> anyhow::Result<()> {
-        let _ = macos_disp::set_mode(width, height, None)?;
+        let cur_scale = macos_disp::query((width, height)).current_scale_percent;
+        let _ = macos_disp::set_mode(width, height, Some(cur_scale))?;
+        Ok(())
+    }
+
+    fn restore_native_original(
+        &self,
+        orig_w: u32,
+        orig_h: u32,
+        _orig_hz: u32,
+        orig_scale: u32,
+    ) -> anyhow::Result<()> {
+        if !self.original_mode.is_null() {
+            let err = unsafe {
+                macos_disp::CGDisplaySetDisplayMode(
+                    macos_disp::CGMainDisplayID(),
+                    self.original_mode,
+                    std::ptr::null(),
+                )
+            };
+            if err == 0 {
+                return Ok(());
+            }
+        }
+        let _ = macos_disp::set_mode(orig_w, orig_h, Some(orig_scale))?;
         Ok(())
     }
 
@@ -904,6 +1103,18 @@ impl PlatformDisplayBackend {
 
     fn set_drag_wireframe(&self, _wireframe: bool) -> anyhow::Result<()> {
         anyhow::bail!("macOS 暂不支持线框拖窗模式")
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PlatformDisplayBackend {
+    fn drop(&mut self) {
+        if !self.original_mode.is_null() {
+            unsafe {
+                macos_disp::CGDisplayModeRelease(self.original_mode);
+            }
+            self.original_mode = std::ptr::null();
+        }
     }
 }
 
@@ -1040,6 +1251,16 @@ impl PlatformDisplayBackend {
         Ok(())
     }
 
+    fn restore_native_original(
+        &self,
+        orig_w: u32,
+        orig_h: u32,
+        orig_hz: u32,
+        _orig_scale: u32,
+    ) -> anyhow::Result<()> {
+        self.set_resolution(orig_w, orig_h, orig_hz)
+    }
+
     fn set_scale_percent(&self, _scale_percent: u32) -> anyhow::Result<u32> {
         anyhow::bail!("Linux 桌面环境暂不支持通过标准接口热修改全局 DPI，建议在远控悬浮窗使用本地画面缩放")
     }
@@ -1085,6 +1306,16 @@ impl PlatformDisplayBackend {
         anyhow::bail!("当前平台暂不支持修改显示器分辨率")
     }
 
+    fn restore_native_original(
+        &self,
+        orig_w: u32,
+        orig_h: u32,
+        orig_hz: u32,
+        _orig_scale: u32,
+    ) -> anyhow::Result<()> {
+        self.set_resolution(orig_w, orig_h, orig_hz)
+    }
+
     fn set_scale_percent(&self, _scale_percent: u32) -> anyhow::Result<u32> {
         anyhow::bail!("当前平台暂不支持修改系统缩放")
     }
@@ -1122,6 +1353,29 @@ mod tests {
         let (m2, exact2) = pick_best_mode(&modes, 2560, 1600).unwrap();
         assert!(!exact2);
         assert_eq!((m2.width, m2.height), (2560, 1440));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_read_only_display_modes_include_hidpi_native_mode() {
+        let ctrl = DisplaySessionController::new((1920, 1080));
+        let snap = ctrl.snapshot((1920, 1080));
+        println!(
+            "[macOS Display Control Verified] current={}x{} @ {}Hz | scale={}% | avail_scales={:?} | avail_modes={}",
+            snap.current_width,
+            snap.current_height,
+            snap.current_refresh_hz,
+            snap.current_scale_percent,
+            snap.available_scales,
+            snap.available_modes.len(),
+        );
+        assert!(snap.current_width >= 800 && snap.current_height >= 600);
+        assert!(
+            snap.available_modes
+                .iter()
+                .any(|m| m.width == snap.original_width && m.height == snap.original_height),
+            "available_modes must include original native/HiDPI mode"
+        );
     }
 
     #[cfg(windows)]

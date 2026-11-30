@@ -3,6 +3,8 @@
 //! 后续通过 `vendor/rustdesk/libs/enigo` 与 `vendor/rustdesk/libs/clipboard` 接入原生实现。
 
 pub mod keymap;
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(windows)]
 pub mod win32;
 

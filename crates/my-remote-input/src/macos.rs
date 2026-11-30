@@ -1,0 +1,700 @@
+//! macOS 原生键鼠注入器（CoreGraphics `CGEvent` + ApplicationServices 辅助功能权限检测 + IOKit 亮屏唤醒）
+
+use crate::{keymap::CoderKeymapTranslator, InputInjector};
+use anyhow::{bail, ensure, Result};
+use my_remote_proto::{InputEvent, KeymapProfile, LogicalKey, MouseButton};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+type CGDirectDisplayID = u32;
+type CGEventRef = *mut c_void;
+type CGEventSourceRef = *mut c_void;
+type CFDictionaryRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFTypeRef = *const c_void;
+type CGKeyCode = u16;
+type CGEventFlags = u64;
+type CGEventType = u32;
+type CGMouseButton = u32;
+type CGEventField = u32;
+type CGScrollEventUnit = u32;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+// CGEventTapLocation
+const K_CG_HID_EVENT_TAP: u32 = 0;
+// CGEventSourceStateID
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+
+// CGEventType
+const K_CG_EVENT_LEFT_MOUSE_DOWN: CGEventType = 1;
+const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
+const K_CG_EVENT_RIGHT_MOUSE_DOWN: CGEventType = 3;
+const K_CG_EVENT_RIGHT_MOUSE_UP: CGEventType = 4;
+const K_CG_EVENT_MOUSE_MOVED: CGEventType = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: CGEventType = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: CGEventType = 7;
+const K_CG_EVENT_KEY_DOWN: CGEventType = 10;
+const K_CG_EVENT_KEY_UP: CGEventType = 11;
+const K_CG_EVENT_FLAGS_CHANGED: CGEventType = 12;
+const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
+const K_CG_EVENT_OTHER_MOUSE_UP: CGEventType = 26;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: CGEventType = 27;
+
+// CGMouseButton
+const K_CG_MOUSE_BUTTON_LEFT: CGMouseButton = 0;
+const K_CG_MOUSE_BUTTON_RIGHT: CGMouseButton = 1;
+const K_CG_MOUSE_BUTTON_CENTER: CGMouseButton = 2;
+
+// CGEventField
+const K_CG_MOUSE_EVENT_CLICK_STATE: CGEventField = 1;
+const K_CG_MOUSE_EVENT_BUTTON_NUMBER: CGEventField = 3;
+
+// CGScrollEventUnit
+const K_CG_SCROLL_EVENT_UNIT_PIXEL: CGScrollEventUnit = 0;
+
+// CGEventFlags
+const K_CG_EVENT_FLAG_MASK_SHIFT: CGEventFlags = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: CGEventFlags = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: CGEventFlags = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: CGEventFlags = 0x0010_0000;
+const ALL_MODIFIER_MASKS: CGEventFlags = K_CG_EVENT_FLAG_MASK_SHIFT
+    | K_CG_EVENT_FLAG_MASK_CONTROL
+    | K_CG_EVENT_FLAG_MASK_ALTERNATE
+    | K_CG_EVENT_FLAG_MASK_COMMAND;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    fn CGDisplayShowCursor(display: CGDirectDisplayID) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
+    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    fn CGEventCreateMouseEvent(
+        source: CGEventSourceRef,
+        mouse_type: CGEventType,
+        mouse_cursor_position: CGPoint,
+        mouse_button: CGMouseButton,
+    ) -> CGEventRef;
+    fn CGEventCreateKeyboardEvent(
+        source: CGEventSourceRef,
+        virtual_key: CGKeyCode,
+        key_down: bool,
+    ) -> CGEventRef;
+    fn CGEventCreateScrollWheelEvent2(
+        source: CGEventSourceRef,
+        units: CGScrollEventUnit,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> CGEventRef;
+    fn CGEventSetType(event: CGEventRef, event_type: CGEventType);
+    fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
+    fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: CGEventField, value: i64);
+    fn CGEventPost(tap: u32, event: CGEventRef);
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFBooleanTrue: CFTypeRef;
+    fn CFDictionaryCreate(
+        allocator: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFDictionaryRef;
+    fn CFStringCreateWithCString(
+        alloc: CFTypeRef,
+        c_str: *const i8,
+        encoding: u32,
+    ) -> CFStringRef;
+    fn CFRelease(cf: CFTypeRef);
+}
+
+#[link(name = "IOKit", kind = "framework")]
+extern "C" {
+    fn IOPMAssertionDeclareUserActivity(
+        assertion_name: CFStringRef,
+        user_active: u32,
+        assertion_id: *mut u32,
+    ) -> i32;
+}
+
+static PROMPTED_AX_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// 检查当前进程是否已获得 macOS「辅助功能 (Accessibility)」键鼠控制授权
+pub fn is_accessibility_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// 若尚未获得辅助功能权限，向用户弹出一次 macOS 系统级授权引导弹窗（每进程生命周期最多弹一次）
+pub fn prompt_accessibility_if_needed() -> bool {
+    unsafe {
+        if AXIsProcessTrusted() {
+            return true;
+        }
+        if PROMPTED_AX_ONCE.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let vals = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            ptr::null(),
+            ptr::null(),
+        );
+        if dict.is_null() {
+            return false;
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        CFRelease(dict);
+        trusted
+    }
+}
+
+/// 唤醒可能已息屏的 macOS 显示器并恢复鼠标与系统光标关联
+pub fn wake_display() {
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
+    unsafe {
+        let name = CFStringCreateWithCString(
+            ptr::null(),
+            b"Lucidesk Remote Desktop Session\0".as_ptr().cast(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if !name.is_null() {
+            let mut assertion_id: u32 = 0;
+            let _ = IOPMAssertionDeclareUserActivity(name, K_IOPM_USER_ACTIVE_LOCAL, &mut assertion_id);
+            CFRelease(name);
+        }
+        let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        let _ = CGDisplayShowCursor(CGMainDisplayID());
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct ModifierTrack {
+    shift_l: bool,
+    shift_r: bool,
+    ctrl_l: bool,
+    ctrl_r: bool,
+    alt_l: bool,
+    alt_r: bool,
+    meta_l: bool,
+    meta_r: bool,
+}
+
+impl ModifierTrack {
+    fn update(&mut self, key: LogicalKey, pressed: bool) -> bool {
+        match key {
+            LogicalKey::ShiftLeft => self.shift_l = pressed,
+            LogicalKey::ShiftRight => self.shift_r = pressed,
+            LogicalKey::ControlLeft => self.ctrl_l = pressed,
+            LogicalKey::ControlRight => self.ctrl_r = pressed,
+            LogicalKey::AltLeft => self.alt_l = pressed,
+            LogicalKey::AltRight => self.alt_r = pressed,
+            LogicalKey::MetaLeft => self.meta_l = pressed,
+            LogicalKey::MetaRight => self.meta_r = pressed,
+            _ => return false,
+        }
+        true
+    }
+
+    fn flags(self) -> CGEventFlags {
+        let mut f: CGEventFlags = 0;
+        if self.shift_l || self.shift_r {
+            f |= K_CG_EVENT_FLAG_MASK_SHIFT;
+        }
+        if self.ctrl_l || self.ctrl_r {
+            f |= K_CG_EVENT_FLAG_MASK_CONTROL;
+        }
+        if self.alt_l || self.alt_r {
+            f |= K_CG_EVENT_FLAG_MASK_ALTERNATE;
+        }
+        if self.meta_l || self.meta_r {
+            f |= K_CG_EVENT_FLAG_MASK_COMMAND;
+        }
+        f
+    }
+}
+
+pub struct MacOsInjector {
+    translator: CoderKeymapTranslator,
+    size: (u32, u32),
+    releases: Vec<InputEvent>,
+    modifiers: ModifierTrack,
+    last_cursor_pt: CGPoint,
+    buttons_down: [bool; 5],
+    last_click_btn: Option<MouseButton>,
+    last_click_at: Option<Instant>,
+    last_click_pt: CGPoint,
+    click_count: i64,
+}
+
+impl MacOsInjector {
+    pub fn new(profile: KeymapProfile, size: (u32, u32)) -> Self {
+        let _ = prompt_accessibility_if_needed();
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let center = CGPoint {
+            x: bounds.origin.x + bounds.size.width * 0.5,
+            y: bounds.origin.y + bounds.size.height * 0.5,
+        };
+        Self {
+            translator: CoderKeymapTranslator::new(profile),
+            size,
+            releases: Vec::new(),
+            modifiers: ModifierTrack::default(),
+            last_cursor_pt: center,
+            buttons_down: [false; 5],
+            last_click_btn: None,
+            last_click_at: None,
+            last_click_pt: center,
+            click_count: 1,
+        }
+    }
+
+    fn map_pixel_to_global_point(&self, x: i32, y: i32) -> Result<CGPoint> {
+        ensure!(
+            x >= 0 && y >= 0 && (x as u32) < self.size.0 && (y as u32) < self.size.1,
+            "鼠标超出采集屏幕"
+        );
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        ensure!(
+            bounds.size.width > 0.0 && bounds.size.height > 0.0,
+            "无可用 macOS 主显示器边界"
+        );
+        let scale_x = bounds.size.width / (self.size.0.max(1) as f64);
+        let scale_y = bounds.size.height / (self.size.1.max(1) as f64);
+        let lx = ((x as f64 + 0.5) * scale_x).clamp(0.0, (bounds.size.width - 0.01).max(0.0));
+        let ly = ((y as f64 + 0.5) * scale_y).clamp(0.0, (bounds.size.height - 0.01).max(0.0));
+        Ok(CGPoint {
+            x: bounds.origin.x + lx,
+            y: bounds.origin.y + ly,
+        })
+    }
+
+    fn button_index_and_cg(button: MouseButton) -> (usize, CGMouseButton) {
+        match button {
+            MouseButton::Left => (0, K_CG_MOUSE_BUTTON_LEFT),
+            MouseButton::Right => (1, K_CG_MOUSE_BUTTON_RIGHT),
+            MouseButton::Middle => (2, K_CG_MOUSE_BUTTON_CENTER),
+            MouseButton::Back => (3, 3),
+            MouseButton::Forward => (4, 4),
+        }
+    }
+
+    fn post_with_flags(&self, ev: CGEventRef) {
+        unsafe {
+            let preserved = CGEventGetFlags(ev) & !ALL_MODIFIER_MASKS;
+            CGEventSetFlags(ev, preserved | self.modifiers.flags());
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev.cast());
+        }
+    }
+
+    fn release_all(&mut self) -> Result<()> {
+        let mut error = None;
+        for event in self.releases.clone().into_iter().rev() {
+            match self.send(&event) {
+                Ok(()) => self.releases.retain(|e| *e != event),
+                Err(e) => error = Some(e),
+            }
+        }
+        self.modifiers = ModifierTrack::default();
+        self.buttons_down = [false; 5];
+        self.translator.set_profile(self.translator.profile());
+        error.map_or(Ok(()), Err)
+    }
+
+    fn send(&mut self, event: &InputEvent) -> Result<()> {
+        if !is_accessibility_trusted() {
+            bail!(
+                "macOS 辅助功能权限未授予：请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选允许 Lucidesk (my_Remote)"
+            );
+        }
+
+        unsafe {
+            let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+
+            let res = match *event {
+                InputEvent::MouseMoveAbs { x, y } => {
+                    let pt = self.map_pixel_to_global_point(x, y)?;
+                    self.last_cursor_pt = pt;
+                    let (ev_type, cg_btn) = if self.buttons_down[0] {
+                        (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+                    } else if self.buttons_down[1] {
+                        (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+                    } else if self.buttons_down[2] {
+                        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+                    } else if self.buttons_down[3] {
+                        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 3)
+                    } else if self.buttons_down[4] {
+                        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 4)
+                    } else {
+                        (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+                    };
+
+                    let ev = CGEventCreateMouseEvent(source, ev_type, pt, cg_btn);
+                    ensure!(!ev.is_null(), "CGEventCreateMouseEvent 返回空");
+                    if cg_btn >= 2 {
+                        CGEventSetIntegerValueField(
+                            ev,
+                            K_CG_MOUSE_EVENT_BUTTON_NUMBER,
+                            i64::from(cg_btn),
+                        );
+                    }
+                    self.post_with_flags(ev);
+                    let _ = CGDisplayShowCursor(CGMainDisplayID());
+                    Ok(())
+                }
+                InputEvent::MouseButton { button, pressed } => {
+                    let (idx, cg_btn) = Self::button_index_and_cg(button);
+                    self.buttons_down[idx] = pressed;
+
+                    if pressed {
+                        let now = Instant::now();
+                        let same_spot = (self.last_cursor_pt.x - self.last_click_pt.x).abs() <= 6.0
+                            && (self.last_cursor_pt.y - self.last_click_pt.y).abs() <= 6.0;
+                        let within_window = self
+                            .last_click_at
+                            .map(|t| now.duration_since(t) <= Duration::from_millis(500))
+                            .unwrap_or(false);
+                        if self.last_click_btn == Some(button) && same_spot && within_window {
+                            self.click_count = (self.click_count % 3) + 1;
+                        } else {
+                            self.click_count = 1;
+                        }
+                        self.last_click_btn = Some(button);
+                        self.last_click_at = Some(now);
+                        self.last_click_pt = self.last_cursor_pt;
+                    }
+
+                    let ev_type = match (button, pressed) {
+                        (MouseButton::Left, true) => K_CG_EVENT_LEFT_MOUSE_DOWN,
+                        (MouseButton::Left, false) => K_CG_EVENT_LEFT_MOUSE_UP,
+                        (MouseButton::Right, true) => K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                        (MouseButton::Right, false) => K_CG_EVENT_RIGHT_MOUSE_UP,
+                        (_, true) => K_CG_EVENT_OTHER_MOUSE_DOWN,
+                        (_, false) => K_CG_EVENT_OTHER_MOUSE_UP,
+                    };
+
+                    let ev =
+                        CGEventCreateMouseEvent(source, ev_type, self.last_cursor_pt, cg_btn);
+                    ensure!(!ev.is_null(), "CGEventCreateMouseEvent(Button) 返回空");
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, self.click_count);
+                    if cg_btn >= 2 {
+                        CGEventSetIntegerValueField(
+                            ev,
+                            K_CG_MOUSE_EVENT_BUTTON_NUMBER,
+                            i64::from(cg_btn),
+                        );
+                    }
+                    self.post_with_flags(ev);
+                    Ok(())
+                }
+                InputEvent::MouseWheel { dx, dy } => {
+                    let scale_scroll = |delta: i32| -> i32 {
+                        if delta == 0 {
+                            0
+                        } else {
+                            let px = ((delta as f64) / 3.0).round() as i32;
+                            if px == 0 {
+                                delta.signum()
+                            } else {
+                                px
+                            }
+                        }
+                    };
+                    let wheel_y = scale_scroll(dy);
+                    let wheel_x = scale_scroll(-dx);
+                    if wheel_y != 0 || wheel_x != 0 {
+                        let ev = CGEventCreateScrollWheelEvent2(
+                            source,
+                            K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                            2,
+                            wheel_y,
+                            wheel_x,
+                            0,
+                        );
+                        ensure!(!ev.is_null(), "CGEventCreateScrollWheelEvent2 返回空");
+                        self.post_with_flags(ev);
+                    }
+                    Ok(())
+                }
+                InputEvent::Key { key, pressed } => {
+                    let keycode = logical_key_to_macos_keycode(key)?;
+                    let is_modifier = self.modifiers.update(key, pressed);
+                    let ev = CGEventCreateKeyboardEvent(source, keycode, pressed);
+                    ensure!(!ev.is_null(), "CGEventCreateKeyboardEvent 返回空");
+                    if is_modifier {
+                        CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+                    } else if !pressed {
+                        CGEventSetType(ev, K_CG_EVENT_KEY_UP);
+                    } else {
+                        CGEventSetType(ev, K_CG_EVENT_KEY_DOWN);
+                    }
+                    self.post_with_flags(ev);
+                    Ok(())
+                }
+                InputEvent::ReleaseAll => Ok(()),
+            };
+
+            if !source.is_null() {
+                CFRelease(source.cast());
+            }
+            res
+        }
+    }
+}
+
+impl InputInjector for MacOsInjector {
+    fn set_keymap_profile(&mut self, profile: KeymapProfile) {
+        if self.release_all().is_ok() {
+            self.translator.set_profile(profile);
+        }
+    }
+
+    fn set_display_size(&mut self, size: (u32, u32)) {
+        if size.0 > 0 && size.1 > 0 {
+            self.size = size;
+        }
+    }
+
+    fn inject(&mut self, event: InputEvent) -> Result<()> {
+        if event == InputEvent::ReleaseAll {
+            return self.release_all();
+        }
+        for translated in self.translator.translate(event) {
+            let transition = match translated {
+                InputEvent::Key { key, pressed } => Some((
+                    pressed,
+                    InputEvent::Key {
+                        key,
+                        pressed: false,
+                    },
+                )),
+                InputEvent::MouseButton { button, pressed } => Some((
+                    pressed,
+                    InputEvent::MouseButton {
+                        button,
+                        pressed: false,
+                    },
+                )),
+                _ => None,
+            };
+            if let Some((pressed, release)) = transition {
+                let held = self.releases.contains(&release);
+                if !pressed && !held {
+                    continue;
+                }
+                self.send(&translated)?;
+                if pressed && !held {
+                    self.releases.push(release);
+                } else if !pressed {
+                    self.releases.retain(|e| *e != release);
+                }
+            } else {
+                self.send(&translated)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MacOsInjector {
+    fn drop(&mut self) {
+        let _ = self.release_all();
+    }
+}
+
+/// 将跨平台 `LogicalKey` 映射为 macOS Carbon `CGKeyCode` (`Events.h` `kVK_*`)
+pub fn logical_key_to_macos_keycode(key: LogicalKey) -> Result<CGKeyCode> {
+    use LogicalKey::*;
+    let code: CGKeyCode = match key {
+        Char(ch) => match ch.to_ascii_lowercase() {
+            'a' => 0x00,
+            's' => 0x01,
+            'd' => 0x02,
+            'f' => 0x03,
+            'h' => 0x04,
+            'g' => 0x05,
+            'z' => 0x06,
+            'x' => 0x07,
+            'c' => 0x08,
+            'v' => 0x09,
+            'b' => 0x0B,
+            'q' => 0x0C,
+            'w' => 0x0D,
+            'e' => 0x0E,
+            'r' => 0x0F,
+            'y' => 0x10,
+            't' => 0x11,
+            '1' | '!' => 0x12,
+            '2' | '@' => 0x13,
+            '3' | '#' => 0x14,
+            '4' | '$' => 0x15,
+            '6' | '^' => 0x16,
+            '5' | '%' => 0x17,
+            '=' | '+' => 0x18,
+            '9' | '(' => 0x19,
+            '7' | '&' => 0x1A,
+            '-' | '_' => 0x1B,
+            '8' | '*' => 0x1C,
+            '0' | ')' => 0x1D,
+            ']' | '}' => 0x1E,
+            'o' => 0x1F,
+            'u' => 0x20,
+            '[' | '{' => 0x21,
+            'i' => 0x22,
+            'p' => 0x23,
+            'l' => 0x25,
+            'j' => 0x26,
+            '\'' | '"' => 0x27,
+            'k' => 0x28,
+            ';' | ':' => 0x29,
+            '\\' | '|' => 0x2A,
+            ',' | '<' => 0x2B,
+            '/' | '?' => 0x2C,
+            'n' => 0x2D,
+            'm' => 0x2E,
+            '.' | '>' => 0x2F,
+            '`' | '~' => 0x32,
+            ' ' => 0x31,
+            _ => bail!("macOS 键盘布局暂不支持字符键: {:?}", ch),
+        },
+        Enter => 0x24,
+        Tab => 0x30,
+        Space => 0x31,
+        Backspace => 0x33,
+        Escape => 0x35,
+        MetaRight => 0x36,
+        MetaLeft => 0x37,
+        ShiftLeft => 0x38,
+        AltLeft => 0x3A,
+        ControlLeft => 0x3B,
+        ShiftRight => 0x3C,
+        AltRight => 0x3D,
+        ControlRight => 0x3E,
+        Delete => 0x75,
+        Home => 0x73,
+        End => 0x77,
+        PageUp => 0x74,
+        PageDown => 0x79,
+        ArrowLeft => 0x7B,
+        ArrowRight => 0x7C,
+        ArrowDown => 0x7D,
+        ArrowUp => 0x7E,
+        Function(n) => match n {
+            1 => 0x7A,
+            2 => 0x78,
+            3 => 0x63,
+            4 => 0x76,
+            5 => 0x60,
+            6 => 0x61,
+            7 => 0x62,
+            8 => 0x64,
+            9 => 0x65,
+            10 => 0x6D,
+            11 => 0x67,
+            12 => 0x6F,
+            13 => 0x69,
+            14 => 0x6B,
+            15 => 0x71,
+            16 => 0x6A,
+            17 => 0x40,
+            18 => 0x4F,
+            19 => 0x50,
+            20 => 0x5A,
+            _ => bail!("macOS 暂不支持 F{n}"),
+        },
+        // 兼容控制端发来的标准 PS/2 Set-1 扫描码（小键盘、CapsLock、ISO 键等）
+        Raw(scan) => match scan {
+            0x003A => 0x39, // CapsLock
+            0xE045 => 0x47, // NumLock / KeypadClear
+            0x0056 => 0x0A, // ISO Section
+            0x0052 => 0x52, // Numpad0
+            0x004F => 0x53, // Numpad1
+            0x0050 => 0x54, // Numpad2
+            0x0051 => 0x55, // Numpad3
+            0x004B => 0x56, // Numpad4
+            0x004C => 0x57, // Numpad5
+            0x004D => 0x58, // Numpad6
+            0x0047 => 0x59, // Numpad7
+            0x0048 => 0x5B, // Numpad8
+            0x0049 => 0x5C, // Numpad9
+            0x0053 => 0x41, // NumpadDecimal
+            0x004E => 0x45, // NumpadAdd
+            0x004A => 0x4E, // NumpadSubtract
+            0x0037 => 0x43, // NumpadMultiply
+            0xE035 => 0x4B, // NumpadDivide
+            0xE01C => 0x4C, // NumpadEnter
+            0xE052 => 0x72, // Insert -> Help
+            0x0046 | 0xE037 => 0x69, // ScrollLock / PrintScreen -> F13
+            0x0045 | 0xE046 => 0x71, // Pause -> F15
+            _ => bail!("不支持的扫描码: 0x{scan:04x}"),
+        },
+    };
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_core_keys_and_win_to_mac_shortcuts_accurately() {
+        assert_eq!(logical_key_to_macos_keycode(LogicalKey::Char('c')).unwrap(), 0x08);
+        assert_eq!(logical_key_to_macos_keycode(LogicalKey::Char('v')).unwrap(), 0x09);
+        assert_eq!(logical_key_to_macos_keycode(LogicalKey::Enter).unwrap(), 0x24);
+        assert_eq!(logical_key_to_macos_keycode(LogicalKey::MetaLeft).unwrap(), 0x37);
+        assert_eq!(logical_key_to_macos_keycode(LogicalKey::ControlLeft).unwrap(), 0x3B);
+        assert_eq!(logical_key_to_macos_keycode(LogicalKey::Function(12)).unwrap(), 0x6F);
+        assert_eq!(logical_key_to_macos_keycode(LogicalKey::Raw(0xE01C)).unwrap(), 0x4C);
+
+        let mut m = ModifierTrack::default();
+        assert!(m.update(LogicalKey::MetaLeft, true));
+        assert_eq!(m.flags(), K_CG_EVENT_FLAG_MASK_COMMAND);
+        assert!(m.update(LogicalKey::ShiftRight, true));
+        assert_eq!(
+            m.flags(),
+            K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_SHIFT
+        );
+        assert!(m.update(LogicalKey::MetaLeft, false));
+        assert_eq!(m.flags(), K_CG_EVENT_FLAG_MASK_SHIFT);
+    }
+}

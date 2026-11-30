@@ -24,7 +24,9 @@ use my_remote_media::dxgi::DxgiCapturer;
 #[cfg(windows)]
 use windows::Win32::UI::HiDpi::*;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+use my_remote_input::{macos::MacOsInjector, InputInjector};
+#[cfg(not(any(windows, target_os = "macos")))]
 use my_remote_input::{DryRunInjector, InputInjector};
 #[cfg(target_os = "macos")]
 use my_remote_media::macos_capture::MacOsCapturer;
@@ -299,6 +301,8 @@ async fn session(
         let capture = tokio::task::spawn_blocking(|| {
             #[cfg(windows)]
             my_remote_input::win32::wake_display();
+            #[cfg(target_os = "macos")]
+            my_remote_input::macos::wake_display();
             create_platform_capturer()
         })
         .await??;
@@ -580,7 +584,9 @@ async fn session(
         let injector_task = tokio::task::spawn_blocking(move || -> Result<()> {
             #[cfg(windows)]
             let mut injector = WindowsInjector::new(keymap, init_size);
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            let mut injector = MacOsInjector::new(keymap, init_size);
+            #[cfg(not(any(windows, target_os = "macos")))]
             let mut injector = DryRunInjector::new(keymap);
 
             let mut synced_size = init_size;
@@ -635,9 +641,12 @@ async fn session(
                         .map(|t| t.elapsed() >= Duration::from_secs(5))
                         .unwrap_or(true);
                     if should_log {
+                        #[cfg(windows)]
                         tracing::warn!(
-                            "键鼠注入被系统拦截（若需控制锁屏/UAC/管理员窗口，请在设置页安装 Windows 系统服务）: {e:#}"
+                            "键鼠注入被系统拦截（若需控制锁屏/UAC/管理员窗口，请在设置页启用系统服务）: {e:#}"
                         );
+                        #[cfg(not(windows))]
+                        tracing::warn!("键鼠注入失败: {e:#}");
                         last_warn = Some(Instant::now());
                     }
                 }

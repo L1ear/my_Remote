@@ -801,8 +801,8 @@ impl TcpStunClient {
             socket2_socket.set_only_v6(true)?;
         }
 
-        #[cfg(target_os = "windows")]
         if self.stun_server.is_ipv4() {
+            #[cfg(target_os = "windows")]
             if let Some((iface_name, local_ip)) =
                 crate::common::network::primary_physical_ipv4_iface()
             {
@@ -817,6 +817,25 @@ impl TcpStunClient {
                 {
                     bind_addr = phys_bind;
                 }
+            }
+
+            #[cfg(target_os = "macos")]
+            if let Some((_iface_name, if_index, local_ip)) =
+                crate::common::network::primary_physical_ipv4_iface_with_index()
+            {
+                if let Some(nz) = std::num::NonZeroU32::new(if_index) {
+                    if socket2_socket.bind_device_by_index_v4(Some(nz)).is_ok() {
+                        bind_addr = SocketAddr::new(IpAddr::V4(local_ip), self.source_port);
+                    }
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            if let Some((iface_name, _if_index, local_ip)) =
+                crate::common::network::primary_physical_ipv4_iface_with_index()
+            {
+                let _ = socket2_socket.bind_device(Some(iface_name.as_bytes()));
+                bind_addr = SocketAddr::new(IpAddr::V4(local_ip), self.source_port);
             }
         }
 

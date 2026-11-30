@@ -46,7 +46,15 @@ impl InterfaceFilter {
             .ips
             .iter()
             .map(|ip| ip.ip())
-            .any(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+            .any(|ip| match ip {
+                IpAddr::V4(v4) => !is_ignored_ipv4(v4),
+                IpAddr::V6(v6) => {
+                    !v6.is_loopback()
+                        && !v6.is_unspecified()
+                        && !v6.is_multicast()
+                        && !v6.is_unicast_link_local()
+                }
+            })
     }
 
     async fn filter_iface(&self) -> bool {
@@ -65,6 +73,7 @@ impl InterfaceFilter {
             && !self.iface.is_loopback()
             && self.iface.is_up()
             && self.iface.is_lower_up()
+            && !is_virtual_iface_name(&self.iface.name)
             && !self.is_tun_tap_device().await
             && self.has_valid_ip().await
     }
@@ -141,9 +150,20 @@ impl InterfaceFilter {
     }
 
     async fn filter_iface(&self) -> bool {
+        let has_valid_ip = self.iface.ips.iter().map(|ip| ip.ip()).any(|ip| match ip {
+            IpAddr::V4(v4) => !is_ignored_ipv4(v4),
+            IpAddr::V6(v6) => {
+                !v6.is_loopback()
+                    && !v6.is_unspecified()
+                    && !v6.is_multicast()
+                    && !v6.is_unicast_link_local()
+            }
+        });
         !self.iface.is_point_to_point()
             && !self.iface.is_loopback()
             && self.iface.is_up()
+            && !is_virtual_iface_name(&self.iface.name)
+            && has_valid_ip
             && self.is_interface_physical().await
     }
 }
@@ -208,10 +228,10 @@ fn is_ignored_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || is_cgnat_overlay
 }
 
-#[cfg(target_os = "windows")]
+#[allow(dead_code)]
 fn is_virtual_iface_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    const BLOCKLIST: &[&str] = &[
+    let lower = name.trim().to_lowercase();
+    const SUBSTR_BLOCKLIST: &[&str] = &[
         "meta",
         "clash",
         "mihomo",
@@ -235,8 +255,16 @@ fn is_virtual_iface_name(name: &str) -> bool {
         "wireguard",
         "tunnel",
         "vpn",
+        "utun",
     ];
-    BLOCKLIST.iter().any(|kw| lower.contains(kw))
+    if SUBSTR_BLOCKLIST.iter().any(|kw| lower.contains(kw)) {
+        return true;
+    }
+    const PREFIX_BLOCKLIST: &[&str] = &[
+        "lo", "tun", "tap", "awdl", "llw", "bridge", "br-", "virbr", "veth", "gif", "stf",
+        "anpi", "nan", "wg",
+    ];
+    PREFIX_BLOCKLIST.iter().any(|pfx| lower.starts_with(pfx))
 }
 
 #[cfg(target_os = "windows")]
@@ -261,14 +289,58 @@ fn windows_iface_meta(if_index: u32) -> (String, u32, bool) {
     (desc, row.dwType, is_oper_up)
 }
 
-#[cfg(target_os = "windows")]
+#[allow(dead_code)]
 static PRIMARY_PHYS_IFACE_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<(std::time::Instant, Option<(String, std::net::Ipv4Addr)>)>,
+    std::sync::Mutex<(
+        std::time::Instant,
+        Option<(String, u32, std::net::Ipv4Addr)>,
+    )>,
 > = std::sync::OnceLock::new();
 
-/// my_Remote patch: cached primary physical IPv4 interface (name, ipv4) on Windows, skipping proxy/VPN virtual NICs
-#[cfg(target_os = "windows")]
-pub fn primary_physical_ipv4_iface() -> Option<(String, std::net::Ipv4Addr)> {
+#[cfg(target_os = "macos")]
+fn detect_default_gateway_iface_unix() -> Option<String> {
+    let out = std::process::Command::new("/sbin/route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("interface:") {
+            let dev = rest.trim();
+            if !dev.is_empty() && !is_virtual_iface_name(dev) {
+                return Some(dev.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn detect_default_gateway_iface_unix() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let Some(iface) = cols.next() else { continue };
+        let Some(dest) = cols.next() else { continue };
+        if dest == "00000000" && !is_virtual_iface_name(iface) {
+            return Some(iface.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn detect_default_gateway_iface_unix() -> Option<String> {
+    None
+}
+
+/// my_Remote patch: cached primary physical IPv4 interface `(name, if_index, ipv4)` across Windows, macOS, and Linux,
+/// skipping proxy/VPN virtual NICs (e.g. Clash TUN `utun*` / `Meta` `198.18.0.1`, Tailscale, Sangfor, Wintun).
+#[allow(dead_code)]
+pub fn primary_physical_ipv4_iface_with_index() -> Option<(String, u32, std::net::Ipv4Addr)> {
     let cache = PRIMARY_PHYS_IFACE_CACHE.get_or_init(|| {
         std::sync::Mutex::new((
             std::time::Instant::now() - std::time::Duration::from_secs(60),
@@ -280,52 +352,119 @@ pub fn primary_physical_ipv4_iface() -> Option<(String, std::net::Ipv4Addr)> {
         return guard.1.clone();
     }
 
-    let mut best: Option<(i32, String, std::net::Ipv4Addr)> = None;
-    if let Ok(ifaces) = SystemNetworkInterface::show() {
-        for iface in ifaces {
-            let (desc, if_type, is_oper_up) = windows_iface_meta(iface.index);
-            // 131 = IF_TYPE_TUNNEL, 53 = IF_TYPE_PROP_VIRTUAL, 24 = SOFTWARE_LOOPBACK
-            if !is_oper_up || if_type == 131 || if_type == 53 || if_type == 24 {
-                continue;
-            }
-            if is_virtual_iface_name(&iface.name) || is_virtual_iface_name(&desc) {
-                continue;
-            }
-            let has_nonzero_mac = iface
-                .mac_addr
-                .as_deref()
-                .and_then(|m| m.parse::<MacAddr>().ok())
-                .map(|m| !m.is_zero())
-                .unwrap_or(false);
-            if !has_nonzero_mac {
-                continue;
-            }
-            for addr in iface.addr {
-                let SystemAddr::V4(v4) = addr else { continue };
-                if is_ignored_ipv4(v4.ip) {
+    #[cfg(target_os = "windows")]
+    let chosen = {
+        let mut best: Option<(i32, String, u32, std::net::Ipv4Addr)> = None;
+        if let Ok(ifaces) = SystemNetworkInterface::show() {
+            for iface in ifaces {
+                let (desc, if_type, is_oper_up) = windows_iface_meta(iface.index);
+                // 131 = IF_TYPE_TUNNEL, 53 = IF_TYPE_PROP_VIRTUAL, 24 = SOFTWARE_LOOPBACK
+                if !is_oper_up || if_type == 131 || if_type == 53 || if_type == 24 {
                     continue;
                 }
-                // Prefer wired Ethernet (6) over Wi-Fi (71) over others
-                let score = match if_type {
-                    6 => 100,
-                    71 => 80,
-                    _ => 50,
-                };
-                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
-                    best = Some((score, iface.name.clone(), v4.ip));
+                if is_virtual_iface_name(&iface.name) || is_virtual_iface_name(&desc) {
+                    continue;
+                }
+                let has_nonzero_mac = iface
+                    .mac_addr
+                    .as_deref()
+                    .and_then(|m| m.parse::<MacAddr>().ok())
+                    .map(|m| !m.is_zero())
+                    .unwrap_or(false);
+                if !has_nonzero_mac {
+                    continue;
+                }
+                for addr in iface.addr {
+                    let SystemAddr::V4(v4) = addr else { continue };
+                    if is_ignored_ipv4(v4.ip) {
+                        continue;
+                    }
+                    // Prefer wired Ethernet (6) over Wi-Fi (71) over others
+                    let score = match if_type {
+                        6 => 100,
+                        71 => 80,
+                        _ => 50,
+                    };
+                    if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                        best = Some((score, iface.name.clone(), iface.index, v4.ip));
+                    }
                 }
             }
         }
-    }
+        best.map(|(_, name, idx, ip)| (name, idx, ip))
+    };
 
-    let chosen = best.map(|(_, name, ip)| (name, ip));
+    #[cfg(unix)]
+    let chosen = {
+        let default_gw_dev = detect_default_gateway_iface_unix();
+        let mut best: Option<(i32, String, u32, std::net::Ipv4Addr)> = None;
+        for iface in pnet::datalink::interfaces() {
+            if !iface.is_up()
+                || iface.is_loopback()
+                || iface.is_point_to_point()
+                || iface.index == 0
+                || is_virtual_iface_name(&iface.name)
+            {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if !iface.is_lower_up()
+                    || std::path::Path::new(&format!("/sys/class/net/{}/tun_flags", iface.name))
+                        .exists()
+                {
+                    continue;
+                }
+            }
+            let has_nonzero_mac = iface.mac.map(|m| !m.is_zero()).unwrap_or(false);
+            if !has_nonzero_mac {
+                continue;
+            }
+            for net in &iface.ips {
+                let IpAddr::V4(v4) = net.ip() else { continue };
+                if is_ignored_ipv4(v4) {
+                    continue;
+                }
+                let mut score = 50;
+                if default_gw_dev.as_deref() == Some(iface.name.as_str()) {
+                    score += 100;
+                }
+                if iface.name == "en0"
+                    || iface.name.starts_with("eth")
+                    || iface.name.starts_with("enp")
+                    || iface.name.starts_with("eno")
+                    || iface.name.starts_with("ens")
+                {
+                    score += 30;
+                } else if iface.name.starts_with("en") {
+                    score += 20;
+                } else if iface.name.starts_with("wl") {
+                    score += 10;
+                }
+                if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                    best = Some((score, iface.name.clone(), iface.index, v4));
+                }
+            }
+        }
+        best.map(|(_, name, idx, ip)| (name, idx, ip))
+    };
+
+    #[cfg(not(any(target_os = "windows", unix)))]
+    let chosen: Option<(String, u32, std::net::Ipv4Addr)> = None;
+
     guard.0 = std::time::Instant::now();
     guard.1 = chosen.clone();
     chosen
 }
 
-/// my_Remote patch: bind IPv4 UDP socket directly onto the primary physical NIC (via IP_UNICAST_IF on Windows)
-/// so STUN probes and UDP hole-punching packets completely bypass proxy TUNs (e.g. Clash Meta 198.18.0.1).
+#[allow(dead_code)]
+pub fn primary_physical_ipv4_iface() -> Option<(String, std::net::Ipv4Addr)> {
+    primary_physical_ipv4_iface_with_index().map(|(name, _, ip)| (name, ip))
+}
+
+/// my_Remote patch: bind IPv4 UDP socket directly onto the primary physical NIC
+/// (via `IP_UNICAST_IF` on Windows, `IP_BOUND_IF` on macOS, `SO_BINDTODEVICE` on Linux)
+/// so STUN probes and UDP hole-punching packets completely bypass proxy TUNs (e.g. Clash TUN `198.18.0.1`).
 pub async fn bind_udp_v4_physical(port: u16) -> std::io::Result<tokio::net::UdpSocket> {
     #[cfg(target_os = "windows")]
     {
@@ -348,6 +487,55 @@ pub async fn bind_udp_v4_physical(port: u16) -> std::io::Result<tokio::net::UdpS
             }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((_iface_name, if_index, local_ip)) = primary_physical_ipv4_iface_with_index() {
+            let bind_addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(local_ip, port));
+            let res: std::io::Result<tokio::net::UdpSocket> = (|| {
+                let sock = socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )?;
+                if let Some(nz) = std::num::NonZeroU32::new(if_index) {
+                    sock.bind_device_by_index_v4(Some(nz))?;
+                }
+                sock.set_reuse_address(true)?;
+                sock.set_nonblocking(true)?;
+                sock.bind(&bind_addr.into())?;
+                let std_sock: std::net::UdpSocket = sock.into();
+                tokio::net::UdpSocket::from_std(std_sock)
+            })();
+            if let Ok(udp) = res {
+                return Ok(udp);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some((iface_name, _if_index, local_ip)) = primary_physical_ipv4_iface_with_index() {
+            let bind_addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(local_ip, port));
+            let res: std::io::Result<tokio::net::UdpSocket> = (|| {
+                let sock = socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )?;
+                let _ = sock.bind_device(Some(iface_name.as_bytes()));
+                sock.set_reuse_address(true)?;
+                sock.set_nonblocking(true)?;
+                sock.bind(&bind_addr.into())?;
+                let std_sock: std::net::UdpSocket = sock.into();
+                tokio::net::UdpSocket::from_std(std_sock)
+            })();
+            if let Ok(udp) = res {
+                return Ok(udp);
+            }
+        }
+    }
+
     tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await
 }
 
