@@ -8,7 +8,7 @@ use super::{
     EncodedH264Frame, Nv12Frame, VideoDecoder, VideoEncoder, VideoEncoderConfig,
 };
 use anyhow::{ensure, Result};
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::Mutex;
 
@@ -35,6 +35,10 @@ const K_CV_PIXEL_FORMAT_420_NV12: u32 = 0x3432_3076; // '420v' (NV12 BT.709 Vide
 const K_CM_VIDEO_CODEC_H264: u32 = 0x6176_6331; // 'avc1'
 const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
 const K_CF_NUMBER_FLOAT32_TYPE: i32 = 5;
+const K_CF_NUMBER_FLOAT64_TYPE: i32 = 6;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+/// 硬件 H.264 帧级最高允许量化参数上限（严禁大面积突变/缩放帧退化为 QP 42~51 粗糙 16×16 马赛克方框）
+const MAX_ALLOWED_FRAME_QP: i32 = 30;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -126,6 +130,11 @@ extern "C" {
         the_type: i32,
         value_ptr: *const c_void,
     ) -> CFNumberRef;
+    fn CFStringCreateWithCString(
+        allocator: CFAllocatorRef,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFStringRef;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -470,8 +479,10 @@ impl VtH264Encoder {
                 CFRelease(fps_num);
             }
 
-            // 注意：Apple Silicon RealTime H.264 若单设 Quality=0.88 而不设码率上限，单帧 IDR 会暴涨至 ~2MB 阻塞 QUIC 队列；
-            // 使用高配 AverageBitRate + 1.5× DataRateLimits 峰值滑动窗口，兼顾高动态锐利度与亚帧级顺滑低延迟。
+            // 桌面大面积切换 / Mission Control 缩放码控调优：
+            // 1) AverageBitRate 给足高分屏动态码率预算（3.4K/4K 为 36 Mbps），静止时本就不调用硬编（0 bps）；
+            // 2) DataRateLimits 放宽为 0.5s 滑动窗口 2.0× 突发上限（Float64 秒），避免 IDR 或整屏切页耗尽短窗额度后把后续 P 帧压碎；
+            // 3) 动态设置 MaxAllowedFrameQP=30（macOS 12+ 原生支持，兼容 11.0 部署目标），严禁任何帧退化为 QP 42+ 的 16×16 马赛克方框。
             let br = cfg.bitrate_bps as i32;
             let br_num = CFNumberCreate(
                 ptr::null(),
@@ -486,8 +497,8 @@ impl VtH264Encoder {
                 );
                 CFRelease(br_num);
             }
-            let peak_bytes_in_win = ((cfg.bitrate_bps / 8) / 2).max(256 * 1024) as i32;
-            let win_sec: f32 = 0.25;
+            let peak_bytes_in_win = (cfg.bitrate_bps / 8).max(512 * 1024) as i32;
+            let win_sec: f64 = 0.5;
             let n_bytes = CFNumberCreate(
                 ptr::null(),
                 K_CF_NUMBER_SINT32_TYPE,
@@ -495,8 +506,8 @@ impl VtH264Encoder {
             );
             let n_sec = CFNumberCreate(
                 ptr::null(),
-                K_CF_NUMBER_FLOAT32_TYPE,
-                (&win_sec as *const f32).cast(),
+                K_CF_NUMBER_FLOAT64_TYPE,
+                (&win_sec as *const f64).cast(),
             );
             if !n_bytes.is_null() && !n_sec.is_null() {
                 let vals = [n_bytes, n_sec];
@@ -520,6 +531,26 @@ impl VtH264Encoder {
             }
             if !n_sec.is_null() {
                 CFRelease(n_sec);
+            }
+
+            let max_qp_key = CFStringCreateWithCString(
+                ptr::null(),
+                c"MaxAllowedFrameQP".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let max_qp_num = CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                (&MAX_ALLOWED_FRAME_QP as *const i32).cast(),
+            );
+            if !max_qp_key.is_null() && !max_qp_num.is_null() {
+                let _ = VTSessionSetProperty(session, max_qp_key, max_qp_num);
+            }
+            if !max_qp_key.is_null() {
+                CFRelease(max_qp_key);
+            }
+            if !max_qp_num.is_null() {
+                CFRelease(max_qp_num);
             }
 
             let gop = cfg.gop_frames.max(60) as i32;
@@ -1039,16 +1070,108 @@ mod tests {
             .expect("VideoToolbox decoded NV12 frame");
         assert_eq!((nv12.width, nv12.height), (w, h));
 
-        // 紧跟编码一帧局部滚动 P 帧，验证 P 帧体积轻量且尺寸严格对齐 3420×2214（非 3424×2224）
+        // 紧跟编码静态/微动 P 帧：第 1 帧允许硬编利用富余码率进一步收敛首帧极限条纹残差（< 256KB），第 2 帧即降至极小体积（< 64KB）
         let pkt_p = enc
             .encode_bgra(&bgra, w, h, 16_667, false)?
             .expect("VideoToolbox P packet");
         assert!(!pkt_p.is_keyframe);
-        assert!(pkt_p.annex_b.len() < 128 * 1024);
+        assert!(
+            pkt_p.annex_b.len() < 256 * 1024,
+            "P1 size={} KB",
+            pkt_p.annex_b.len() / 1024
+        );
         let nv12_p = dec
             .decode(&pkt_p.annex_b, 16_667)?
             .expect("VideoToolbox decoded P frame");
         assert_eq!((nv12_p.width, nv12_p.height), (w, h));
+
+        let pkt_p2 = enc
+            .encode_bgra(&bgra, w, h, 33_333, false)?
+            .expect("VideoToolbox P2 packet");
+        assert!(
+            pkt_p2.annex_b.len() < 64 * 1024,
+            "P2 converged size={} KB",
+            pkt_p2.annex_b.len() / 1024
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn macos_vt_retina_large_scene_change_stays_high_psnr_without_macroblock_collapse() -> Result<()> {
+        let (w, h) = (3420u32, 2214u32);
+        let make_ui_screen = |light_theme: bool, scroll_y: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let sy = y + scroll_y;
+                let in_line = (sy % 26) >= 6 && (sy % 26) <= 19;
+                for x in 0..w {
+                    let off = ((y * w + x) * 4) as usize;
+                    let glyph = x > 280
+                        && x < 3100
+                        && in_line
+                        && (((x * 13 + (sy / 26) * 37) % 19) < 8)
+                        && (x % 8 < 5);
+                    let v = if light_theme {
+                        if glyph { 32 } else { 234 }
+                    } else if glyph {
+                        216
+                    } else {
+                        24
+                    };
+                    buf[off] = v;
+                    buf[off + 1] = v;
+                    buf[off + 2] = v;
+                    buf[off + 3] = 255;
+                }
+            }
+            buf
+        };
+
+        let mut enc = VtH264Encoder::new(VideoEncoderConfig::for_display(w, h))?;
+        let mut dec = VtH264Decoder::new()?;
+        dec.configure_dimensions(w, h)?;
+
+        let dark_0 = make_ui_screen(false, 0);
+        let light_0 = make_ui_screen(true, 0);
+        let light_scroll = make_ui_screen(true, 48);
+
+        let f0 = enc.encode_bgra(&dark_0, w, h, 0, true)?.expect("F0 IDR");
+        let _ = dec.decode(&f0.annex_b, 0)?.expect("F0 decode");
+
+        // 紧随 IDR 之后在 33ms 内发生整屏深色->浅色大幅切换（P 帧极限压力测试）
+        let f1 = enc
+            .encode_bgra(&light_0, w, h, 33_333, false)?
+            .expect("F1 scene switch P-frame must not drop");
+        let dec_f1 = dec.decode(&f1.annex_b, 33_333)?.expect("F1 decode");
+
+        let f2 = enc
+            .encode_bgra(&light_scroll, w, h, 50_000, false)?
+            .expect("F2 scroll P-frame must not drop");
+        let dec_f2 = dec.decode(&f2.annex_b, 50_000)?.expect("F2 decode");
+
+        let mut ref_nv12 = Vec::new();
+        for (src_bgra, decoded, label) in [(&light_0, &dec_f1, "scene_switch"), (&light_scroll, &dec_f2, "scroll")] {
+            bgra_to_nv12(src_bgra, w, h, w, h, &mut ref_nv12);
+            let y_len = (w * h) as usize;
+            let sse: f64 = ref_nv12[..y_len]
+                .iter()
+                .zip(&decoded.y_plane[..y_len])
+                .map(|(&a, &b)| {
+                    let d = (a as f64) - (b as f64);
+                    d * d
+                })
+                .sum();
+            let mse = sse / (y_len as f64);
+            let psnr = if mse <= 1e-9 {
+                99.0
+            } else {
+                10.0 * (255.0f64 * 255.0 / mse).log10()
+            };
+            assert!(
+                psnr >= 33.5,
+                "Retina 大范围变化 ({label}) Y-PSNR 过低会出现 16×16 宏块方框: {psnr:.2} dB"
+            );
+        }
         Ok(())
     }
 }

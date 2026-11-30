@@ -857,3 +857,33 @@ impl Renderer {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hybrid_pixels_wgsl_passes_wgpu_naga_uniformity_validation() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) =
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                }))
+        else {
+            return;
+        };
+        let Ok((device, _queue)) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        else {
+            return;
+        };
+        let _shader = device.create_shader_module(wgpu::include_wgsl!("pixels.wgsl"));
+    }
+}

@@ -69,11 +69,62 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
         desktop_px = local;
     }
 
+    // 检查当前像素所属 32×32 瓦片是否已由 4:4:4 无损层覆盖，并做邻接蒙版感知的边界钳制：
+    // 在 Fit / Stretch / 自由倍率缩放下，若当前瓦片为 mask=1（新画面无损层）而相邻 32×32 瓦片为 mask=0（走 NV12 动态层，
+    // 其 desktop_lossless 纹理内仍残留上一屏旧像素或未初始化黑底），直接对 desktop_lossless 做双线性采样会把旧像素混入瓦片四边，
+    // 从而在画面上描出肉眼可见的 32×32 小方框！对未就绪邻接方向将采样坐标钳制在本瓦片纹素中心包络内即可 100% 根除渗色。
+    let ts_i = i32(max(vp.tile_size, 1u));
+    let ts = f32(ts_i);
+    let max_mask = max(mask_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let max_lossless = max(lossless_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let tile_coord = clamp(
+        vec2<i32>(floor(desktop_px / ts)),
+        vec2<i32>(0, 0),
+        max_mask,
+    );
+    let mask = textureLoad(tile_mask, tile_coord, 0).r;
+
+    let tile_min_px = tile_coord * ts_i;
+    let tile_max_px = min(tile_min_px + vec2<i32>(ts_i, ts_i), lossless_dims) - vec2<i32>(1, 1);
+    let min_center = vec2<f32>(tile_min_px) + vec2<f32>(0.5, 0.5);
+    let max_center = max(vec2<f32>(tile_max_px) + vec2<f32>(0.5, 0.5), min_center);
+
+    let dx = select(0, -1, desktop_px.x < min_center.x)
+        + select(0, 1, desktop_px.x > max_center.x);
+    let dy = select(0, -1, desktop_px.y < min_center.y)
+        + select(0, 1, desktop_px.y > max_center.y);
+    let nx_mask = textureLoad(
+        tile_mask,
+        clamp(tile_coord + vec2<i32>(dx, 0), vec2<i32>(0, 0), max_mask),
+        0,
+    ).r;
+    let ny_mask = textureLoad(
+        tile_mask,
+        clamp(tile_coord + vec2<i32>(0, dy), vec2<i32>(0, 0), max_mask),
+        0,
+    ).r;
+    let nxy_mask = textureLoad(
+        tile_mask,
+        clamp(tile_coord + vec2<i32>(dx, dy), vec2<i32>(0, 0), max_mask),
+        0,
+    ).r;
+
+    let clamp_x = (dx != 0 && nx_mask <= 0.5)
+        || (dx != 0 && dy != 0 && nxy_mask <= 0.5);
+    let clamp_y = (dy != 0 && ny_mask <= 0.5)
+        || (dx != 0 && dy != 0 && nxy_mask <= 0.5);
+    let clamped_px = vec2<f32>(
+        select(desktop_px.x, clamp(desktop_px.x, min_center.x, max_center.x), clamp_x),
+        select(desktop_px.y, clamp(desktop_px.y, min_center.y, max_center.y), clamp_y),
+    );
+    let lossless_px = select(desktop_px, clamped_px, vp.has_video != 0u);
+
     // 统一在一致控制流中执行纹理采样（满足 DX12 / Metal / Vulkan Naga 严格校验）
     // 注意：WGSL @builtin(position) 本身已处于像素中心 (x + 0.5, y + 0.5)，绝不可再叠加 +0.5，
     // 否则会造成 0.5px 偏移并对 NV12 动态层强行施加 2×2 双线性模糊！
     let uv = clamp(desktop_px / desk_dims, vec2<f32>(0.0), vec2<f32>(1.0));
-    let sampled_lossless = textureSample(desktop_lossless, linear_sampler, uv);
+    let lossless_uv = clamp(lossless_px / desk_dims, vec2<f32>(0.0), vec2<f32>(1.0));
+    let sampled_lossless = textureSample(desktop_lossless, linear_sampler, lossless_uv);
     let y_raw = textureSample(video_y, linear_sampler, uv).r;
     let uv_raw = textureSample(video_uv, linear_sampler, uv).rg;
 
@@ -83,21 +134,12 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
         return vec4<f32>(bg_out, 1.0);
     }
 
-    // 检查当前像素所属 64×64 瓦片是否已由 4:4:4 无损层覆盖
-    let ts = max(f32(vp.tile_size), 1.0);
-    let tile_coord = clamp(
-        vec2<i32>(floor(desktop_px / ts)),
-        vec2<i32>(0, 0),
-        max(mask_dims - vec2<i32>(1, 1), vec2<i32>(0, 0)),
-    );
-    let mask = textureLoad(tile_mask, tile_coord, 0).r;
-
     if mask > 0.5 || vp.has_video == 0u {
         if exact_1to1 {
             let px = clamp(
                 vec2<i32>(floor(desktop_px)),
                 vec2<i32>(0, 0),
-                max(lossless_dims - vec2<i32>(1, 1), vec2<i32>(0, 0)),
+                max_lossless,
             );
             return textureLoad(desktop_lossless, px, 0);
         }

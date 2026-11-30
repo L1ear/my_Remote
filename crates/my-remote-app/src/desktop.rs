@@ -58,6 +58,9 @@ const REFINE_IDLE_DELAY_MS: u64 = 120;
 const REFINE_CHUNK_MAX_TILES: usize = 1400;
 /// H.264 局部脏矩形提示上限（精细无吞并合并，避免静态文字被误划入 4:2:0 蒙版）
 const H264_DIRTY_HINTS_MAX: usize = 128;
+/// 允许在 H.264 动态帧期间顺带补发静止区 4:4:4 锐化的最大当帧变化瓦片数（如角落小视频/加载动画）；
+/// 一旦超过该阈值（滚屏、拖窗、Mission Control 等大范围运动），暂停中途锐化以避免运动中混出 32×32 方块拼图
+const H264_LOCAL_MOTION_REFINE_MAX_TILES: usize = 480;
 
 /// 被控端鉴权策略
 #[derive(Debug, Clone)]
@@ -1051,8 +1054,11 @@ async fn video(
         // 逐 32×32 瓦片独立锐化计时表：0=已是无损4:4:4，1=立即锐化，>1=进入NV12层的毫秒时间戳
         let mut pending_refine_at_ms = vec![0u64; (cols * rows) as usize];
         let mut has_pending_refine = false;
+        let mut actively_draining_refine = false;
         let mut has_captured_any = false;
         let mut need_h264_idr = true;
+        let mut h264_unsynced_tiles: usize = 0;
+        let mut last_h264_idr_ms: u64 = 0;
         let mut last_mode = u8_to_color_mode(mode_atomic.load(Ordering::Relaxed));
         let mut id = 0u64;
         let mut ambient_small_streak = 0u32;
@@ -1065,6 +1071,7 @@ async fn video(
              tile_encoder: &mut Tile444Encoder,
              pending_refine_at_ms: &mut [u64],
              has_pending_refine: &mut bool,
+             actively_draining_refine: &mut bool,
              cur_mode: ColorMode,
              now_ms: u64,
              has_captured_any: bool,
@@ -1074,6 +1081,7 @@ async fn video(
              rows: u32,
              id: &mut u64|
              -> Result<bool> {
+                *actively_draining_refine = false;
                 if !has_captured_any
                     || !*has_pending_refine
                     || !(cur_mode == ColorMode::BuildToLossless444 || cur_mode == ColorMode::Yuv444)
@@ -1098,6 +1106,7 @@ async fn video(
                 if chunk.is_empty() {
                     return Ok(true);
                 }
+                *actively_draining_refine = more;
                 if let Some((pkt, stats)) = tile_encoder.encode_batch_cached(
                     *id,
                     now_us(),
@@ -1145,8 +1154,10 @@ async fn video(
                 ambient_small_streak = 0;
             }
 
-            // 16ms 捕获节拍：既有 60fps 极速响应，也能在局部静止 120ms 时及时触发 4:4:4 锐化补帧
-            let captured = capture.capture_in_place(16)?;
+            // 常态 16ms 捕获节拍（60fps 极速响应）；当已有停稳 >= 120ms 的成熟瓦片正在分片排空时缩至 1ms，
+            // 使整屏 4:4:4 锐化在 ~10ms（单次 VSync）内一气呵成，避免肉眼可见自上而下分块刷新条带，同时保留 1ms 抢占响应！
+            let poll_ms = if actively_draining_refine { 1 } else { 16 };
+            let captured = capture.capture_in_place(poll_ms)?;
             if let VideoOutput::Secondary(shared) = &output {
                 let area = capture.input_area();
                 if area != last_area {
@@ -1172,8 +1183,11 @@ async fn video(
                 rows = height.div_ceil(DEFAULT_TILE_SIZE).max(1);
                 pending_refine_at_ms = vec![0u64; (cols * rows) as usize];
                 has_pending_refine = false;
+                actively_draining_refine = false;
                 has_captured_any = false;
                 need_h264_idr = true;
+                h264_unsynced_tiles = 0;
+                last_h264_idr_ms = 0;
                 ambient_small_streak = 0;
                 tile_encoder.reset();
                 if let VideoOutput::Primary {
@@ -1208,6 +1222,7 @@ async fn video(
 
             match captured {
                 Some((timestamp_us, dirty_rects)) => {
+                    actively_draining_refine = false;
                     has_captured_any = true;
                     let bgra = capture.latest_bgra();
                     if bgra.len() != (width as usize) * (height as usize) * 4 {
@@ -1231,6 +1246,7 @@ async fn video(
                             &mut tile_encoder,
                             &mut pending_refine_at_ms,
                             &mut has_pending_refine,
+                            &mut actively_draining_refine,
                             cur_mode,
                             tick_ms,
                             has_captured_any,
@@ -1261,6 +1277,7 @@ async fn video(
                                     &mut tile_encoder,
                                     &mut pending_refine_at_ms,
                                     &mut has_pending_refine,
+                                    &mut actively_draining_refine,
                                     cur_mode,
                                     tick_ms,
                                     has_captured_any,
@@ -1306,6 +1323,7 @@ async fn video(
 
                         if direct_batch_444 {
                             consecutive_h264_frames = 0;
+                            h264_unsynced_tiles = h264_unsynced_tiles.saturating_add(changed.len());
                             if let Some((pkt, _stats)) = tile_encoder.encode_batch_cached(
                                 id,
                                 timestamp_us,
@@ -1335,6 +1353,7 @@ async fn video(
                                 &mut tile_encoder,
                                 &mut pending_refine_at_ms,
                                 &mut has_pending_refine,
+                                &mut actively_draining_refine,
                                 cur_mode,
                                 tick_ms,
                                 has_captured_any,
@@ -1350,12 +1369,23 @@ async fn video(
                         }
 
                         // 4. 动态大变化 / 首帧 / 滚动 / 拖窗 / 视频：走长 GOP 高质量硬件 H.264 60 FPS！
+                        // 若此前通过 4:4:4 直通路径累计改写了 >= 1/3 屏幕（如缓存命中切页），而硬件 H.264 参考帧仍停留在旧窗口，
+                        // 主动请求一次 IDR 重建干净参考帧，避免跨窗口强编 P 帧残差造成宏块劣化。
+                        let total_tiles = (cols as usize) * (rows as usize);
+                        let resync_idr = h264_unsynced_tiles * 3 >= total_tiles
+                            && (last_h264_idr_ms == 0
+                                || tick_ms.saturating_sub(last_h264_idr_ms) >= 400);
+                        let want_idr = need_h264_idr || resync_idr;
                         let enc = hw_encoder.as_mut().unwrap();
-                        match enc.encode_bgra(bgra, width, height, timestamp_us, need_h264_idr) {
+                        match enc.encode_bgra(bgra, width, height, timestamp_us, want_idr) {
                             Ok(Some(h264)) => {
                                 let was_full = force_full;
                                 need_h264_idr = false;
-                                // 将精确 32×32 像素差异瓦片做零静态吞并合并，确保周围未动文字永远保持 4:4:4！
+                                h264_unsynced_tiles = 0;
+                                if h264.is_keyframe {
+                                    last_h264_idr_ms = tick_ms;
+                                }
+                                // 合并运动脏区并闭合滚动行间细小空白孔洞；大范围变化自动切整屏统一 NV12 层，杜绝 32×32 方框拼图！
                                 let dirty_hints = if was_full {
                                     Vec::new()
                                 } else {
@@ -1423,14 +1453,19 @@ async fn video(
                                 id += 1;
                                 consecutive_h264_frames = consecutive_h264_frames.saturating_add(1);
 
-                                // 非左键拖窗态下，即使角落有局部视频/动画在跑 H.264，其他已停稳 >= 120ms 的静止区依然立刻恢复 4:4:4；
-                                // 正在按住左键拖拽大窗口（如 Antigravity/VS Code）时全力让路 60 FPS 硬编，松手 120ms 后瞬间无损锐化！
-                                if !was_full && !dirty_hints.is_empty() && !is_dragging {
+                                // 仅当角落有局部小范围视频/动画（<= 480 瓦片）且未按住左键拖窗时，才顺带补发其他静止区 4:4:4；
+                                // 在滚屏、切屏、Mission Control 等大范围动态期间严禁中途穿插 1400 块 32×32 无损瓦片，待停稳 120ms 后一次性平滑锐化！
+                                if !was_full
+                                    && !dirty_hints.is_empty()
+                                    && !is_dragging
+                                    && changed.len() <= H264_LOCAL_MOTION_REFINE_MAX_TILES
+                                {
                                     if !try_emit_refine_chunk(
                                         capture.as_ref(),
                                         &mut tile_encoder,
                                         &mut pending_refine_at_ms,
                                         &mut has_pending_refine,
+                                        &mut actively_draining_refine,
                                         cur_mode,
                                         tick_ms,
                                         has_captured_any,
@@ -1496,6 +1531,8 @@ async fn video(
                                 );
                             }
                             need_h264_idr = false;
+                            h264_unsynced_tiles =
+                                h264_unsynced_tiles.saturating_add(changed.len());
                             if tx.blocking_send(pkt).is_err() {
                                 break;
                             }
@@ -1511,6 +1548,7 @@ async fn video(
                         &mut tile_encoder,
                         &mut pending_refine_at_ms,
                         &mut has_pending_refine,
+                        &mut actively_draining_refine,
                         cur_mode,
                         tick_ms,
                         has_captured_any,
