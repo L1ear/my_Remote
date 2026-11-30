@@ -398,6 +398,7 @@ pub struct VtH264Encoder {
     enc_h: u32,
     nv12_scratch: Vec<u8>,
     frame_index: u64,
+    pts_offset_us: u64,
 }
 
 unsafe impl Send for VtH264Encoder {}
@@ -428,55 +429,22 @@ impl VtH264Encoder {
                 CFDictionarySetValue(src_attrs, kCVPixelBufferPixelFormatTypeKey, pix_num);
             }
 
-            // 优先在创建会话时启用 Apple Silicon 专用低延迟硬件码控规范（EnableLowLatencyRateControl），
-            // 若旧款机型不支持则平滑回退到默认硬件会话创建。
-            let enc_spec = CFDictionaryCreateMutable(
-                ptr::null(),
-                1,
-                ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
-                ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
-            );
-            let ll_rc_key = CFStringCreateWithCString(
-                ptr::null(),
-                c"EnableLowLatencyRateControl".as_ptr(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            if !enc_spec.is_null() && !ll_rc_key.is_null() {
-                CFDictionarySetValue(enc_spec, ll_rc_key, kCFBooleanTrue);
-            }
-            let mut status = VTCompressionSessionCreate(
+            // 注意：切勿开启 EnableLowLatencyRateControl —— 该 WebRTC 激进单帧漏桶模式在与
+            // MaxAllowedFrameQP=30（禁止高分屏退化为马赛克）同时启用时，遇到 3.4K 切页/连滚会因漏桶满且无法升 QP
+            // 而直接触发 kVTEncodeInfo_FrameDropped 丢弃 P 帧！零缓冲低延迟由 AllowFrameReordering=false
+            // + CompleteFrames(invalid) + SPS VUI max_num_reorder_frames=0 精确保障。
+            let status = VTCompressionSessionCreate(
                 ptr::null(),
                 enc_w as i32,
                 enc_h as i32,
                 K_CM_VIDEO_CODEC_H264,
-                enc_spec as CFDictionaryRef,
+                ptr::null(),
                 src_attrs as CFDictionaryRef,
                 ptr::null(),
                 vt_encode_callback,
                 slot_ptr,
                 &mut session,
             );
-            if status != 0 || session.is_null() {
-                session = ptr::null_mut();
-                status = VTCompressionSessionCreate(
-                    ptr::null(),
-                    enc_w as i32,
-                    enc_h as i32,
-                    K_CM_VIDEO_CODEC_H264,
-                    ptr::null(),
-                    src_attrs as CFDictionaryRef,
-                    ptr::null(),
-                    vt_encode_callback,
-                    slot_ptr,
-                    &mut session,
-                );
-            }
-            if !ll_rc_key.is_null() {
-                CFRelease(ll_rc_key);
-            }
-            if !enc_spec.is_null() {
-                CFRelease(enc_spec as CFTypeRef);
-            }
             if !pix_num.is_null() {
                 CFRelease(pix_num);
             }
@@ -494,25 +462,6 @@ impl VtH264Encoder {
                 kVTCompressionPropertyKey_AllowFrameReordering,
                 kCFBooleanFalse,
             );
-            // 强制锁死内部最大在途帧数为 1（Apple 文档规定 >= 1，1 代表 0 预读缓冲、1 进 1 出），彻底禁止编码器内部囤帧
-            let delay_key = CFStringCreateWithCString(
-                ptr::null(),
-                c"MaxFrameDelayCount".as_ptr(),
-                K_CF_STRING_ENCODING_UTF8,
-            );
-            if !delay_key.is_null() {
-                let one_delay: i32 = 1;
-                let one_num = CFNumberCreate(
-                    ptr::null(),
-                    K_CF_NUMBER_SINT32_TYPE,
-                    (&one_delay as *const i32).cast(),
-                );
-                if !one_num.is_null() {
-                    let _ = VTSessionSetProperty(session, delay_key, one_num);
-                    CFRelease(one_num);
-                }
-                CFRelease(delay_key);
-            }
             if VTSessionSetProperty(
                 session,
                 kVTCompressionPropertyKey_ProfileLevel,
@@ -548,7 +497,8 @@ impl VtH264Encoder {
 
             // 桌面大面积切换 / Mission Control 缩放码控调优：
             // 1) AverageBitRate 给足高分屏动态码率预算（3.4K/4K 为 36 Mbps），静止时本就不调用硬编（0 bps）；
-            // 2) DataRateLimits 放宽为 0.5s 滑动窗口 2.0× 突发上限（Float64 秒），避免 IDR 或整屏切页耗尽短窗额度后把后续 P 帧压碎；
+            // 2) DataRateLimits 采用 Apple 官方推荐的 1.5s 宽滑动窗口（约 2.67× 突发峰值上限，Float64 秒），
+            //    彻底杜绝 0.5s 短窗配 MaxAllowedFrameQP=30 时因漏桶瞬时见顶触发 kVTEncodeInfo_FrameDropped 丢 P 帧；
             // 3) 动态设置 MaxAllowedFrameQP=30（macOS 12+ 原生支持，兼容 11.0 部署目标），严禁任何帧退化为 QP 42+ 的 16×16 马赛克方框。
             let br = cfg.bitrate_bps as i32;
             let br_num = CFNumberCreate(
@@ -564,8 +514,9 @@ impl VtH264Encoder {
                 );
                 CFRelease(br_num);
             }
-            let peak_bytes_in_win = (cfg.bitrate_bps / 8).max(512 * 1024) as i32;
-            let win_sec: f64 = 0.5;
+            let peak_bytes_in_win = ((cfg.bitrate_bps as u64 / 8) * 4)
+                .clamp(1024 * 1024, 64 * 1024 * 1024) as i32;
+            let win_sec: f64 = 1.5;
             let n_bytes = CFNumberCreate(
                 ptr::null(),
                 K_CF_NUMBER_SINT32_TYPE,
@@ -663,6 +614,7 @@ impl VtH264Encoder {
             enc_h,
             nv12_scratch: Vec::new(),
             frame_index: 0,
+            pts_offset_us: 0,
         })
     }
 }
@@ -771,23 +723,45 @@ impl VideoEncoder for VtH264Encoder {
             };
 
             *self.slot.last_packet.lock().unwrap() = None;
-            let pts = CMTime::from_us(timestamp_us);
-            let status = VTCompressionSessionEncodeFrame(
+            let pts_us = timestamp_us
+                .saturating_add(self.pts_offset_us)
+                .max(self.frame_index.saturating_sub(1) * 1_000);
+            let mut status = VTCompressionSessionEncodeFrame(
                 self.session,
                 pb,
-                pts,
+                CMTime::from_us(pts_us),
                 CMTime::invalid(),
                 props as CFDictionaryRef,
                 ptr::null_mut(),
                 ptr::null_mut(),
             );
+            if status == 0 {
+                // 传入 CMTime::invalid() 强制同步排空全部在途帧，确保暂停前绝无尾帧残留于编码器内部
+                let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::invalid());
+            }
+            // 兜底防丢帧：若极端全屏噪声突发触发 VideoToolbox 内部 VBV 主动丢帧 (kVTEncodeInfo_FrameDropped)，
+            // 推进内部虚拟码控时钟排空漏桶后立即重编一次，严禁在 VFR 远控模式下静默吞掉画面变更帧。
+            if status == 0 && self.slot.last_packet.lock().unwrap().is_none() {
+                self.pts_offset_us = self.pts_offset_us.saturating_add(1_500_000);
+                let retry_pts = CMTime::from_us(timestamp_us.saturating_add(self.pts_offset_us));
+                status = VTCompressionSessionEncodeFrame(
+                    self.session,
+                    pb,
+                    retry_pts,
+                    CMTime::invalid(),
+                    props as CFDictionaryRef,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+                if status == 0 {
+                    let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::invalid());
+                }
+            }
             if !props.is_null() {
                 CFRelease(props as CFTypeRef);
             }
             CVPixelBufferRelease(pb);
             ensure!(status == 0, "VTCompressionSessionEncodeFrame 失败 ({status})");
-            // 传入 CMTime::invalid() 强制同步排空全部在途帧，确保暂停前绝无尾帧残留于编码器内部
-            let _ = VTCompressionSessionCompleteFrames(self.session, CMTime::invalid());
         }
 
         if let Some(annex_b) = self.slot.last_packet.lock().unwrap().take() {
