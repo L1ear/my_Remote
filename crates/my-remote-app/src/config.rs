@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 pub const NEED_PASSWORD_MARKER: &str = "NEED_PASSWORD";
 
+static ACTIVE_HOST_CONFIG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScaleMode {
     /// 自适应等比缩放（默认，完整显示远端画面，保留比例）
@@ -82,6 +84,12 @@ pub struct AppConfig {
     /// 点击窗口右上角关闭按钮时最小化隐藏到系统托盘（默认 true，保持后台待机常驻）
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// 被控时默认开启「隐私屏保」（远控建立后隐藏本机所有物理屏幕画面并拦截现场误触，默认 false）
+    #[serde(default)]
+    pub privacy_mode_default: bool,
+    /// 远控会话结束（含主动断开、主控崩溃或网络超时）后自动锁定本机系统桌面（默认 false）
+    #[serde(default)]
+    pub auto_lock_on_disconnect: bool,
 }
 
 impl Default for AppConfig {
@@ -102,6 +110,8 @@ impl Default for AppConfig {
             update_repo: String::new(),
             update_mirror_prefix: String::new(),
             close_to_tray: true,
+            privacy_mode_default: false,
+            auto_lock_on_disconnect: false,
         }
     }
 }
@@ -196,6 +206,18 @@ impl AppConfig {
 
     pub fn load() -> Self {
         Self::load_from(&Self::config_path())
+    }
+
+    /// 供被控端新会话动态读取最新隐私与锁屏默认策略（服务助手进程优先读取共享服务配置，支持免重启热生效）
+    pub fn load_effective_for_host() -> Self {
+        if let Some(p) = ACTIVE_HOST_CONFIG_PATH.get() {
+            return Self::load_from(p);
+        }
+        Self::load()
+    }
+
+    pub fn set_active_host_config_path(path: PathBuf) {
+        let _ = ACTIVE_HOST_CONFIG_PATH.set(path);
     }
 
     pub fn save(&self) -> Result<()> {

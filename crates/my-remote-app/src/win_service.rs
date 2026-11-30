@@ -1723,6 +1723,7 @@ mod imp {
         let _ = my_remote_media::win_desktop::sync_thread_to_input_desktop();
 
         let cfg = AppConfig::load_from(&config_path);
+        AppConfig::set_active_host_config_path(config_path.clone());
         anyhow::ensure!(
             cfg.has_network_credentials(),
             "服务配置文件缺少网络名称或密钥: {}",

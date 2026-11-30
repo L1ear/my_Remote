@@ -141,6 +141,8 @@ pub struct ConnectedSessionInfo {
     pub link_mode: LinkMode,
     /// 远端主显示器实时分辨率列表与系统 DPI 缩放状态（由被控端控制流推送）
     pub display_state: Option<RemoteDisplayState>,
+    /// 远端会话隐私屏保与断开自动锁屏实时状态（由被控端控制流推送）
+    pub privacy_state: Option<RemotePrivacyState>,
     /// 远端实时鼠标光标形态（标准矢量光标 / 自定义 RGBA 位图 / 隐藏）
     pub remote_cursor: ResolvedCursor,
     /// 独立 QUIC Stream 3 上的图片/文件剪贴板分块传输实时进度（用于 HUD 轻量进度条）
@@ -241,6 +243,13 @@ pub enum EngineCommand {
     RestoreRemoteDisplay,
     /// 发送 Windows 原生 Ctrl+Alt+Del 安全注意序列 (SAS，用于锁屏/登录页解锁)
     SendSecureAttentionSequence,
+    /// 实时切换本次远控会话的隐私屏保遮挡或断开自动锁屏开关
+    SetRemotePrivacyConfig {
+        privacy_curtain: Option<bool>,
+        auto_lock_on_disconnect: Option<bool>,
+    },
+    /// 立即锁定远端主机屏幕并断开本次远控会话
+    LockAndDisconnectRemote,
     /// 安装（或修复）并启动跨平台系统守护服务（Windows SCM / macOS LaunchDaemon / Linux systemd）
     InstallWindowsService,
     /// 停止并卸载跨平台系统守护服务
@@ -1405,6 +1414,7 @@ async fn run_viewer_session_task(
             mbps: 0.0,
             link_mode: initial_mode,
             display_state: None,
+            privacy_state: None,
             remote_cursor: ResolvedCursor::default(),
             clipboard_transfer: None,
         });
@@ -1437,6 +1447,17 @@ async fn run_viewer_session_task(
                         let mut st = ctrl_rx_state.lock().unwrap();
                         if let SessionStatus::Connected(info) = &mut st.session_status {
                             info.display_state = Some(ds);
+                        } else {
+                            break;
+                        }
+                    }
+                    (ctrl_rx_wake)(GuiWake::StateChanged);
+                }
+                Ok(ControlMsg::PrivacyState(ps)) => {
+                    {
+                        let mut st = ctrl_rx_state.lock().unwrap();
+                        if let SessionStatus::Connected(info) = &mut st.session_status {
+                            info.privacy_state = Some(ps);
                         } else {
                             break;
                         }
@@ -2085,6 +2106,28 @@ async fn engine_loop(
                                 .try_send(ControlMsg::SendSecureAttentionSequence);
                         }
                     }
+                    EngineCommand::SetRemotePrivacyConfig {
+                        privacy_curtain,
+                        auto_lock_on_disconnect,
+                    } => {
+                        if let Some(sess) = &rt.active_session {
+                            let _ = sess.ctrl_tx.try_send(ControlMsg::SetPrivacyConfig {
+                                privacy_curtain,
+                                auto_lock_on_disconnect,
+                            });
+                        }
+                    }
+                    EngineCommand::LockAndDisconnectRemote => {
+                        if let Some(sess) = &rt.active_session {
+                            let _ = sess.ctrl_tx.try_send(ControlMsg::EndSessionAndLockNow);
+                            let cmd_tx_c = cmd_tx.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(320)).await;
+                                let _ = cmd_tx_c.send(EngineCommand::CancelOrDisconnect);
+                            });
+                            rt.set_toast("已通知远端锁定系统屏幕并结束远控", false);
+                        }
+                    }
                     EngineCommand::InstallWindowsService => {
                         // 先释放本进程可能占用的被控监听端口；安装器会按平台安全提权（UAC / osascript / pkexec），
                         // 仅短暂提权 CLI 助手，GUI 始终以普通用户运行。
@@ -2435,6 +2478,7 @@ mod tests {
             mbps: 8.0,
             link_mode: LinkMode::P2pDirect,
             display_state: None,
+            privacy_state: None,
             remote_cursor: ResolvedCursor::Standard(my_remote_proto::StandardCursor::Default),
             clipboard_transfer: None,
         });

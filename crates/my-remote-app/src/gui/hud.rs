@@ -48,10 +48,12 @@ pub fn render_remote_hud(
     let hud_id = Id::new("remote_floating_hud");
     let popover_id = Id::new("remote_hud_stats_popover");
     let display_pop_id = Id::new("remote_hud_display_popover");
+    let privacy_pop_id = Id::new("remote_hud_privacy_popover");
 
     let last_hud_rect: Option<Rect> = ctx.data(|d| d.get_temp(hud_id.with("rect")));
     let last_pop_rect: Option<Rect> = ctx.data(|d| d.get_temp(popover_id.with("rect")));
     let last_disp_rect: Option<Rect> = ctx.data(|d| d.get_temp(display_pop_id.with("rect")));
+    let last_priv_rect: Option<Rect> = ctx.data(|d| d.get_temp(privacy_pop_id.with("rect")));
     let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
 
     let near_hud = pointer_pos
@@ -68,14 +70,21 @@ pub fn render_remote_hud(
             .zip(last_disp_rect)
             .map(|(pt, r)| r.expand(10.0).contains(pt))
             .unwrap_or(false);
+    let near_priv = ui_state.hud.show_privacy
+        && pointer_pos
+            .zip(last_priv_rect)
+            .map(|(pt, r)| r.expand(10.0).contains(pt))
+            .unwrap_or(false);
 
     let target_opacity = if ui_state.hud.pinned
         || ui_state.hud.show_stats
         || ui_state.hud.show_display
+        || ui_state.hud.show_privacy
         || ui_state.hud.dragging
         || near_hud
         || near_pop
         || near_disp
+        || near_priv
     {
         1.0
     } else if ui_state.hud.expanded {
@@ -167,6 +176,7 @@ pub fn render_remote_hud(
                         ui_state.hud.show_stats = !ui_state.hud.show_stats;
                         if ui_state.hud.show_stats {
                             ui_state.hud.show_display = false;
+                            ui_state.hud.show_privacy = false;
                         }
                     }
                     widgets::tip(stats_btn, "查看实时延迟曲线与串流监控", None);
@@ -220,6 +230,7 @@ pub fn render_remote_hud(
                         ui_state.hud.show_display = !ui_state.hud.show_display;
                         if ui_state.hud.show_display {
                             ui_state.hud.show_stats = false;
+                            ui_state.hud.show_privacy = false;
                         }
                     }
                     widgets::tip(
@@ -294,8 +305,39 @@ pub fn render_remote_hud(
                     }
                     widgets::tip(r_rel, "释放远端所有可能卡住的按键与修饰键", None);
 
-                    // 6. 发送 Windows 原生 Ctrl+Alt+Del（匹配 `[🔑 CAD]`）
+                    // 6. 发送 Windows 原生 Ctrl+Alt+Del（匹配 `[🔑 CAD]`）及远端隐私屏保与自动锁屏（`[👁 隐私]`）
                     if info.host_os == PlatformOs::Windows && !info.view_only {
+                        let priv_curtain_on = info
+                            .privacy_state
+                            .as_ref()
+                            .is_some_and(|p| p.privacy_curtain_enabled);
+                        let auto_lock_on = info
+                            .privacy_state
+                            .as_ref()
+                            .is_some_and(|p| p.auto_lock_on_disconnect);
+                        let (priv_ic, priv_lbl, priv_bg, priv_col) = if priv_curtain_on {
+                            (Icon::EyeOff, "隐私中", true, Some(GREEN()))
+                        } else if ui_state.hud.show_privacy {
+                            (Icon::ShieldCheck, "隐私", true, Some(ACCENT_TEXT()))
+                        } else if auto_lock_on {
+                            (Icon::Lock, "隐私", false, Some(CYAN()))
+                        } else {
+                            (Icon::Shield, "隐私", false, None)
+                        };
+                        let r_priv = hud_chip_btn(ui, priv_ic, Some(priv_lbl), priv_bg, priv_col);
+                        if r_priv.clicked() {
+                            ui_state.hud.show_privacy = !ui_state.hud.show_privacy;
+                            if ui_state.hud.show_privacy {
+                                ui_state.hud.show_stats = false;
+                                ui_state.hud.show_display = false;
+                            }
+                        }
+                        widgets::tip(
+                            r_priv,
+                            "远端隐私屏保（隐藏被控物理屏幕）与断开自动锁屏",
+                            None,
+                        );
+
                         let r_cad = hud_chip_btn(ui, Icon::Key, Some("CAD"), false, None);
                         if r_cad.clicked() {
                             engine.send(EngineCommand::SendSecureAttentionSequence);
@@ -390,6 +432,7 @@ pub fn render_remote_hud(
                         ui_state.hud.expanded = false;
                         ui_state.hud.show_stats = false;
                         ui_state.hud.show_display = false;
+                        ui_state.hud.show_privacy = false;
                     }
                     widgets::tip(r_min, "收起为极简状态胶囊", None);
 
@@ -458,9 +501,23 @@ pub fn render_remote_hud(
         );
     }
 
+    if ui_state.hud.expanded && ui_state.hud.show_privacy {
+        render_privacy_popover(
+            ctx,
+            privacy_pop_id,
+            work_screen,
+            hud_rect,
+            info,
+            ui_state,
+            engine,
+        );
+    }
+
     if let Some(prog) = &info.clipboard_transfer {
-        let popover_open =
-            ui_state.hud.expanded && (ui_state.hud.show_stats || ui_state.hud.show_display);
+        let popover_open = ui_state.hud.expanded
+            && (ui_state.hud.show_stats
+                || ui_state.hud.show_display
+                || ui_state.hud.show_privacy);
         render_clipboard_progress_pill(ctx, work_screen, hud_rect, prog, popover_open, ppp);
     }
 
@@ -1468,6 +1525,187 @@ fn render_display_popover(
                     font(10.5),
                     TEXT_3(),
                 );
+            });
+
+            pop_rect = prep.end(ui).rect;
+        });
+
+    ctx.data_mut(|d| d.insert_temp(popover_id.with("rect"), pop_rect));
+}
+
+fn render_privacy_popover(
+    ctx: &egui::Context,
+    popover_id: Id,
+    screen: Rect,
+    hud_rect: Rect,
+    info: &ConnectedSessionInfo,
+    ui_state: &mut UiLocalState,
+    engine: &EngineHandle,
+) {
+    let pop_w = 368.0;
+    let est_h = ctx
+        .data(|d| d.get_temp::<Rect>(popover_id.with("rect")))
+        .map(|r| r.height())
+        .unwrap_or(280.0);
+    let place_above = hud_rect.bottom() + 8.0 + est_h > screen.bottom() - 8.0
+        && hud_rect.top() - 8.0 - est_h >= screen.top() + 6.0;
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let ideal_x = hud_rect.center().x - pop_w * 0.5;
+    let px = snap_px(
+        ideal_x.clamp(
+            screen.left() + 8.0,
+            (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+        ),
+        ppp,
+    );
+    let py = snap_px(
+        if place_above {
+            (hud_rect.top() - est_h - 8.0).max(screen.top() + 6.0)
+        } else {
+            hud_rect.bottom() + 8.0
+        },
+        ppp,
+    );
+
+    let mut pop_rect = Rect::from_min_size(pos2(px, py), vec2(pop_w, est_h));
+
+    egui::Area::new(popover_id)
+        .order(Order::Foreground)
+        .fixed_pos(pos2(px, py))
+        .show(ctx, |ui| {
+            let mut prep = Frame::none()
+                .fill(SURFACE())
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG()))
+                .rounding(Rounding::same(14.0))
+                .shadow(modal_shadow())
+                .inner_margin(Margin::same(14.0))
+                .begin(ui);
+
+            prep.content_ui.set_width(pop_w - 28.0);
+            prep.content_ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+
+                let (badge_txt, badge_col) = match &info.privacy_state {
+                    Some(ps) if ps.privacy_curtain_active => ("物理屏已遮挡", GREEN()),
+                    Some(ps) if ps.privacy_curtain_enabled => ("遮罩待命", AMBER()),
+                    Some(ps) if ps.auto_lock_on_disconnect => ("断连自动锁屏", CYAN()),
+                    _ => ("标准共享", TEXT_3()),
+                };
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_button(ui, Icon::Close, 22.0, TEXT_3(), false).clicked() {
+                            ui_state.hud.show_privacy = false;
+                        }
+                        widgets::badge(ui, Lead::Dot, badge_txt, badge_col);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            widgets::icon_at(ui, Icon::ShieldCheck, 14.0, ACCENT_TEXT());
+                            widgets::text(ui, "远端隐私与安全", bold(13.0), TEXT());
+                        });
+                    });
+                });
+
+                widgets::divider(ui, 1.0);
+
+                if let Some(ps) = &info.privacy_state {
+                    let mut curtain_flag = ps.privacy_curtain_enabled;
+                    let curtain_sub = if ps.supports_privacy_curtain {
+                        "隐藏被控端所有显示器并拦截现场误触（现场 Ctrl+Alt+End 可退）"
+                    } else {
+                        "被控端需 Windows 10 2004+ 且开启 DWM 才能使用无黑屏遮罩"
+                    };
+                    if widgets::toggle_row(
+                        ui,
+                        Icon::EyeOff,
+                        "隐私屏保（防现场窥屏与误触）",
+                        Some(curtain_sub),
+                        &mut curtain_flag,
+                    )
+                    .changed()
+                    {
+                        engine.send(EngineCommand::SetRemotePrivacyConfig {
+                            privacy_curtain: Some(curtain_flag),
+                            auto_lock_on_disconnect: None,
+                        });
+                    }
+
+                    let mut lock_flag = ps.auto_lock_on_disconnect;
+                    if widgets::toggle_row(
+                        ui,
+                        Icon::Lock,
+                        "断开连接后自动锁定远端屏幕",
+                        Some("主动断开、关闭窗口或异常掉线时自动进入 Windows 锁屏"),
+                        &mut lock_flag,
+                    )
+                    .changed()
+                    {
+                        engine.send(EngineCommand::SetRemotePrivacyConfig {
+                            privacy_curtain: None,
+                            auto_lock_on_disconnect: Some(lock_flag),
+                        });
+                    }
+
+                    if let Some(notice) = &ps.last_notice {
+                        let col = if ps.privacy_curtain_active {
+                            CYAN()
+                        } else {
+                            AMBER()
+                        };
+                        Frame::none()
+                            .fill(INSET())
+                            .stroke(Stroke::new(1.0_f32, alpha(col, 75)))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(9.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                widgets::para(ui, notice, font(11.0), col);
+                            });
+                    }
+
+                    if ps.supports_auto_lock {
+                        widgets::divider(ui, 1.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if Btn::danger_solid("立即锁屏并断开")
+                                    .icon(Icon::Lock)
+                                    .height(30.0)
+                                    .size(12.0)
+                                    .show(ui)
+                                    .on_hover_text("立即锁定远端 Windows 屏幕并结束本次远控")
+                                    .clicked()
+                                {
+                                    ui_state.hud.show_privacy = false;
+                                    ui_state.request_exit_fullscreen = true;
+                                    engine.send(EngineCommand::LockAndDisconnectRemote);
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    widgets::text(
+                                        ui,
+                                        "离开座位一键收尾",
+                                        font(11.5),
+                                        TEXT_3(),
+                                    );
+                                });
+                            });
+                        });
+                    }
+                } else {
+                    Frame::none()
+                        .fill(INSET())
+                        .stroke(Stroke::new(1.0_f32, BORDER()))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            widgets::para(
+                                ui,
+                                "正在同步远端隐私与锁屏能力...",
+                                font(11.5),
+                                TEXT_3(),
+                            );
+                        });
+                }
             });
 
             pop_rect = prep.end(ui).rect;

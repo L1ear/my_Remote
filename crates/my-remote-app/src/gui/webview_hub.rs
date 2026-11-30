@@ -193,9 +193,16 @@ impl WebViewHub {
 
     pub fn sync_window_metrics(&self, window: &Window) {
         self.sync_bounds(window);
+        self.sync_scale_hint(window.scale_factor());
+    }
+
+    /// 按指定显示器缩放因子幂等更新 WebView2 `RasterizationScale`（跨屏拖拽瞬间即时生效）
+    pub fn sync_scale_hint(&self, monitor_scale: f64) {
+        #[cfg(not(windows))]
+        let _ = monitor_scale;
         #[cfg(windows)]
         if let Some(dpi) = &self.windows_dpi {
-            if let Err(error) = dpi.sync_scale(window.scale_factor()) {
+            if let Err(error) = dpi.sync_scale(monitor_scale) {
                 tracing::warn!(%error, "同步 WebView2 DPI 缩放失败");
             }
         }
@@ -220,18 +227,21 @@ impl WebViewHub {
 #[cfg(windows)]
 mod windows_dpi {
     use super::{GuiWake, Result};
+    use std::cell::Cell;
     use std::sync::Arc;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Controller3, COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS,
     };
-    use windows::{core::IInspectable, Foundation::TypedEventHandler, UI::ViewManagement::UISettings};
+    use windows::{
+        core::IInspectable, Foundation::TypedEventHandler, UI::ViewManagement::UISettings,
+    };
     use windows_core::Interface;
     use wry::WebViewExtWindows;
 
     pub(super) struct WebViewDpi {
         controller: ICoreWebView2Controller3,
-        settings: UISettings,
-        text_scale_token: i64,
+        settings: Option<(UISettings, i64)>,
+        last_rasterization_scale: Cell<f64>,
     }
 
     impl WebViewDpi {
@@ -241,21 +251,25 @@ mod windows_dpi {
             wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
         ) -> Result<Self> {
             let controller: ICoreWebView2Controller3 = webview.controller().cast()?;
-            let settings = UISettings::new()?;
-            let on_text_scale_changed =
-                TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
-                    // Access the WebView2 controller on the GUI thread.
-                    wake(GuiWake::SyncHubDpi);
-                    Ok(())
-                });
-            let text_scale_token = settings.TextScaleFactorChanged(&on_text_scale_changed)?;
+            // UISettings 用于叠加系统无障碍「文本大小」倍率；若精简系统不支持 WinRT UISettings，仍保留多屏 DPI 接管能力
+            let settings = UISettings::new().ok().and_then(|s| {
+                let on_changed =
+                    TypedEventHandler::<UISettings, IInspectable>::new(move |_, _| {
+                        wake(GuiWake::SyncHubDpi);
+                        Ok(())
+                    });
+                s.TextScaleFactorChanged(&on_changed)
+                    .ok()
+                    .map(|tok| (s, tok))
+            });
             let dpi = Self {
                 controller,
                 settings,
-                text_scale_token,
+                last_rasterization_scale: Cell::new(0.0),
             };
             unsafe {
-                dpi.controller.SetBoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS)?;
+                dpi.controller
+                    .SetBoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS)?;
                 dpi.controller.SetShouldDetectMonitorScaleChanges(false)?;
             }
             if let Err(error) = dpi.sync_scale(monitor_scale) {
@@ -266,9 +280,22 @@ mod windows_dpi {
         }
 
         pub(super) fn sync_scale(&self, monitor_scale: f64) -> Result<()> {
-            let text_scale = self.settings.TextScaleFactor()?;
-            let rasterization_scale = monitor_scale * text_scale;
+            if !monitor_scale.is_finite() || monitor_scale <= 0.0 {
+                return Ok(());
+            }
+            let text_scale = self
+                .settings
+                .as_ref()
+                .and_then(|(s, _)| s.TextScaleFactor().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0)
+                .clamp(0.5, 4.0);
+            let rasterization_scale = (monitor_scale * text_scale).clamp(0.25, 8.0);
+            if (rasterization_scale - self.last_rasterization_scale.get()).abs() < 1e-4 {
+                return Ok(());
+            }
             unsafe { self.controller.SetRasterizationScale(rasterization_scale)? };
+            self.last_rasterization_scale.set(rasterization_scale);
             tracing::debug!(
                 monitor_scale,
                 text_scale,
@@ -281,7 +308,9 @@ mod windows_dpi {
 
     impl Drop for WebViewDpi {
         fn drop(&mut self) {
-            let _ = self.settings.RemoveTextScaleFactorChanged(self.text_scale_token);
+            if let Some((settings, token)) = &self.settings {
+                let _ = settings.RemoveTextScaleFactorChanged(*token);
+            }
         }
     }
 }

@@ -17,6 +17,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
 const DESKTOP_INTERACTIVE_ACCESS: u32 = 0x01FF;
+/// 远控注入输入专属签名（`"LUCI"`），供被控端隐私屏保低级钩子精确放行远程输入并拦截本地物理误触
+pub const LUCIDESK_INJECTED_EXTRA_INFO: usize = 0x4C55_4349;
 
 fn desktop_name(hdesk: HDESK) -> Option<String> {
     if hdesk.is_invalid() {
@@ -301,6 +303,7 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> Result<()> {
         dx,
         dy,
         mouseData: data,
+        dwExtraInfo: LUCIDESK_INJECTED_EXTRA_INFO,
         ..Default::default()
     };
     send(INPUT {
@@ -311,7 +314,10 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> Result<()> {
 
 fn keyboard(key: LogicalKey) -> Result<KEYBDINPUT> {
     use LogicalKey::*;
-    let mut ki = KEYBDINPUT::default();
+    let mut ki = KEYBDINPUT {
+        dwExtraInfo: LUCIDESK_INJECTED_EXTRA_INFO,
+        ..Default::default()
+    };
     if let Raw(scan) = key {
         if scan == 0x0045 {
             ki.wVk = VK_PAUSE;

@@ -129,7 +129,7 @@ impl GdiFallbackCapturer {
         }
     }
 
-    fn capture_into(&mut self, dst: &mut Vec<u8>) -> Result<bool> {
+    fn capture_into(&mut self, dst: &mut Vec<u8>, include_layered: bool) -> Result<bool> {
         let (cur_w, cur_h) = Self::query_screen_dims();
         if cur_w >= 64
             && cur_h >= 64
@@ -144,6 +144,13 @@ impl GdiFallbackCapturer {
             if screen_dc.is_invalid() {
                 return Ok(false);
             }
+            // 普通桌面下仅用 SRCCOPY（不带 CAPTUREBLT），配合 WS_EX_LAYERED + WDA_EXCLUDEFROMCAPTURE
+            // 确保即使回退至 GDI 采集也绝不录进本地隐私屏保遮罩窗；Winlogon 安全桌面保留 CAPTUREBLT。
+            let rop = if include_layered {
+                SRCCOPY | CAPTUREBLT
+            } else {
+                SRCCOPY
+            };
             let blt_res = BitBlt(
                 self.mem_dc,
                 0,
@@ -153,7 +160,7 @@ impl GdiFallbackCapturer {
                 Some(screen_dc),
                 0,
                 0,
-                SRCCOPY | CAPTUREBLT,
+                rop,
             );
             let _ = ReleaseDC(None, screen_dc);
             if blt_res.is_err() {
@@ -655,7 +662,7 @@ impl DxgiCapturer {
         let Some(gdi) = self.gdi.as_mut() else {
             return Ok(None);
         };
-        if gdi.capture_into(&mut self.bgra_cache)? {
+        if gdi.capture_into(&mut self.bgra_cache, self.on_secure_desktop)? {
             let (gw, gh) = (gdi.width, gdi.height);
             if (gw, gh) != (self.width, self.height) {
                 self.width = gw;

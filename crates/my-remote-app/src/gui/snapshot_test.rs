@@ -188,6 +188,7 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         mbps: 38.42,
         link_mode: LinkMode::LanDirect,
         display_state: None,
+        privacy_state: None,
         remote_cursor: ResolvedCursor::Standard(StandardCursor::Default),
         clipboard_transfer: None,
     }
@@ -287,9 +288,86 @@ fn web_ipc_commands_deserialize_all_variants() {
         assert_eq!(applied.bootstrap_peers.len(), 2);
         assert_eq!(applied.default_scale_mode, ScaleMode::OneToOne);
         assert!(applied.require_access_password);
+        assert!(!applied.privacy_mode_default);
+        assert!(!applied.auto_lock_on_disconnect);
     } else {
         panic!("expected SaveConfig");
     }
+
+    let draft_with_privacy = r#"{
+        "cmd": "save_config",
+        "draft": {
+            "network_name": "office_lan",
+            "network_secret": "sec",
+            "virtual_ipv4": "",
+            "bootstrap_peers_text": "",
+            "require_access_password": false,
+            "access_password": "",
+            "desktop_port": 21180,
+            "default_scale_mode": "fit",
+            "auto_check_updates": true,
+            "update_repo": "",
+            "update_mirror_prefix": "",
+            "close_to_tray": true,
+            "privacy_mode_default": true,
+            "auto_lock_on_disconnect": true
+        }
+    }"#;
+    let parsed_priv: ipc::WebIpcCommand =
+        serde_json::from_str(draft_with_privacy).expect("parse privacy draft");
+    if let ipc::WebIpcCommand::SaveConfig { draft } = parsed_priv {
+        let applied = draft.apply_into(&AppConfig::default());
+        assert!(applied.privacy_mode_default);
+        assert!(applied.auto_lock_on_disconnect);
+    } else {
+        panic!("expected SaveConfig");
+    }
+}
+
+#[test]
+fn headless_session_privacy_popover_smoke_test() {
+    let snap = mock_populated_snapshot();
+    let mut info = mock_connected_info();
+    info.privacy_state = Some(my_remote_proto::RemotePrivacyState {
+        supports_privacy_curtain: true,
+        supports_auto_lock: true,
+        privacy_curtain_enabled: true,
+        privacy_curtain_active: true,
+        auto_lock_on_disconnect: true,
+        last_notice: Some("已在 2 块物理屏幕开启隐私遮挡".to_string()),
+    });
+    let engine = dummy_engine(snap.clone());
+    let ctx = egui::Context::default();
+    theme::configure_fonts(&ctx);
+    theme::configure_theme(&ctx);
+    let appearance = state::AppearanceState {
+        theme_mode: state::ThemeMode::Dark,
+        accent: theme::AccentPreset::Cyan,
+        system_dark: true,
+    };
+    let mut ui_state = state::UiLocalState::new_session(&snap.config, appearance);
+    ui_state.hud.show_privacy = true;
+
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1180.0, 740.0),
+        )),
+        time: Some(1.0),
+        ..Default::default()
+    };
+    let out = ctx.run(raw, |c| {
+        render_session_overlay(
+            c,
+            &info,
+            &mut ui_state,
+            &engine,
+            false,
+            Some((2560, 1440)),
+            PhysicalSize::new(1180, 740),
+        );
+    });
+    assert!(!out.shapes.is_empty());
 }
 
 #[test]

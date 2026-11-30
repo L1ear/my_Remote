@@ -886,6 +886,28 @@ body.t-light .os-linux { color:#CA8A04; }
               </div>
             </div>
           </div>
+          <div id="secWinPrivacyWrap">
+            <div class="toggle-card-row" id="rowPrivacyDefault" style="margin-top:12px">
+              <div class="tl">
+                <span data-ic="eyeOff" style="display:inline-flex"></span>
+                <div>
+                  <div class="tt">被控时默认开启隐私屏保</div>
+                  <div class="ts">远控建立时自动遮挡本机所有物理屏幕并防现场误触（现场按 Ctrl+Alt+End 可立即退出并锁屏；需 Windows 10 2004+）</div>
+                </div>
+              </div>
+              <span class="tog" id="togPrivacyDefault"></span>
+            </div>
+            <div class="toggle-card-row" id="rowAutoLockDisconnect" style="margin-top:8px">
+              <div class="tl">
+                <span data-ic="lock" style="display:inline-flex"></span>
+                <div>
+                  <div class="tt">远控断开后自动锁定系统屏幕</div>
+                  <div class="ts">无论主动结束、主控异常退出还是网络超时，均自动进入 Windows 锁屏，确认锁定后再撤下遮罩防桌面闪现</div>
+                </div>
+              </div>
+              <span class="tog" id="togAutoLockDisconnect"></span>
+            </div>
+          </div>
         </section>
 
         <!-- 子页 3：画面与传输 -->
@@ -1347,7 +1369,9 @@ body.t-light .os-linux { color:#CA8A04; }
       auto_check_updates: !!cfg.auto_check_updates,
       update_repo: cfg.update_repo || "",
       update_mirror_prefix: cfg.update_mirror_prefix || "",
-      close_to_tray: !!cfg.close_to_tray
+      close_to_tray: !!cfg.close_to_tray,
+      privacy_mode_default: !!cfg.privacy_mode_default,
+      auto_lock_on_disconnect: !!cfg.auto_lock_on_disconnect
     };
     ui.dirty = false;
     syncFormInputsFromDraft(true);
@@ -1373,7 +1397,9 @@ body.t-light .os-linux { color:#CA8A04; }
       auto_check_updates: ui.draft.auto_check_updates,
       update_repo: ui.draft.update_repo,
       update_mirror_prefix: ui.draft.update_mirror_prefix,
-      close_to_tray: ui.draft.close_to_tray
+      close_to_tray: ui.draft.close_to_tray,
+      privacy_mode_default: !!ui.draft.privacy_mode_default,
+      auto_lock_on_disconnect: !!ui.draft.auto_lock_on_disconnect
     };
   }
 
@@ -1426,6 +1452,11 @@ body.t-light .os-linux { color:#CA8A04; }
       b.classList.toggle("on", ui.draft.close_to_tray === wantTray);
     });
     $("togAutoCheckUpd").classList.toggle("on", ui.draft.auto_check_updates);
+    $("togPrivacyDefault").classList.toggle("on", !!ui.draft.privacy_mode_default);
+    $("togAutoLockDisconnect").classList.toggle("on", !!ui.draft.auto_lock_on_disconnect);
+    if (ui.snap) {
+      $("secWinPrivacyWrap").classList.toggle("hidden", ui.snap.platform !== "win");
+    }
     renderSettingsDirtyState();
   }
 
@@ -1558,6 +1589,18 @@ body.t-light .os-linux { color:#CA8A04; }
   $("rowAutoCheckUpd").addEventListener("click", () => {
     if (!ui.draft) return;
     ui.draft.auto_check_updates = !ui.draft.auto_check_updates;
+    syncFormInputsFromDraft(false);
+    markDirty();
+  });
+  $("rowPrivacyDefault").addEventListener("click", () => {
+    if (!ui.draft) return;
+    ui.draft.privacy_mode_default = !ui.draft.privacy_mode_default;
+    syncFormInputsFromDraft(false);
+    markDirty();
+  });
+  $("rowAutoLockDisconnect").addEventListener("click", () => {
+    if (!ui.draft) return;
+    ui.draft.auto_lock_on_disconnect = !ui.draft.auto_lock_on_disconnect;
     syncFormInputsFromDraft(false);
     markDirty();
   });

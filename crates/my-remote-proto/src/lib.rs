@@ -3,8 +3,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_VERSION: u16 = 1;
-/// Separate handshake version for paired desktop control (v10: Hybrid WebView+wgpu UI + QUIC Stream 3 bidirectional image & file clipboard transfer).
-pub const DESKTOP_PROTOCOL_VERSION: u16 = 10;
+/// Separate handshake version for paired desktop control (v11: Windows privacy curtain, local input guard & auto-lock on disconnect).
+pub const DESKTOP_PROTOCOL_VERSION: u16 = 11;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
 
 /// Stream 3 剪贴板流式分块大小（256 KiB，兼顾大吞吐与 HUD 丝滑进度反馈）
@@ -207,6 +207,23 @@ pub struct RemoteDisplayState {
     pub last_notice: Option<String>,
 }
 
+/// 远端被控端会话隐私屏保与断开自动锁屏实时状态
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RemotePrivacyState {
+    /// 远端平台与当前显示环境是否支持无黑屏隐私屏保（Windows 10 2004+ 且 DWM 开启）
+    pub supports_privacy_curtain: bool,
+    /// 远端平台是否支持会话结束后自动锁定操作系统桌面
+    pub supports_auto_lock: bool,
+    /// 当前会话是否请求开启隐私屏保
+    pub privacy_curtain_enabled: bool,
+    /// 当前隐私屏保遮挡窗是否已实际覆盖物理屏幕（切入安全桌面时会自动挂起并在返回普通桌面后恢复）
+    pub privacy_curtain_active: bool,
+    /// 当前会话断开（含主动断开、窗口关闭、网络超时）后是否自动锁定远端系统屏幕
+    pub auto_lock_on_disconnect: bool,
+    /// 最近一次隐私遮罩或锁屏状态说明 / 告警提示
+    pub last_notice: Option<String>,
+}
+
 /// 系统标准光标形态（主控端直切本机 OS 原生矢量光标，高分屏锐利、零延迟）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StandardCursor {
@@ -280,6 +297,17 @@ pub enum ControlMsg {
     CursorShape(CursorShapeUpdate),
     /// 主控端请求在远端 Windows 触发原生 Ctrl+Alt+Del 安全注意序列 (SAS，需被控端运行在 SYSTEM 系统服务模式)
     SendSecureAttentionSequence,
+    /// 主控端主动查询远端隐私屏保与自动锁屏状态
+    QueryPrivacyState,
+    /// 被控端推送当前隐私屏保与自动锁屏实时状态
+    PrivacyState(RemotePrivacyState),
+    /// 主控端实时修改本次会话的隐私屏保或断开自动锁屏开关
+    SetPrivacyConfig {
+        privacy_curtain: Option<bool>,
+        auto_lock_on_disconnect: Option<bool>,
+    },
+    /// 主控端请求立即锁定远端计算机屏幕并结束本次远控会话
+    EndSessionAndLockNow,
 }
 
 /// 文件剪贴板清单条目（相对路径统一使用 `/` 分隔，严禁 `..`、盘符或绝对路径）

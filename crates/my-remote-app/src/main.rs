@@ -27,6 +27,7 @@ mod tray;
 mod updater;
 mod viewer;
 mod win_kbd_hook;
+mod win_privacy;
 mod win_service;
 
 #[derive(Parser)]

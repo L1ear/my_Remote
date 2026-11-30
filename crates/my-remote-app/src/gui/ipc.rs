@@ -97,6 +97,10 @@ pub struct WebConfigDraft {
     pub update_repo: String,
     pub update_mirror_prefix: String,
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub privacy_mode_default: bool,
+    #[serde(default)]
+    pub auto_lock_on_disconnect: bool,
 }
 
 impl WebConfigDraft {
@@ -126,6 +130,8 @@ impl WebConfigDraft {
         out.update_repo = self.update_repo.trim().to_string();
         out.update_mirror_prefix = self.update_mirror_prefix.trim().to_string();
         out.close_to_tray = self.close_to_tray;
+        out.privacy_mode_default = self.privacy_mode_default;
+        out.auto_lock_on_disconnect = self.auto_lock_on_disconnect;
         out
     }
 }
@@ -285,6 +291,8 @@ pub struct ConfigDto {
     pub update_repo: String,
     pub update_mirror_prefix: String,
     pub close_to_tray: bool,
+    pub privacy_mode_default: bool,
+    pub auto_lock_on_disconnect: bool,
     pub config_path: String,
     pub default_repo_hint: String,
 }
@@ -842,6 +850,8 @@ pub fn build_hub_payload(
             update_repo: snap.config.update_repo.clone(),
             update_mirror_prefix: snap.config.update_mirror_prefix.clone(),
             close_to_tray: snap.config.close_to_tray,
+            privacy_mode_default: snap.config.privacy_mode_default,
+            auto_lock_on_disconnect: snap.config.auto_lock_on_disconnect,
             config_path: AppConfig::config_path().display().to_string(),
             default_repo_hint,
         },

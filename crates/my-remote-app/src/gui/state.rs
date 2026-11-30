@@ -116,6 +116,8 @@ pub struct HudState {
     pub show_stats: bool,
     /// 是否展开「分辨率与缩放」综合浮层面板
     pub show_display: bool,
+    /// 是否展开「远端隐私与自动锁屏」安全浮层面板
+    pub show_privacy: bool,
     /// 用户拖拽后的自定义左上角逻辑坐标；None 表示吸附顶部居中
     pub pos: Option<Pos2>,
     /// 最近一帧测量的悬浮条尺寸，用于视口边界钳制
@@ -136,6 +138,7 @@ impl Default for HudState {
             pinned: false,
             show_stats: false,
             show_display: false,
+            show_privacy: false,
             pos: None,
             last_size: Vec2::new(600.0, 40.0),
             dragging: false,
@@ -151,6 +154,7 @@ impl HudState {
         self.expanded = true;
         self.show_stats = false;
         self.show_display = false;
+        self.show_privacy = false;
         self.pos = None;
         self.dragging = false;
         self.rtt_history.clear();

@@ -1591,7 +1591,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             }
                         }
                         WindowEvent::Resized(_) => {
-                            app.webview_hub.sync_bounds(&app.hub_window);
+                            app.webview_hub.sync_window_metrics(&app.hub_window);
                             let now_max = app.hub_window.is_maximized();
                             if now_max != app.hub_maximized {
                                 app.hub_maximized = now_max;
@@ -1599,8 +1599,14 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                 app.sync_hub_state(&snap, false);
                             }
                         }
-                        WindowEvent::ScaleFactorChanged { .. } => {
-                            // Windows can deliver this before applying the new client size.
+                        WindowEvent::Moved(_) => {
+                            #[cfg(windows)]
+                            app.webview_hub
+                                .sync_scale_hint(app.hub_window.scale_factor());
+                        }
+                        WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                            // 模态拖拽跨屏瞬间立即更新光栅化缩放，同时排队事件在客户区新尺寸生效后复核边界与 DPI
+                            app.webview_hub.sync_scale_hint(scale_factor);
                             #[cfg(windows)]
                             wake_fn(GuiWake::SyncHubDpi);
                             #[cfg(not(windows))]

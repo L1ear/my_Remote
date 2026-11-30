@@ -182,11 +182,19 @@ async fn serve_with_server(
                 let Some(incoming) = incoming else { break };
                 let auth = auth.clone();
                 let slot = slot.clone();
+                let session_shutdown = shutdown.clone();
                 let on_event_session = on_event.clone();
                 sessions.spawn(async move {
                     if let Ok(conn) = incoming.await {
                         let peer = conn.remote_address();
-                        let res = session(&conn, &auth, slot, on_event_session.clone()).await;
+                        let res = session(
+                            &conn,
+                            &auth,
+                            slot,
+                            session_shutdown,
+                            on_event_session.clone(),
+                        )
+                        .await;
                         match res {
                             Ok(()) => {
                                 if let Some(cb) = &on_event_session {
@@ -214,6 +222,11 @@ async fn serve_with_server(
         }
     }
 
+    // 给正在收尾的已连接会话留出充足窗口完成原始分辨率还原与系统锁屏确认，超时后再强制清理
+    let _ = timeout(Duration::from_millis(3500), async {
+        while sessions.join_next().await.is_some() {}
+    })
+    .await;
     sessions.shutdown().await;
     if let Some(cb) = &on_event {
         cb(HostStatusEvent::Stopped);
@@ -286,6 +299,7 @@ async fn session(
     conn: &QuicConnection,
     auth: &HostAuthPolicy,
     slot: Arc<Semaphore>,
+    mut session_shutdown: watch::Receiver<bool>,
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
 ) -> Result<()> {
     let (mut ctrl_tx, mut ctrl_rx, hello) = timeout(Duration::from_secs(10), async {
@@ -386,6 +400,26 @@ async fn session(
     ))));
     let display_ctrl_for_ctrl = display_ctrl.clone();
 
+    // 会话级隐私屏保与断开自动锁屏控制器（读取被控端最新默认策略；若开启隐私屏保，在开放视频与输入前先覆盖物理屏幕）
+    let host_cfg = crate::config::AppConfig::load_effective_for_host();
+    let local_privacy_abort = Arc::new(AtomicBool::new(false));
+    let abort_for_init = local_privacy_abort.clone();
+    let init_priv_curtain = host_cfg.privacy_mode_default;
+    let init_auto_lock = host_cfg.auto_lock_on_disconnect;
+    let privacy_ctrl = Arc::new(std::sync::Mutex::new(
+        tokio::task::spawn_blocking(move || {
+            crate::win_privacy::SessionPrivacyController::new(
+                init_priv_curtain,
+                init_auto_lock,
+                abort_for_init,
+            )
+        })
+        .await?,
+    ));
+    let privacy_ctrl_for_ctrl = privacy_ctrl.clone();
+    let privacy_ctrl_for_watcher = privacy_ctrl.clone();
+    let local_abort_for_watcher = local_privacy_abort.clone();
+
     // 控制流统一出站队列（避免在 select! 中途取消 ctrl_rx 读流，同时支持显示器状态、剪贴板与实时光标形态并发推送）
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(64);
 
@@ -406,13 +440,15 @@ async fn session(
         }
     });
 
-    // 握手成功后立刻推送一次远端显示器完整分辨率列表与当前 DPI 缩放，主控端悬浮窗秒开可用
+    // 握手成功后立刻推送一次远端显示器完整分辨率列表、当前 DPI 缩放及隐私/锁屏状态，主控端悬浮窗秒开可用
     {
         let initial_snap = {
             let guard = display_ctrl.lock().unwrap();
             guard.snapshot((width, height))
         };
         let _ = ctrl_out_tx.try_send(ControlMsg::DisplayState(initial_snap));
+        let initial_priv = privacy_ctrl.lock().unwrap().snapshot();
+        let _ = ctrl_out_tx.try_send(ControlMsg::PrivacyState(initial_priv));
     }
 
     let ctrl_writer = async move {
@@ -532,16 +568,64 @@ async fn session(
                         .await;
                     }
                 }
+                ControlMsg::QueryPrivacyState => {
+                    let snap = privacy_ctrl_for_ctrl.lock().unwrap().snapshot();
+                    let _ = ctrl_out_for_reader
+                        .send(ControlMsg::PrivacyState(snap))
+                        .await;
+                }
+                ControlMsg::SetPrivacyConfig {
+                    privacy_curtain,
+                    auto_lock_on_disconnect,
+                } => {
+                    tracing::info!(
+                        "主控端更新隐私安全策略: privacy_curtain={:?}, auto_lock_on_disconnect={:?}",
+                        privacy_curtain,
+                        auto_lock_on_disconnect
+                    );
+                    let p_ref = privacy_ctrl_for_ctrl.clone();
+                    let snap = tokio::task::spawn_blocking(move || {
+                        p_ref
+                            .lock()
+                            .unwrap()
+                            .apply_config(privacy_curtain, auto_lock_on_disconnect)
+                    })
+                    .await?;
+                    let _ = ctrl_out_for_reader
+                        .send(ControlMsg::PrivacyState(snap))
+                        .await;
+                }
+                ControlMsg::EndSessionAndLockNow => {
+                    tracing::info!("主控端请求立即锁屏并结束本次远控会话");
+                    privacy_ctrl_for_ctrl
+                        .lock()
+                        .unwrap()
+                        .arm_immediate_lock_on_exit();
+                    return Ok(());
+                }
                 _ => {}
             }
         }
     };
 
-    // 实时光标形态监听任务：固定在专用 OS 线程中轮询，确保 SetThreadDesktop 切入 Winlogon 锁屏桌面后持续生效！
+    // 实时光标形态与隐私遮罩状态监听任务：固定在专用 OS 线程中轮询
     let cursor_watcher = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut monitor = CursorMonitor::new();
         let mut seen_display_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
+        let mut last_priv_active = privacy_ctrl_for_watcher
+            .lock()
+            .unwrap()
+            .snapshot()
+            .privacy_curtain_active;
+        let mut tick_count = 0u32;
         while !stop_for_cursor.load(Ordering::Relaxed) && !ctrl_out_tx.is_closed() {
+            if local_abort_for_watcher.load(Ordering::Relaxed) {
+                privacy_ctrl_for_watcher
+                    .lock()
+                    .unwrap()
+                    .arm_immediate_lock_on_exit();
+                anyhow::bail!("被控端现场人员已通过本地快捷键结束远控并锁屏");
+            }
             let cur_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
             if cur_epoch != seen_display_epoch {
                 seen_display_epoch = cur_epoch;
@@ -553,6 +637,14 @@ async fn session(
                     .is_err()
                 {
                     break;
+                }
+            }
+            tick_count = tick_count.wrapping_add(1);
+            if tick_count % 15 == 0 {
+                let priv_snap = privacy_ctrl_for_watcher.lock().unwrap().snapshot();
+                if priv_snap.privacy_curtain_active != last_priv_active {
+                    last_priv_active = priv_snap.privacy_curtain_active;
+                    let _ = ctrl_out_tx.blocking_send(ControlMsg::PrivacyState(priv_snap));
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -677,11 +769,19 @@ async fn session(
         result = input => result,
         result = video(conn, capture, mode_atomic, force_idr, last_input_us, left_button_down, active_desktop_size, display_epoch_for_video) => result,
         _ = conn.closed() => Ok(()),
+        _ = session_shutdown.changed() => Ok(()),
     };
     session_stop.store(true, Ordering::Relaxed);
     clip_stream_task.abort();
     drop(clipboard_sync);
-    drop(display_ctrl);
+    // 先在隐私遮罩仍覆盖物理屏幕期间还原原始分辨率与 DPI 缩放，再执行锁屏确认并最终撤除遮罩，全程 0ms 桌面闪现
+    let _ = tokio::task::spawn_blocking(move || drop(display_ctrl)).await;
+    let priv_cleanup = privacy_ctrl.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        priv_cleanup.lock().unwrap().finish_session();
+    })
+    .await;
+    drop(privacy_ctrl);
     res
 }
 
@@ -1305,7 +1405,8 @@ mod tests {
         let policy = HostAuthPolicy::PairingCode(test_token.clone());
         let host = tokio::spawn(async move {
             let conn = server.accept().await.context("listener closed")?.await?;
-            session(&conn, &policy, Arc::new(Semaphore::new(1)), None).await
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            session(&conn, &policy, Arc::new(Semaphore::new(1)), stop_rx, None).await
         });
         let conn = client.connect(addr).await?;
         let (mut tx, mut rx) = conn.open_bi().await?;
