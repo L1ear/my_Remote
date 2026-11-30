@@ -134,6 +134,7 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
             addr: Some("10.126.126.1:21180".to_string()),
             under_control_client: None,
         },
+        share_status: crate::assistance::ShareStatus::Idle,
         peers: vec![
             PeerCardModel {
                 hostname: "STUDIO-4K".to_string(),
@@ -217,6 +218,7 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert_eq!(payload.effective_theme, "light");
     assert_eq!(payload.accent, "cyan");
     assert_eq!(payload.peers.len(), 3);
+    assert!(matches!(payload.share, crate::assistance::ShareStatus::Idle));
     assert!(matches!(
         payload.session,
         ipc::SessionDto::Connecting { active_step: 1, .. }
