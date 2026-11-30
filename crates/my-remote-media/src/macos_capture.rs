@@ -4,6 +4,8 @@ use crate::{CapturedFrame, ScreenCapturer};
 use anyhow::{ensure, Result};
 use my_remote_proto::DirtyRect;
 use std::ffi::c_void;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type CGDirectDisplayID = u32;
@@ -24,6 +26,27 @@ extern "C" {
     fn CGImageGetDataProvider(image: CGImageRef) -> CGDataProviderRef;
     fn CGDataProviderCopyData(provider: CGDataProviderRef) -> CFDataRef;
     fn CGImageRelease(image: CGImageRef);
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+static REQUESTED_SCREEN_CAPTURE_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// 无弹窗检测当前进程是否已获授 macOS「录屏与系统录音 (Screen Recording)」权限
+pub fn has_screen_capture_access() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// 请求 macOS「录屏与系统录音」系统授权弹窗
+pub fn request_screen_capture_access() -> bool {
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+/// 打开 macOS「系统设置 → 隐私与安全性 → 录屏与系统录音」面板
+pub fn open_screen_capture_settings() {
+    let _ = Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        .spawn();
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -43,6 +66,14 @@ pub struct MacOsCapturer {
 impl MacOsCapturer {
     pub fn new() -> Result<Self> {
         unsafe {
+            if !CGPreflightScreenCaptureAccess()
+                && !REQUESTED_SCREEN_CAPTURE_ONCE.swap(true, Ordering::SeqCst)
+            {
+                let _ = CGRequestScreenCaptureAccess();
+                tracing::warn!(
+                    "macOS 录屏权限尚未授予：请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中开启 Lucidesk 澄屏，否则仅能看到桌面壁纸"
+                );
+            }
             let display_id = CGMainDisplayID();
             let img = CGDisplayCreateImage(display_id);
             ensure!(

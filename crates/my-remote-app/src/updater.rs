@@ -1047,6 +1047,8 @@ pub fn run_apply_update(
         let _ = Command::new("/usr/bin/codesign")
             .args(["--force", "--deep", "--sign", "-", &app_bundle.to_string_lossy()])
             .output();
+        // Ad-hoc 签名绑定二进制 cdhash；热替换后旧 cdhash 在 TCC 中必然失效，重置残留条目使新版可重新干净弹窗授权
+        my_remote_input::macos::reset_stale_accessibility_tcc();
     }
 
     // 同步其余附属文件（DLL / 启动脚本等，已存在且被占用的运行库忽略错误不阻塞）

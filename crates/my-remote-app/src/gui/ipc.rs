@@ -79,6 +79,8 @@ pub enum WebIpcCommand {
     },
     /// 下载验签并热替换安装当前新版本
     InstallAvailableUpdate,
+    /// 请求或跳转 macOS 被控所需系统隐私权限（屏幕录制 / 辅助功能 / 重置旧签名残留）
+    RequestMacosPermission { kind: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -226,6 +228,15 @@ pub struct HubUiPayload {
     pub session: SessionDto,
     pub doctor_summary: Option<String>,
     pub toast: Option<ToastDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_permissions: Option<MacOsPermissionsDto>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Serialize)]
+pub struct MacOsPermissionsDto {
+    pub screen_recording: bool,
+    pub accessibility: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -853,6 +864,21 @@ pub fn build_hub_payload(
             message: m.clone(),
             is_error: *e,
         }),
+        macos_permissions: query_macos_permissions(),
+    }
+}
+
+fn query_macos_permissions() -> Option<MacOsPermissionsDto> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(MacOsPermissionsDto {
+            screen_recording: my_remote_media::macos_capture::has_screen_capture_access(),
+            accessibility: my_remote_input::macos::is_accessibility_trusted(),
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -904,5 +930,24 @@ fn peer_to_dto(peer: &PeerCardModel) -> PeerDto {
         signal_bars,
         nat_label: compact_nat_label(&peer.nat_type),
         proto_meta,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_macos_permission_ipc_command() {
+        let cmd: WebIpcCommand = serde_json::from_str(
+            r#"{"cmd":"request_macos_permission","kind":"accessibility"}"#,
+        )
+        .expect("valid request_macos_permission json");
+        match cmd {
+            WebIpcCommand::RequestMacosPermission { kind } => {
+                assert_eq!(kind, "accessibility");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

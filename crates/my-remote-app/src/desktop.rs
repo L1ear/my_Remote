@@ -302,8 +302,16 @@ async fn session(
             #[cfg(windows)]
             my_remote_input::win32::wake_display();
             #[cfg(target_os = "macos")]
-            my_remote_input::macos::wake_display();
-            create_platform_capturer()
+            let screen_ok = {
+                my_remote_input::macos::wake_display();
+                my_remote_media::macos_capture::has_screen_capture_access()
+            };
+            let cap = create_platform_capturer()?;
+            #[cfg(target_os = "macos")]
+            {
+                let _ = my_remote_input::macos::ensure_accessibility_or_open_settings(screen_ok);
+            }
+            Ok::<_, anyhow::Error>(cap)
         })
         .await??;
         Ok::<_, anyhow::Error>((permit, capture))

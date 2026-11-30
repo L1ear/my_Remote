@@ -363,6 +363,7 @@ body.t-light .kbd-hint { background:var(--surface); }
 .banner .b-ic { width:16px; height:16px; flex:none; display:inline-flex; color:var(--accent-text); }
 .banner.b-cyan .b-ic  { color:var(--cyan); }
 .banner.b-green .b-ic { color:var(--green); }
+.banner.b-amber .b-ic { color:var(--amber); }
 .banner .b-body { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
 .banner .b-title { font-weight:700; font-size:13px; display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
 .banner .b-desc { font-size:12px; color:var(--text2); white-space:pre-wrap; word-break:break-word; }
@@ -1213,6 +1214,7 @@ body.t-light .os-linux { color:#CA8A04; }
     search: "",
     dismissedDoctor: null,
     dismissedUpdateVer: null,
+    dismissedMacPermSig: null,
     showNetSecret: false,
     showAccessPw: false,
     showModalPw: false,
@@ -1751,6 +1753,16 @@ body.t-light .os-linux { color:#CA8A04; }
       sendIpc({ cmd: "focus_session_window" });
     } else if (act === "disconnect-session") {
       sendIpc({ cmd: "cancel_or_disconnect" });
+    } else if (act === "mac-perm-screen") {
+      sendIpc({ cmd: "request_macos_permission", kind: "screen_recording" });
+    } else if (act === "mac-perm-ax") {
+      sendIpc({ cmd: "request_macos_permission", kind: "accessibility" });
+    } else if (act === "mac-perm-reset-ax") {
+      sendIpc({ cmd: "request_macos_permission", kind: "reset_accessibility" });
+    } else if (act === "dismiss-mac-perm") {
+      const mp = ui.snap.macos_permissions;
+      if (mp) ui.dismissedMacPermSig = `${mp.screen_recording}:${mp.accessibility}`;
+      renderBanners(ui.snap);
     }
   });
 
@@ -1970,6 +1982,36 @@ body.t-light .os-linux { color:#CA8A04; }
           `<button class="btn danger sm" type="button" data-banner-act="disconnect-session">${iconSvg("power", 14)}断开</button>` +
         `</div>`
       );
+    }
+
+    // 1.5 macOS incoming host TCC permission guidance banner
+    if (snap.platform === "mac" && snap.local_node.allow_incoming && snap.macos_permissions) {
+      const mp = snap.macos_permissions;
+      const permSig = `${mp.screen_recording}:${mp.accessibility}`;
+      if ((!mp.screen_recording || !mp.accessibility) && ui.dismissedMacPermSig !== permSig) {
+        const missing = [];
+        if (!mp.screen_recording) missing.push("录屏与系统录音（共享画面）");
+        if (!mp.accessibility) missing.push("辅助功能（接收键鼠控制）");
+        let btns = "";
+        if (!mp.screen_recording) {
+          btns += `<button class="btn pri sm" type="button" data-banner-act="mac-perm-screen">${iconSvg("monitor", 14)}开启录屏权限</button>`;
+        }
+        if (!mp.accessibility) {
+          btns += `<button class="btn pri sm" type="button" data-banner-act="mac-perm-ax">${iconSvg("shield", 14)}开启辅助功能</button>`;
+          btns += `<button class="btn sec sm" type="button" data-banner-act="mac-perm-reset-ax" title="若列表里已有旧版开关但仍无法控制，点击清理旧签名记录并重新弹窗">重置旧授权</button>`;
+        }
+        parts.push(
+          `<div class="banner b-amber">` +
+            `<span class="b-ic">${iconSvg("shield", 16)}</span>` +
+            `<div class="b-body">` +
+              `<div class="b-title"><span>本机作为被控端尚缺 macOS 系统授权</span></div>` +
+              `<div class="b-desc">待开启：${esc(missing.join("、"))}。开启「辅助功能」后无需重启，远端键鼠立即生效。</div>` +
+            `</div>` +
+            btns +
+            `<button class="b-x" type="button" data-banner-act="dismiss-mac-perm" title="暂时收起">${iconSvg("x", 14)}</button>` +
+          `</div>`
+        );
+      }
     }
 
     // 2. Network doctor summary banner

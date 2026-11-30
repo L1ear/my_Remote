@@ -4,6 +4,7 @@ use crate::{keymap::CoderKeymapTranslator, InputInjector};
 use anyhow::{bail, ensure, Result};
 use my_remote_proto::{InputEvent, KeymapProfile, LogicalKey, MouseButton};
 use std::ffi::c_void;
+use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -89,7 +90,9 @@ extern "C" {
     fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayShowCursor(display: CGDirectDisplayID) -> i32;
-    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
@@ -119,8 +122,8 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
-    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
     static kAXTrustedCheckOptionPrompt: CFStringRef;
 }
 
@@ -164,21 +167,21 @@ extern "C" {
     ) -> i32;
 }
 
-static PROMPTED_AX_ONCE: AtomicBool = AtomicBool::new(false);
+pub const MACOS_BUNDLE_ID: &str = "io.github.l1ear.my-remote";
 
-/// 检查当前进程是否已获得 macOS「辅助功能 (Accessibility)」键鼠控制授权
+static PROMPTED_AX_ONCE: AtomicBool = AtomicBool::new(false);
+static OPENED_AX_SETTINGS_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// 检查当前进程是否已获得 macOS「辅助功能 (Accessibility) / 事件合成 (PostEvent)」键鼠控制授权
 pub fn is_accessibility_trusted() -> bool {
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() }
 }
 
-/// 若尚未获得辅助功能权限，向用户弹出一次 macOS 系统级授权引导弹窗（每进程生命周期最多弹一次）
-pub fn prompt_accessibility_if_needed() -> bool {
+/// 主动向 macOS 发起一次辅助功能 / 事件合成授权请求（不受单次标志限制，供前端按钮手动触发）
+pub fn request_accessibility_prompt() -> bool {
     unsafe {
-        if AXIsProcessTrusted() {
+        if is_accessibility_trusted() {
             return true;
-        }
-        if PROMPTED_AX_ONCE.swap(true, Ordering::SeqCst) {
-            return false;
         }
         let keys = [kAXTrustedCheckOptionPrompt];
         let vals = [kCFBooleanTrue];
@@ -190,13 +193,61 @@ pub fn prompt_accessibility_if_needed() -> bool {
             ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
             ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
         );
-        if dict.is_null() {
-            return false;
+        let mut trusted = false;
+        if !dict.is_null() {
+            trusted = AXIsProcessTrustedWithOptions(dict) != 0;
+            CFRelease(dict);
         }
-        let trusted = AXIsProcessTrustedWithOptions(dict);
-        CFRelease(dict);
-        trusted
+        if !trusted {
+            trusted = CGRequestPostEventAccess();
+        }
+        trusted || is_accessibility_trusted()
     }
+}
+
+/// 打开 macOS「系统设置 → 隐私与安全性 → 辅助功能」面板
+pub fn open_accessibility_settings() {
+    let _ = Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn();
+}
+
+/// 清理因 ad-hoc 重签名 (`cdhash` 变更) 导致的旧辅助功能 TCC 残留条目，使系统可重新干净弹窗绑定当前二进制
+pub fn reset_stale_accessibility_tcc() {
+    for svc in ["Accessibility", "PostEvent"] {
+        let _ = Command::new("/usr/bin/tccutil")
+            .args(["reset", svc, MACOS_BUNDLE_ID])
+            .output();
+    }
+}
+
+/// 若尚未获得辅助功能权限，向用户弹出一次 macOS 系统级授权引导弹窗（每进程生命周期最多自动弹一次）
+pub fn prompt_accessibility_if_needed() -> bool {
+    if is_accessibility_trusted() {
+        return true;
+    }
+    if PROMPTED_AX_ONCE.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    request_accessibility_prompt()
+}
+
+/// 被控会话就绪时的非冲突权限引导：
+/// - 若「录屏与系统录音」尚未开启（`screen_capture_ready == false`），暂不弹出辅助功能弹窗，
+///   避免双弹窗叠加后用户因录屏重启应用导致 TCC 写入未勾选的辅助功能记录并永久静默抑制后续弹窗；
+/// - 若录屏已就绪而辅助功能仍未开启，尝试请求系统弹窗，并在系统静默抑制弹窗时自动打开一次「辅助功能」设置页。
+pub fn ensure_accessibility_or_open_settings(screen_capture_ready: bool) -> bool {
+    if is_accessibility_trusted() {
+        return true;
+    }
+    if !screen_capture_ready {
+        return false;
+    }
+    let trusted = prompt_accessibility_if_needed();
+    if !trusted && !OPENED_AX_SETTINGS_ONCE.swap(true, Ordering::SeqCst) {
+        open_accessibility_settings();
+    }
+    trusted
 }
 
 /// 唤醒可能已息屏的 macOS 显示器并恢复鼠标与系统光标关联
@@ -214,7 +265,7 @@ pub fn wake_display() {
             let _ = IOPMAssertionDeclareUserActivity(name, K_IOPM_USER_ACTIVE_LOCAL, &mut assertion_id);
             CFRelease(name);
         }
-        let _ = CGAssociateMouseAndMouseCursorPosition(true);
+        let _ = CGAssociateMouseAndMouseCursorPosition(1);
         let _ = CGDisplayShowCursor(CGMainDisplayID());
     }
 }
@@ -284,7 +335,11 @@ unsafe impl Send for MacOsInjector {}
 
 impl MacOsInjector {
     pub fn new(profile: KeymapProfile, size: (u32, u32)) -> Self {
-        let _ = prompt_accessibility_if_needed();
+        if !is_accessibility_trusted() {
+            tracing::warn!(
+                "macOS 辅助功能权限尚未就绪：请在「系统设置 → 隐私与安全性 → 辅助功能」中开启 Lucidesk 澄屏（开启后当前会话立即生效，无需重启应用）"
+            );
+        }
         let event_source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
         let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
         let center = CGPoint {
@@ -360,12 +415,10 @@ impl MacOsInjector {
     }
 
     fn send(&mut self, event: &InputEvent) -> Result<()> {
-        if !is_accessibility_trusted() {
-            bail!(
-                "macOS 辅助功能权限未授予：请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选允许 Lucidesk (my_Remote)"
-            );
-        }
-
+        // 注意：切勿在此处用 `is_accessibility_trusted()` (`AXIsProcessTrusted`) 拦截返回错误！
+        // macOS `HIServices` / `TCC.framework` 会在进程内缓存初始 `authValue=0`，若提前 bail 会导致用户在
+        // 「系统设置 → 辅助功能」现场打开开关后仍无法控制、被迫重启应用。直接向 `WindowServer` 投递
+        // `CGEventPost`，由 `WindowServer` 按实时 TCC 状态动态放行，用户开启开关后 0 秒即刻生效。
         unsafe {
             let source = self.event_source;
 

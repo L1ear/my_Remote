@@ -109,6 +109,10 @@ if [ ! -x "${BIN}" ]; then
   exit 0
 fi
 
+# Ad-hoc 签名升级后旧二进制 cdhash 失效，清理残留辅助功能 TCC 条目以便首次被控时重新干净授权
+/usr/bin/tccutil reset Accessibility io.github.l1ear.my-remote >/dev/null 2>&1 || true
+/usr/bin/tccutil reset PostEvent io.github.l1ear.my-remote >/dev/null 2>&1 || true
+
 CONSOLE_USER="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)"
 USER_CFG=""
 if [ -n "${CONSOLE_USER}" ] && [ "${CONSOLE_USER}" != "root" ] && [ "${CONSOLE_USER}" != "loginwindow" ]; then

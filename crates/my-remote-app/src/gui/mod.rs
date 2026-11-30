@@ -541,6 +541,14 @@ impl HybridGuiController {
                     if let Some(tray) = &self.tray_handle {
                         tray.set_allow_incoming(enabled);
                     }
+                    #[cfg(target_os = "macos")]
+                    if enabled {
+                        if !my_remote_media::macos_capture::has_screen_capture_access() {
+                            let _ = my_remote_media::macos_capture::request_screen_capture_access();
+                        } else {
+                            let _ = my_remote_input::macos::prompt_accessibility_if_needed();
+                        }
+                    }
                     self.engine.send(EngineCommand::ToggleAllowIncoming(enabled));
                 }
                 WebIpcCommand::ToggleAlwaysOnMesh { enabled } => {
@@ -605,6 +613,37 @@ impl HybridGuiController {
                 }
                 WebIpcCommand::InstallAvailableUpdate => {
                     self.engine.send(EngineCommand::InstallAvailableUpdate);
+                }
+                WebIpcCommand::RequestMacosPermission { kind } => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        match kind.as_str() {
+                            "screen_recording" => {
+                                if !my_remote_media::macos_capture::request_screen_capture_access()
+                                {
+                                    my_remote_media::macos_capture::open_screen_capture_settings();
+                                }
+                            }
+                            "accessibility" => {
+                                if !my_remote_input::macos::request_accessibility_prompt() {
+                                    my_remote_input::macos::open_accessibility_settings();
+                                }
+                            }
+                            "reset_accessibility" => {
+                                my_remote_input::macos::reset_stale_accessibility_tcc();
+                                if !my_remote_input::macos::request_accessibility_prompt() {
+                                    my_remote_input::macos::open_accessibility_settings();
+                                }
+                            }
+                            _ => {}
+                        }
+                        let snap = self.engine.snapshot();
+                        self.sync_hub_state(&snap, false);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = kind;
+                    }
                 }
             }
         }
@@ -1543,6 +1582,8 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             #[cfg(target_os = "macos")]
                             if f && app.hub_visible {
                                 app.webview_hub.focus();
+                                let snap = app.engine.snapshot();
+                                app.sync_hub_state(&snap, false);
                             }
                         }
                         WindowEvent::Resized(_) => {
