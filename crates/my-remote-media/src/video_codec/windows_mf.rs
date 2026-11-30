@@ -628,6 +628,8 @@ pub struct MfH264Decoder {
     coded_h: u32,
     visible_w: u32,
     visible_h: u32,
+    target_w: u32,
+    target_h: u32,
     stride: u32,
 }
 
@@ -692,6 +694,8 @@ impl MfH264Decoder {
                 coded_h: 0,
                 visible_w: 0,
                 visible_h: 0,
+                target_w: 0,
+                target_h: 0,
                 stride: 0,
             };
             this.configure_nv12_output()?;
@@ -719,20 +723,26 @@ impl MfH264Decoder {
                         self.visible_w = cw;
                         self.visible_h = ch;
                     }
-                    // 检查可见裁切窗口（如 1920×1088 编码帧的可见区为 1920×1080）
-                    let mut area = MFVideoArea::default();
-                    let area_bytes = std::slice::from_raw_parts_mut(
-                        (&mut area as *mut MFVideoArea).cast::<u8>(),
-                        std::mem::size_of::<MFVideoArea>(),
-                    );
-                    if current
-                        .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, area_bytes, None)
-                        .is_ok()
-                        && area.Area.cx > 0
-                        && area.Area.cy > 0
-                    {
-                        self.visible_w = area.Area.cx as u32;
-                        self.visible_h = area.Area.cy as u32;
+                    // 检查可见裁切窗口（如 3420×2214 宏块对齐为 3424×2224、1920×1080 宏块对齐为 1920×1088）：
+                    // VideoToolbox / FFmpeg SPS frame_cropping_flag 在 Windows MFT 中优先体现为 MF_MT_GEOMETRIC_APERTURE。
+                    for key in [
+                        &MF_MT_GEOMETRIC_APERTURE,
+                        &MF_MT_MINIMUM_DISPLAY_APERTURE,
+                        &MF_MT_PAN_SCAN_APERTURE,
+                    ] {
+                        let mut area = MFVideoArea::default();
+                        let area_bytes = std::slice::from_raw_parts_mut(
+                            (&mut area as *mut MFVideoArea).cast::<u8>(),
+                            std::mem::size_of::<MFVideoArea>(),
+                        );
+                        if current.GetBlob(key, area_bytes, None).is_ok()
+                            && area.Area.cx > 0
+                            && area.Area.cy > 0
+                        {
+                            self.visible_w = (area.Area.cx as u32).min(self.coded_w.max(2));
+                            self.visible_h = (area.Area.cy as u32).min(self.coded_h.max(2));
+                            break;
+                        }
                     }
                     let stride_raw = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(self.coded_w);
                     self.stride = (stride_raw as i32).unsigned_abs().max(self.coded_w);
@@ -761,8 +771,20 @@ impl MfH264Decoder {
             let mut cur_len = 0u32;
             contig.Lock(&mut ptr, None, Some(&mut cur_len))?;
             let result = (|| -> Result<Nv12Frame> {
-                let w = self.visible_w.max(2);
-                let h = self.visible_h.max(2);
+                let mut w = self.visible_w.max(2);
+                let mut h = self.visible_h.max(2);
+                // 强制按发送端精确编码宽高裁切掉 H.264 16×16 宏块右/底填充边（例如 3424×2224 -> 3420×2214），
+                // 确保 NV12 视频层与 4:4:4 无损瓦片层 100% 逐像素严丝合缝，杜绝混合渲染割裂错位！
+                if self.target_w >= 2
+                    && self.target_h >= 2
+                    && self.target_w <= self.coded_w.max(w)
+                    && self.target_h <= self.coded_h.max(h)
+                {
+                    w = w.min(self.target_w);
+                    h = h.min(self.target_h);
+                }
+                w &= !1;
+                h &= !1;
                 let stride = self.stride.max(w) as usize;
                 let coded_h = self.coded_h.max(h) as usize;
                 let needed = stride * coded_h + stride * (h as usize / 2);
@@ -867,6 +889,14 @@ impl MfH264Decoder {
 impl VideoDecoder for MfH264Decoder {
     fn backend_name(&self) -> String {
         self.backend.clone()
+    }
+
+    fn configure_dimensions(&mut self, width: u32, height: u32) -> Result<()> {
+        if width >= 2 && height >= 2 {
+            self.target_w = width & !1;
+            self.target_h = height & !1;
+        }
+        Ok(())
     }
 
     fn decode(&mut self, annex_b: &[u8], timestamp_us: u64) -> Result<Option<Nv12Frame>> {
