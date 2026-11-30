@@ -212,6 +212,13 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         relaunch_gui: bool,
     },
+
+    /// [内部] 使用本机持久代码签名证书对 macOS .app Bundle 签名，跨版本更新永久保留 TCC 录屏/辅助功能授权
+    #[command(hide = true)]
+    SignMacosBundle {
+        #[arg(long)]
+        bundle: std::path::PathBuf,
+    },
 }
 
 fn init_logging(to_service_file: bool) {
@@ -390,6 +397,9 @@ fn main() -> Result<()> {
                 relaunch_gui,
             );
         }
+        Some(Commands::SignMacosBundle { bundle }) => {
+            return updater::sign_macos_app_bundle(&bundle);
+        }
         _ => {}
     }
 
@@ -447,7 +457,8 @@ fn main() -> Result<()> {
             | Commands::UpdateKeygen
             | Commands::UpdatePubkey
             | Commands::UpdateManifest { .. }
-            | Commands::ApplyUpdate { .. },
+            | Commands::ApplyUpdate { .. }
+            | Commands::SignMacosBundle { .. },
         ) => unreachable!(),
         Some(Commands::DesktopHost { bind }) => {
             desktop::physical_pixels()?;

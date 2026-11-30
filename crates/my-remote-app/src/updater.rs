@@ -960,16 +960,26 @@ pub fn run_apply_update(
         staged_bin.display()
     );
 
+    let macos_app_bundle = detect_macos_app_bundle(&target_dir);
     let target_bin = target_dir.join(bin_name);
-    let prev_bin = target_dir.join(prev_name);
+    // macOS .app Bundle 的 Contents/MacOS 目录严禁混入 .prev / .broken / .sh / .txt 等非签名附属文件，
+    // 否则会破坏 Sealed Resources 导致 codesign 校验失败并使 TCC 权限失效！
+    let backup_dir = if macos_app_bundle.is_some() {
+        let d = std::env::temp_dir().join("my_remote_update_backup");
+        let _ = fs::create_dir_all(&d);
+        d
+    } else {
+        target_dir.clone()
+    };
+    let prev_bin = backup_dir.join(prev_name);
 
-    // 1. 若安装了 Windows LocalSystem 系统服务，先优雅停止服务释放所有句柄
+    // 1. 若安装了系统守护服务，先优雅停止服务释放所有句柄
     let mut service_was_stopped = false;
     if restart_service {
         match crate::win_service::stop_service_for_update() {
             Ok(stopped) => service_was_stopped = stopped,
             Err(e) => {
-                tracing::warn!("停止 MyRemoteService 时出现异常（继续尝试原子重命名替换）: {e:#}");
+                tracing::warn!("停止系统守护服务时出现异常（继续尝试原子重命名替换）: {e:#}");
             }
         }
     }
@@ -979,7 +989,11 @@ pub fn run_apply_update(
     if target_bin.exists() {
         let _ = fs::remove_file(&prev_bin);
         for attempt in 0..10 {
-            match fs::rename(&target_bin, &prev_bin) {
+            let move_res = fs::rename(&target_bin, &prev_bin).or_else(|_| {
+                fs::copy(&target_bin, &prev_bin)?;
+                fs::remove_file(&target_bin)
+            });
+            match move_res {
                 Ok(()) => {
                     backed_up = true;
                     break;
@@ -1005,7 +1019,9 @@ pub fn run_apply_update(
     let copy_main_res = fs::copy(&staged_bin, &target_bin).map(|_| ());
     if let Err(e) = copy_main_res {
         if backed_up {
-            let _ = fs::rename(&prev_bin, &target_bin);
+            let _ = fs::rename(&prev_bin, &target_bin).or_else(|_| {
+                fs::copy(&prev_bin, &target_bin).map(|_| ())
+            });
         }
         if service_was_stopped {
             let _ =
@@ -1023,14 +1039,31 @@ pub fn run_apply_update(
         let _ = fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755));
     }
 
-    // macOS .app Bundle 热替换后同步 Info.plist 版本号并重新做 ad-hoc 签名，否则 Apple Silicon 会因签名失效拒绝拉起
+    // 同步其余附属文件（仅适用于便携目录模式；macOS .app Bundle 严禁向 Contents/MacOS 写入脚本或说明文本！）
+    if macos_app_bundle.is_none() {
+        if let Ok(entries) = fs::read_dir(&staging_dir) {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if !src.is_file() {
+                    continue;
+                }
+                let Some(name) = src.file_name() else {
+                    continue;
+                };
+                if name == bin_name {
+                    continue;
+                }
+                let dst = target_dir.join(name);
+                let _ = fs::copy(&src, &dst);
+            }
+        }
+    }
+
+    // macOS .app Bundle 热替换后：清理历史残留杂项、同步 Info.plist 版本号，并使用本机持久代码签名证书签名，
+    // 确保 Designated Requirement 恒定为 `identifier "io.github.l1ear.my-remote" and certificate root = H"..."`，
+    // 使「屏幕录制」与「辅助功能」TCC 授权在后续所有版本升级中永久保留，无需删除重授！
     #[cfg(target_os = "macos")]
-    if let Some(app_bundle) = target_dir
-        .parent()
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
-        .and_then(|p| p.parent())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-    {
+    if let Some(app_bundle) = &macos_app_bundle {
         let info_plist = app_bundle.join("Contents/Info.plist");
         if info_plist.is_file() {
             let new_ver = env!("CARGO_PKG_VERSION");
@@ -1044,28 +1077,11 @@ pub fn run_apply_update(
                     .output();
             }
         }
-        let _ = Command::new("/usr/bin/codesign")
-            .args(["--force", "--deep", "--sign", "-", &app_bundle.to_string_lossy()])
-            .output();
-        // Ad-hoc 签名绑定二进制 cdhash；热替换后旧 cdhash 在 TCC 中必然失效，重置残留条目使新版可重新干净弹窗授权
-        my_remote_input::macos::reset_stale_accessibility_tcc();
-    }
-
-    // 同步其余附属文件（DLL / 启动脚本等，已存在且被占用的运行库忽略错误不阻塞）
-    if let Ok(entries) = fs::read_dir(&staging_dir) {
-        for entry in entries.flatten() {
-            let src = entry.path();
-            if !src.is_file() {
-                continue;
-            }
-            let Some(name) = src.file_name() else {
-                continue;
-            };
-            if name == bin_name {
-                continue;
-            }
-            let dst = target_dir.join(name);
-            let _ = fs::copy(&src, &dst);
+        if let Err(e) = sign_macos_app_bundle(app_bundle) {
+            tracing::warn!("macOS 持久证书签名异常，回退 ad-hoc 签名兜底: {e:#}");
+            let _ = Command::new("/usr/bin/codesign")
+                .args(["--force", "--deep", "--sign", "-", &app_bundle.to_string_lossy()])
+                .output();
         }
     }
 
@@ -1078,10 +1094,16 @@ pub fn run_apply_update(
             tracing::error!("新版本系统服务健康校验未通过，正在自动回滚旧版本: {e:#}");
             if backed_up && prev_bin.exists() {
                 let _ = crate::win_service::stop_service_for_update();
-                let broken = target_dir.join("my-remote-app.broken.exe");
+                let broken = backup_dir.join("my-remote-app.broken.exe");
                 let _ = fs::remove_file(&broken);
                 let _ = fs::rename(&target_bin, &broken);
-                let _ = fs::rename(&prev_bin, &target_bin);
+                let _ = fs::rename(&prev_bin, &target_bin).or_else(|_| {
+                    fs::copy(&prev_bin, &target_bin).map(|_| ())
+                });
+                #[cfg(target_os = "macos")]
+                if let Some(app_bundle) = &macos_app_bundle {
+                    let _ = sign_macos_app_bundle(app_bundle);
+                }
                 let _ = crate::win_service::start_service_at_exe_and_verify(
                     &target_bin,
                     Duration::from_secs(2),
@@ -1195,23 +1217,417 @@ fn refresh_windows_shell_icon_cache(exe_path: &Path) {
     }
 }
 
+fn detect_macos_app_bundle(target_dir: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        target_dir
+            .parent()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+            .and_then(|p| p.parent())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+            .map(Path::to_path_buf)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target_dir;
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn default_macos_codesign_store_dir() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sys_store = crate::config::AppConfig::service_data_dir().join("codesign");
+    let sys_p12 = sys_store.join("identity.p12");
+    if sys_p12.is_file() && File::open(&sys_p12).is_ok() {
+        return sys_store;
+    }
+    if fs::create_dir_all(&sys_store).is_ok() && dir_is_writable(&sys_store) {
+        if crate::engine::is_process_elevated() {
+            let _ = Command::new("/usr/sbin/chown")
+                .args(["root:admin", &sys_store.to_string_lossy()])
+                .status();
+        }
+        let _ = fs::set_permissions(&sys_store, fs::Permissions::from_mode(0o770));
+        return sys_store;
+    }
+
+    let user_base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support/my_Remote/codesign"))
+        .unwrap_or_else(|| std::env::temp_dir().join("my_remote_codesign"));
+    let _ = fs::create_dir_all(&user_base);
+    let _ = fs::set_permissions(&user_base, fs::Permissions::from_mode(0o700));
+    user_base
+}
+
+/// 清理 `*.app/Contents/MacOS` 目录下由旧版便携包误拷入的脚本/文本/备份残留，
+/// 并使用本机持久自签名代码签名证书对 `.app` Bundle 执行完整签名与校验：
+/// - 签名后的 Designated Requirement 固定为 `identifier "io.github.l1ear.my-remote" and certificate root = H"<SHA1>"`，
+///   不再绑定随每次编译变化的 `cdhash`，后续任意自动更新或重装 `.pkg` 均 100% 保留「屏幕录制」与「辅助功能」授权；
+/// - 仅在本机首次从旧版 `ad-hoc` 迁移至持久证书时执行一次性旧残留 TCC 清理（彻底免除手动去系统设置删除旧条目的麻烦）。
+#[cfg(target_os = "macos")]
+pub fn sign_macos_app_bundle(app_bundle: &Path) -> Result<()> {
+    let store_dir = default_macos_codesign_store_dir();
+    sign_macos_app_bundle_with_store(app_bundle, &store_dir, true).map(|_| ())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sign_macos_app_bundle(app_bundle: &Path) -> Result<()> {
+    let _ = app_bundle;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn sanitize_macos_bundle_macos_dir(app_bundle: &Path) {
+    let macos_dir = app_bundle.join("Contents/MacOS");
+    let Ok(entries) = fs::read_dir(&macos_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_stray = matches!(
+            name,
+            "README_DEPLOY.txt"
+                | "run_mesh_unix.sh"
+                | "my-remote-app.prev"
+                | "my-remote-app.broken.exe"
+                | ".DS_Store"
+        ) || name.ends_with(".txt")
+            || name.ends_with(".sh")
+            || name.ends_with(".prev");
+        if is_stray {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_codesign_identity(store_dir: &Path) -> Result<(PathBuf, PathBuf, String)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(store_dir)
+        .with_context(|| format!("创建代码签名证书目录失败: {}", store_dir.display()))?;
+    let p12_path = store_dir.join("identity.p12");
+    let cert_path = store_dir.join("cert.pem");
+    let pass_path = store_dir.join("passphrase.secret");
+
+    if !p12_path.is_file() || !cert_path.is_file() || !pass_path.is_file() {
+        let passphrase = format!("{:032x}{:032x}", rand::random::<u128>(), rand::random::<u128>());
+        fs::write(&pass_path, passphrase.as_bytes()).context("写入签名密钥口令文件失败")?;
+        let _ = fs::set_permissions(&pass_path, fs::Permissions::from_mode(0o660));
+
+        let cnf_path = store_dir.join(format!("openssl_{}.cnf", std::process::id()));
+        let key_path = store_dir.join(format!("key_{}.pem", std::process::id()));
+        let openssl_cnf = "\
+[req]\n\
+distinguished_name = dn\n\
+x509_extensions = v3_cs\n\
+prompt = no\n\
+\n\
+[dn]\n\
+CN = Lucidesk Local Code Signing\n\
+O = Lucidesk\n\
+\n\
+[v3_cs]\n\
+basicConstraints = critical,CA:FALSE\n\
+keyUsage = critical,digitalSignature\n\
+extendedKeyUsage = critical,codeSigning\n\
+subjectKeyIdentifier = hash\n";
+        fs::write(&cnf_path, openssl_cnf).context("写入临时 openssl.cnf 失败")?;
+
+        let req_out = Command::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                &key_path.to_string_lossy(),
+                "-out",
+                &cert_path.to_string_lossy(),
+                "-days",
+                "10950",
+                "-config",
+                &cnf_path.to_string_lossy(),
+                "-extensions",
+                "v3_cs",
+            ])
+            .output()
+            .context("调用 /usr/bin/openssl 生成自签名代码证书失败")?;
+        let _ = fs::remove_file(&cnf_path);
+        if !req_out.status.success() {
+            let _ = fs::remove_file(&key_path);
+            bail!(
+                "openssl req 失败: {}",
+                String::from_utf8_lossy(&req_out.stderr).trim()
+            );
+        }
+
+        let p12_arg = format!("file:{}", pass_path.to_string_lossy());
+        let p12_out = Command::new("/usr/bin/openssl")
+            .args([
+                "pkcs12",
+                "-export",
+                "-out",
+                &p12_path.to_string_lossy(),
+                "-inkey",
+                &key_path.to_string_lossy(),
+                "-in",
+                &cert_path.to_string_lossy(),
+                "-passout",
+                &p12_arg,
+            ])
+            .output()
+            .context("调用 /usr/bin/openssl 导出 PKCS#12 证书失败")?;
+        let _ = fs::remove_file(&key_path);
+        if !p12_out.status.success() {
+            let _ = fs::remove_file(&p12_path);
+            bail!(
+                "openssl pkcs12 失败: {}",
+                String::from_utf8_lossy(&p12_out.stderr).trim()
+            );
+        }
+
+        let _ = fs::set_permissions(&p12_path, fs::Permissions::from_mode(0o660));
+        let _ = fs::set_permissions(&cert_path, fs::Permissions::from_mode(0o644));
+        if crate::engine::is_process_elevated() {
+            for f in [&p12_path, &cert_path, &pass_path] {
+                let _ = Command::new("/usr/sbin/chown")
+                    .args(["root:admin", &f.to_string_lossy()])
+                    .status();
+            }
+        }
+    }
+
+    let passphrase = fs::read_to_string(&pass_path)
+        .context("读取签名密钥口令失败")?
+        .trim()
+        .to_string();
+    ensure!(!passphrase.is_empty(), "签名密钥口令为空");
+
+    let fp_out = Command::new("/usr/bin/openssl")
+        .args([
+            "x509",
+            "-in",
+            &cert_path.to_string_lossy(),
+            "-noout",
+            "-fingerprint",
+            "-sha1",
+        ])
+        .output()
+        .context("读取代码签名证书 SHA-1 指纹失败")?;
+    ensure!(fp_out.status.success(), "openssl x509 指纹提取失败");
+    let fp_raw = String::from_utf8_lossy(&fp_out.stdout);
+    let cert_sha1: String = fp_raw
+        .split('=')
+        .next_back()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    ensure!(cert_sha1.len() == 40, "无效的证书 SHA-1 指纹: {fp_raw}");
+
+    Ok((p12_path, cert_path, passphrase)).map(|(p12, _cert, pass)| (p12, PathBuf::from(cert_sha1), pass))
+}
+
+#[cfg(target_os = "macos")]
+fn sign_macos_app_bundle_with_store(
+    app_bundle: &Path,
+    store_dir: &Path,
+    run_one_time_tcc_migration: bool,
+) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    ensure!(
+        app_bundle.is_dir(),
+        "目标 .app Bundle 不存在: {}",
+        app_bundle.display()
+    );
+    sanitize_macos_bundle_macos_dir(app_bundle);
+
+    let (p12_path, sha1_holder, passphrase) = ensure_macos_codesign_identity(store_dir)?;
+    let cert_sha1 = sha1_holder.to_string_lossy().to_string();
+
+    // 在独立临时目录创建一次性隔离钥匙串执行签名，完成后立即调用 delete-keychain 销毁，
+    // 零弹窗、不污染用户默认钥匙串列表，且不受跨系统升级钥匙串锁死影响。
+    let kc_dir = std::env::temp_dir().join(format!(
+        "my_remote_kc_{}_{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    fs::create_dir_all(&kc_dir)?;
+    let _ = fs::set_permissions(&kc_dir, fs::Permissions::from_mode(0o700));
+    let kc_path = kc_dir.join("ephemeral_cs.keychain-db");
+
+    struct EphemeralKeychainGuard {
+        kc_dir: PathBuf,
+        kc_path: PathBuf,
+    }
+    impl Drop for EphemeralKeychainGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/security")
+                .args(["delete-keychain", &self.kc_path.to_string_lossy()])
+                .output();
+            let _ = fs::remove_dir_all(&self.kc_dir);
+        }
+    }
+    let _guard = EphemeralKeychainGuard {
+        kc_dir: kc_dir.clone(),
+        kc_path: kc_path.clone(),
+    };
+
+    let kc_str = kc_path.to_string_lossy().to_string();
+    let run_sec = |args: &[&str]| -> Result<()> {
+        let out = Command::new("/usr/bin/security").args(args).output()?;
+        if !out.status.success() {
+            bail!(
+                "security {} 失败: {}",
+                args.first().copied().unwrap_or(""),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    };
+
+    run_sec(&["create-keychain", "-p", &passphrase, &kc_str])?;
+    run_sec(&["set-keychain-settings", &kc_str])?;
+    run_sec(&["unlock-keychain", "-p", &passphrase, &kc_str])?;
+    run_sec(&[
+        "import",
+        &p12_path.to_string_lossy(),
+        "-k",
+        &kc_str,
+        "-P",
+        &passphrase,
+        "-T",
+        "/usr/bin/codesign",
+    ])?;
+    run_sec(&[
+        "set-key-partition-list",
+        "-S",
+        "apple-tool:,apple:,codesign:",
+        "-s",
+        "-k",
+        &passphrase,
+        &kc_str,
+    ])?;
+
+    // 移除隔离扩展属性避免 codesign resource fork 干扰
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-cr", &app_bundle.to_string_lossy()])
+        .output();
+
+    let cs_out = Command::new("/usr/bin/codesign")
+        .args([
+            "--force",
+            "--deep",
+            "--keychain",
+            &kc_str,
+            "--sign",
+            &cert_sha1,
+            &app_bundle.to_string_lossy(),
+        ])
+        .output()
+        .context("调用 /usr/bin/codesign 执行持久证书签名失败")?;
+    if !cs_out.status.success() {
+        bail!(
+            "codesign 签名失败: {}",
+            String::from_utf8_lossy(&cs_out.stderr).trim()
+        );
+    }
+
+    let verify_out = Command::new("/usr/bin/codesign")
+        .args([
+            "--verify",
+            "--deep",
+            "--strict",
+            &app_bundle.to_string_lossy(),
+        ])
+        .output()
+        .context("校验 .app Bundle 签名完整性失败")?;
+    if !verify_out.status.success() {
+        bail!(
+            "codesign 严格完整性校验未通过: {}",
+            String::from_utf8_lossy(&verify_out.stderr).trim()
+        );
+    }
+
+    // 仅在本机首次从旧版 ad-hoc (cdhash) 迁移到持久证书时执行一次性旧残留 TCC 清理；
+    // 写入标记后，后续所有版本更新绝不再调用 tccutil reset，确保授权永久留存！
+    if run_one_time_tcc_migration {
+        let migrated_flag = store_dir.join("tcc_migrated_v1");
+        if !migrated_flag.is_file() {
+            reset_all_legacy_adhoc_tcc_once();
+            let _ = fs::write(&migrated_flag, format!("{cert_sha1}\n"));
+            if crate::engine::is_process_elevated() {
+                let _ = Command::new("/usr/sbin/chown")
+                    .args(["root:admin", &migrated_flag.to_string_lossy()])
+                    .status();
+            }
+            let _ = fs::set_permissions(&migrated_flag, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    Ok(cert_sha1)
+}
+
+#[cfg(target_os = "macos")]
+fn reset_all_legacy_adhoc_tcc_once() {
+    let bundle_id = my_remote_input::macos::MACOS_BUNDLE_ID;
+    for svc in ["Accessibility", "PostEvent", "ScreenCapture"] {
+        let _ = Command::new("/usr/bin/tccutil")
+            .args(["reset", svc, bundle_id])
+            .output();
+    }
+    if crate::engine::is_process_elevated() {
+        if let Ok(out) = Command::new("/usr/bin/stat")
+            .args(["-f", "%Su", "/dev/console"])
+            .output()
+        {
+            let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !user.is_empty() && user != "root" && user != "loginwindow" {
+                for svc in ["Accessibility", "PostEvent", "ScreenCapture"] {
+                    let _ = Command::new("/usr/bin/su")
+                        .args([
+                            "-l",
+                            &user,
+                            "-c",
+                            &format!("/usr/bin/tccutil reset {svc} {bundle_id}"),
+                        ])
+                        .output();
+                }
+            }
+        }
+    }
+}
+
 /// 程序启动后异步清理上次热更新残留的 `.prev` 旧二进制与临时解压目录（零阻塞）
 pub fn schedule_post_update_cleanup() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(4));
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let prev = dir.join(prev_binary_name());
-                let had_prev = prev.is_file();
-                let _ = fs::remove_file(&prev);
-                let _ = fs::remove_file(dir.join("my-remote-app.broken.exe"));
-                #[cfg(windows)]
-                if had_prev {
-                    // 以当前桌面用户令牌再次广播一次图标缓存刷新，跨越 UAC 提权助手会话隔离
-                    refresh_windows_shell_icon_cache(&exe);
+                // 注意：macOS .app Bundle 不可在签名完成后再修改 Contents/MacOS 目录，备份位于 temp_dir
+                if detect_macos_app_bundle(dir).is_none() {
+                    let prev = dir.join(prev_binary_name());
+                    let _had_prev = prev.is_file();
+                    let _ = fs::remove_file(&prev);
+                    let _ = fs::remove_file(dir.join("my-remote-app.broken.exe"));
+                    #[cfg(windows)]
+                    if _had_prev {
+                        // 以当前桌面用户令牌再次广播一次图标缓存刷新，跨越 UAC 提权助手会话隔离
+                        refresh_windows_shell_icon_cache(&exe);
+                    }
                 }
             }
         }
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("my_remote_update_backup"));
         let tmp_root = std::env::temp_dir().join("my_remote_update");
         if tmp_root.is_dir() {
             // 若当前进程不是在 staging 内运行，清理所有历史暂存目录
@@ -1291,5 +1707,119 @@ mod tests {
         let mut tampered = asset.clone();
         tampered.sha256 = "b".repeat(64);
         assert!(verify_asset_signature(&pub_b64, "0.2.0", "windows-x86_64", &tampered).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_persistent_codesign_preserves_designated_requirement_across_updates() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "my_remote_cs_ut_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let store = root.join("codesign_store");
+        let app = root.join("my_Remote.app");
+        let macos_dir = app.join("Contents/MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+
+        let compile_dummy = |ret_code: u8, out_bin: &Path| {
+            let src = root.join(format!("dummy_{ret_code}.c"));
+            fs::write(&src, format!("int main(void) {{ return {ret_code}; }}\n")).unwrap();
+            let st = Command::new("/usr/bin/clang")
+                .args([
+                    src.to_string_lossy().as_ref(),
+                    "-o",
+                    out_bin.to_string_lossy().as_ref(),
+                ])
+                .status()
+                .expect("clang should compile dummy Mach-O");
+            assert!(st.success());
+            let _ = fs::set_permissions(out_bin, fs::Permissions::from_mode(0o755));
+        };
+
+        let write_plist = |ver: &str| {
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.l1ear.my-remote.ut</string>
+    <key>CFBundleExecutable</key>
+    <string>my-remote-app</string>
+    <key>CFBundleName</key>
+    <string>Lucidesk</string>
+    <key>CFBundleVersion</key>
+    <string>{ver}</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{ver}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+</dict>
+</plist>"#
+            );
+            fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        };
+
+        // 模拟 v1.0.0（故意在 Contents/MacOS 混入旧版污染文件验证自动清理）
+        let exe_path = macos_dir.join("my-remote-app");
+        compile_dummy(11, &exe_path);
+        fs::write(macos_dir.join("README_DEPLOY.txt"), b"legacy stray").unwrap();
+        fs::write(macos_dir.join("run_mesh_unix.sh"), b"#!/bin/sh\n").unwrap();
+        write_plist("1.0.0");
+
+        let sha1_v1 = sign_macos_app_bundle_with_store(&app, &store, false).unwrap();
+        assert!(!macos_dir.join("README_DEPLOY.txt").exists());
+        assert!(!macos_dir.join("run_mesh_unix.sh").exists());
+
+        let extract_dr = |bundle: &Path| -> String {
+            let out = Command::new("/usr/bin/codesign")
+                .args(["-d", "-r-", &bundle.to_string_lossy()])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            combined
+                .lines()
+                .find_map(|l| l.split_once("designated => ").map(|(_, r)| r.trim().to_string()))
+                .expect("designated requirement line")
+        };
+
+        let dr_v1 = extract_dr(&app);
+        assert!(
+            dr_v1.contains("io.github.l1ear.my-remote.ut") && !dr_v1.contains("cdhash"),
+            "DR 必须锚定 Bundle ID 与持久证书而非易变 cdhash: {dr_v1}"
+        );
+
+        // 模拟热升级至全新的二进制 v2.0.0，验证 DR 完全不变且通过旧版 TCC 规则校验！
+        compile_dummy(22, &exe_path);
+        write_plist("2.0.0");
+        let sha1_v2 = sign_macos_app_bundle_with_store(&app, &store, false).unwrap();
+        assert_eq!(sha1_v1, sha1_v2);
+        let dr_v2 = extract_dr(&app);
+        assert_eq!(dr_v1, dr_v2, "跨版本升级后 Designated Requirement 必须 100% 恒定");
+
+        let check_tcc_compat = Command::new("/usr/bin/codesign")
+            .args([
+                "--verify",
+                "-R",
+                &format!("={dr_v1}"),
+                &app.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            check_tcc_compat.status.success(),
+            "升级后的 v2.0.0 必须直接满足 v1.0.0 记录在 TCC 中的 csreq: {}",
+            String::from_utf8_lossy(&check_tcc_compat.stderr)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
