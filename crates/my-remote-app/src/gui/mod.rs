@@ -68,6 +68,11 @@ fn configure_frameless_window(mut wb: WindowBuilder) -> WindowBuilder {
         wb = wb.with_decorations(false);
     }
     if let Some(icon) = load_window_icon() {
+        #[cfg(windows)]
+        {
+            use winit::platform::windows::WindowBuilderExtWindows;
+            wb = wb.with_taskbar_icon(Some(icon.clone()));
+        }
         wb = wb.with_window_icon(Some(icon));
     }
     wb

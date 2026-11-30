@@ -1014,6 +1014,9 @@ pub fn run_apply_update(
         return Err(anyhow!("写入新版本主程序失败（已自动回滚旧版）: {e}"));
     }
 
+    #[cfg(windows)]
+    refresh_windows_shell_icon_cache(&target_bin);
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1137,14 +1140,74 @@ pub fn run_apply_update(
     Ok(())
 }
 
+#[cfg(windows)]
+fn notify_shell_path_updated(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW,
+            Some(wide.as_ptr().cast()),
+            None,
+        );
+    }
+}
+
+/// 通知 Windows 资源管理器（`explorer.exe`）刷新原地热替换后的 `.exe` 及桌面/开始菜单/任务栏快捷方式图标缓存
+#[cfg(windows)]
+fn refresh_windows_shell_icon_cache(exe_path: &Path) {
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+
+    notify_shell_path_updated(exe_path);
+
+    let mut lnk_candidates = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = PathBuf::from(appdata);
+        lnk_candidates.push(
+            base.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\my_Remote.lnk"),
+        );
+        lnk_candidates.push(base.join(r"Microsoft\Windows\Start Menu\Programs\my_Remote\my_Remote.lnk"));
+    }
+    if let Some(progdata) = std::env::var_os("ProgramData") {
+        lnk_candidates.push(
+            PathBuf::from(progdata)
+                .join(r"Microsoft\Windows\Start Menu\Programs\my_Remote\my_Remote.lnk"),
+        );
+    }
+    if let Some(userprofile) = std::env::var_os("USERPROFILE") {
+        lnk_candidates.push(PathBuf::from(userprofile).join(r"Desktop\my_Remote.lnk"));
+    }
+    if let Some(public) = std::env::var_os("PUBLIC") {
+        lnk_candidates.push(PathBuf::from(public).join(r"Desktop\my_Remote.lnk"));
+    }
+    for lnk in lnk_candidates {
+        if lnk.is_file() {
+            notify_shell_path_updated(&lnk);
+        }
+    }
+
+    unsafe {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
+}
+
 /// 程序启动后异步清理上次热更新残留的 `.prev` 旧二进制与临时解压目录（零阻塞）
 pub fn schedule_post_update_cleanup() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(4));
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let _ = fs::remove_file(dir.join(prev_binary_name()));
+                let prev = dir.join(prev_binary_name());
+                let had_prev = prev.is_file();
+                let _ = fs::remove_file(&prev);
                 let _ = fs::remove_file(dir.join("my-remote-app.broken.exe"));
+                #[cfg(windows)]
+                if had_prev {
+                    // 以当前桌面用户令牌再次广播一次图标缓存刷新，跨越 UAC 提权助手会话隔离
+                    refresh_windows_shell_icon_cache(&exe);
+                }
             }
         }
         let tmp_root = std::env::temp_dir().join("my_remote_update");
