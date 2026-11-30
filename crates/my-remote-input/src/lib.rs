@@ -9,13 +9,17 @@ pub mod macos;
 pub mod win32;
 
 use anyhow::Result;
-use my_remote_proto::{InputEvent, KeymapProfile};
+use my_remote_proto::{DisplayInputArea, InputEvent, KeymapProfile};
 
 /// 输入注入 Trait（与 UI/网络完全解耦，方便单独验证 Mac/Win/Linux 组合键映射）
 pub trait InputInjector: Send {
     fn set_keymap_profile(&mut self, profile: KeymapProfile);
     fn set_display_size(&mut self, _size: (u32, u32)) {}
     fn inject(&mut self, event: InputEvent) -> Result<()>;
+
+    fn move_on_display(&mut self, _area: DisplayInputArea, _x: i32, _y: i32) -> Result<()> {
+        anyhow::bail!("当前平台不支持副屏键鼠控制")
+    }
 }
 
 /// 调试/压测用空注入器（记录已翻译事件，不干扰宿主机光标）

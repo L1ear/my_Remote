@@ -1,3 +1,5 @@
+mod monitors;
+
 use crate::config::{local_hostname, NEED_PASSWORD_MARKER};
 use crate::now_us;
 use anyhow::{anyhow, ensure, Context, Result};
@@ -6,7 +8,7 @@ use my_remote_media::display_control::DisplaySessionController;
 use my_remote_media::tile_codec::{coalesce_tiles_to_rects, Tile444Encoder, DEFAULT_TILE_SIZE};
 use my_remote_media::video_codec::{create_video_encoder, VideoEncoderConfig};
 use my_remote_media::ScreenCapturer;
-use my_remote_net::quic_transport::{QuicConnection, QuicHostServer};
+use my_remote_net::quic_transport::{QuicConnection, QuicHostServer, SendStream};
 use my_remote_proto::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -236,7 +238,10 @@ async fn serve_with_server(
 
 fn verify_auth(policy: &HostAuthPolicy, hello: &ClientHello) -> Result<()> {
     ensure!(
-        hello.protocol_version == DESKTOP_PROTOCOL_VERSION,
+        matches!(
+            hello.protocol_version,
+            LEGACY_DESKTOP_PROTOCOL_VERSION | DESKTOP_PROTOCOL_VERSION
+        ),
         "桌面协议版本不匹配 (主控端=v{}, 被控端=v{}，请同步升级两端程序)",
         hello.protocol_version,
         DESKTOP_PROTOCOL_VERSION
@@ -433,22 +438,56 @@ async fn session(
     let clip_for_ctrl = clipboard_sync.clone();
     let clip_stream_conn = conn.clone();
     let clip_stream_sync = clipboard_sync.clone();
+    let display_catalog = if hello.protocol_version == DESKTOP_PROTOCOL_VERSION {
+        tokio::task::spawn_blocking(monitors::available)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let inputs = monitors::DisplayInputs::default();
+    let inputs_for_input = inputs.clone();
+    let video_settings = VideoSettings {
+        mode: mode_atomic.clone(),
+        last_input_us: last_input_us.clone(),
+        left_button_down: left_button_down.clone(),
+    };
+    let secondary_video = video_settings.clone();
+    if !display_catalog.is_empty() {
+        let _ = ctrl_out_tx.try_send(ControlMsg::MonitorList(
+            display_catalog
+                .iter()
+                .map(|(monitor, _)| *monitor)
+                .collect(),
+        ));
+    }
     let clip_stream_task = tokio::spawn(async move {
         if let Ok((clip_tx, clip_rx)) = clip_stream_conn.accept_bi().await {
             let _ = clip_tx.set_priority(-10);
-            let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
+            let clipboard = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx);
+            if display_catalog.is_empty() {
+                let _ = clipboard.await;
+            } else {
+                let _ = tokio::join!(
+                    clipboard,
+                    monitors::serve(&clip_stream_conn, &display_catalog, inputs, secondary_video),
+                );
+            }
         }
     });
 
     // 握手成功后立刻推送一次远端显示器完整分辨率列表、当前 DPI 缩放及隐私/锁屏状态，主控端悬浮窗秒开可用
+    let client_supports_v11 = hello.protocol_version >= DESKTOP_PROTOCOL_VERSION;
     {
         let initial_snap = {
             let guard = display_ctrl.lock().unwrap();
             guard.snapshot((width, height))
         };
         let _ = ctrl_out_tx.try_send(ControlMsg::DisplayState(initial_snap));
-        let initial_priv = privacy_ctrl.lock().unwrap().snapshot();
-        let _ = ctrl_out_tx.try_send(ControlMsg::PrivacyState(initial_priv));
+        if client_supports_v11 {
+            let initial_priv = privacy_ctrl.lock().unwrap().snapshot();
+            let _ = ctrl_out_tx.try_send(ControlMsg::PrivacyState(initial_priv));
+        }
     }
 
     let ctrl_writer = async move {
@@ -640,7 +679,7 @@ async fn session(
                 }
             }
             tick_count = tick_count.wrapping_add(1);
-            if tick_count % 15 == 0 {
+            if client_supports_v11 && tick_count % 15 == 0 {
                 let priv_snap = privacy_ctrl_for_watcher.lock().unwrap().snapshot();
                 if priv_snap.privacy_curtain_active != last_priv_active {
                     last_priv_active = priv_snap.privacy_curtain_active;
@@ -692,6 +731,8 @@ async fn session(
             let mut synced_size = init_size;
             let mut last_warn: Option<Instant> = None;
             let mut buffered_non_move: Option<InputEvent> = None;
+            let mut pointer_display = None;
+            let mut pointer_ready = true;
 
             while let Some(first_ev) = match buffered_non_move.take() {
                 Some(ev) => Some(ev),
@@ -699,25 +740,27 @@ async fn session(
             } {
                 // 若网络抖动导致多条 MouseMoveAbs 在同一批次突发到达，仅对最后一条最新坐标执行 SendInput，
                 // 彻底避免堆积的旧鼠标坐标反复触发 Electron/Chromium 重型窗口重排！
-                let ev = match first_ev {
-                    InputEvent::MouseMoveAbs { x, y } => {
-                        let mut latest = (x, y);
-                        while let Ok(next) = ev_rx.try_recv() {
-                            match next {
-                                InputEvent::MouseMoveAbs { x: nx, y: ny } => latest = (nx, ny),
-                                other => {
-                                    buffered_non_move = Some(other);
-                                    break;
-                                }
-                            }
-                        }
-                        InputEvent::MouseMoveAbs {
-                            x: latest.0,
-                            y: latest.1,
+                let mut ev = first_ev;
+                if ev.is_absolute_move() {
+                    while let Ok(next) = ev_rx.try_recv() {
+                        if next.is_absolute_move() {
+                            ev = next;
+                        } else {
+                            buffered_non_move = Some(next);
+                            break;
                         }
                     }
-                    other => other,
-                };
+                }
+
+                if matches!(
+                    &ev,
+                    InputEvent::MouseButton { pressed: true, .. } | InputEvent::MouseWheel { .. }
+                ) && (!pointer_ready
+                    || pointer_display
+                        .is_some_and(|id| monitors::input_area(&inputs_for_input, id).is_none()))
+                {
+                    continue;
+                }
 
                 // 任意远端键鼠事件立刻唤醒 60 FPS 全速响应，并同步左键拖拽状态（拖窗期间让路 60fps 硬编）
                 last_input_for_in.store(now_us(), Ordering::Relaxed);
@@ -736,7 +779,24 @@ async fn session(
                     synced_size = cur_size;
                     injector.set_display_size(cur_size);
                 }
-                if let Err(e) = injector.inject(ev) {
+                let result = match ev {
+                    InputEvent::MouseMoveOnDisplay { display_id, x, y } => {
+                        pointer_display = Some(display_id);
+                        let result = monitors::input_area(&inputs_for_input, display_id)
+                            .context("副屏已关闭或暂不可用")
+                            .and_then(|area| injector.move_on_display(area, x, y));
+                        pointer_ready = result.is_ok();
+                        result
+                    }
+                    InputEvent::MouseMoveAbs { .. } => {
+                        pointer_display = None;
+                        let result = injector.inject(ev);
+                        pointer_ready = result.is_ok();
+                        result
+                    }
+                    _ => injector.inject(ev),
+                };
+                if let Err(e) = result {
                     let should_log = last_warn
                         .map(|t| t.elapsed() >= Duration::from_secs(5))
                         .unwrap_or(true);
@@ -767,7 +827,14 @@ async fn session(
             Err(e) => Err(e.into()),
         },
         result = input => result,
-        result = video(conn, capture, mode_atomic, force_idr, last_input_us, left_button_down, active_desktop_size, display_epoch_for_video) => result,
+        result = async {
+            let mut stream = conn.open_uni().await?;
+            video(&mut stream, capture, video_settings, VideoOutput::Primary {
+                force_idr,
+                desktop_size: active_desktop_size,
+                display_epoch: display_epoch_for_video,
+            }).await
+        } => result,
         _ = conn.closed() => Ok(()),
         _ = session_shutdown.changed() => Ok(()),
     };
@@ -875,18 +942,33 @@ fn take_next_mature_refine_chunk(
     (chunk, any_remaining)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn video(
-    conn: &QuicConnection,
-    mut capture: Box<dyn ScreenCapturer>,
-    mode_atomic: Arc<AtomicU8>,
-    force_idr: Arc<AtomicBool>,
+#[derive(Clone)]
+struct VideoSettings {
+    mode: Arc<AtomicU8>,
     last_input_us: Arc<AtomicU64>,
     left_button_down: Arc<AtomicBool>,
-    active_desktop_size: Arc<AtomicU64>,
-    display_epoch: Arc<AtomicU64>,
+}
+
+enum VideoOutput {
+    Primary {
+        force_idr: Arc<AtomicBool>,
+        desktop_size: Arc<AtomicU64>,
+        display_epoch: Arc<AtomicU64>,
+    },
+    Secondary(monitors::InputArea),
+}
+
+async fn video(
+    stream: &mut SendStream,
+    mut capture: Box<dyn ScreenCapturer>,
+    settings: VideoSettings,
+    output: VideoOutput,
 ) -> Result<()> {
-    let mut stream = conn.open_uni().await?;
+    let VideoSettings {
+        mode: mode_atomic,
+        last_input_us,
+        left_button_down,
+    } = settings;
     let (tx, mut rx) = mpsc::channel::<VideoFramePacket>(4);
 
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -992,6 +1074,7 @@ async fn video(
                 Ok(true)
             };
 
+        let mut last_area = None;
         while !tx.is_closed() {
             let cur_mode = u8_to_color_mode(mode_atomic.load(Ordering::Relaxed));
             if cur_mode != last_mode {
@@ -1005,13 +1088,22 @@ async fn video(
                     need_h264_idr = true;
                 }
             }
-            if force_idr.swap(false, Ordering::Relaxed) {
+            if matches!(&output, VideoOutput::Primary { force_idr, .. }
+                if force_idr.swap(false, Ordering::Relaxed))
+            {
                 need_h264_idr = true;
                 ambient_small_streak = 0;
             }
 
             // 16ms 捕获节拍：既有 60fps 极速响应，也能在局部静止 120ms 时及时触发 4:4:4 锐化补帧
             let captured = capture.capture_in_place(16)?;
+            if let VideoOutput::Secondary(shared) = &output {
+                let area = capture.input_area();
+                if area != last_area {
+                    *shared.lock().unwrap() = area;
+                    last_area = area;
+                }
+            }
             let tick_ms = elapsed_ms();
 
             // 检测采集器分辨率热切换（来自远端切换分辨率或本机显示设置变更），无缝原地重建编码器！
@@ -1034,9 +1126,18 @@ async fn video(
                 need_h264_idr = true;
                 ambient_small_streak = 0;
                 tile_encoder.reset();
-                active_desktop_size
-                    .store(((width as u64) << 32) | (height as u64), Ordering::Relaxed);
-                display_epoch.fetch_add(1, Ordering::Relaxed);
+                if let VideoOutput::Primary {
+                    desktop_size,
+                    display_epoch,
+                    ..
+                } = &output
+                {
+                    desktop_size.store(
+                        (u64::from(width) << 32) | u64::from(height),
+                        Ordering::Relaxed,
+                    );
+                    display_epoch.fetch_add(1, Ordering::Relaxed);
+                }
                 hw_encoder = match create_video_encoder(VideoEncoderConfig::for_display(width, height)) {
                     Ok(enc) => {
                         tracing::info!(
@@ -1378,7 +1479,7 @@ async fn video(
     });
 
     while let Some(packet) = rx.recv().await {
-        write_framed_msg(&mut stream, &packet).await?;
+        write_framed_msg(stream, &packet).await?;
     }
     worker.await??;
     Err(anyhow!("采集器已停止"))

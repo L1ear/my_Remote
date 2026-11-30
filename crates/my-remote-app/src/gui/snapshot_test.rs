@@ -189,6 +189,8 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         link_mode: LinkMode::LanDirect,
         display_state: None,
         privacy_state: None,
+        monitors: Vec::new(),
+        display_frames: Default::default(),
         remote_cursor: ResolvedCursor::Standard(StandardCursor::Default),
         clipboard_transfer: None,
     }

@@ -2,7 +2,7 @@
 
 use crate::{keymap::CoderKeymapTranslator, InputInjector};
 use anyhow::{bail, ensure, Result};
-use my_remote_proto::{InputEvent, KeymapProfile, LogicalKey, MouseButton};
+use my_remote_proto::{DisplayInputArea, InputEvent, KeymapProfile, LogicalKey, MouseButton};
 use std::ffi::c_void;
 use std::process::Command;
 use std::ptr;
@@ -421,6 +421,43 @@ impl MacOsInjector {
         error.map_or(Ok(()), Err)
     }
 
+    fn move_pointer(&mut self, pt: CGPoint) -> Result<()> {
+        unsafe {
+            let dx = (pt.x - self.last_cursor_pt.x).round() as i64;
+            let dy = (pt.y - self.last_cursor_pt.y).round() as i64;
+            self.last_cursor_pt = pt;
+            if self.buttons_down.iter().any(|&b| b)
+                && ((pt.x - self.last_click_pt.x).abs() > 6.0
+                    || (pt.y - self.last_click_pt.y).abs() > 6.0)
+            {
+                self.click_count = 1;
+            }
+            let (ev_type, cg_btn) = if self.buttons_down[0] {
+                (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
+            } else if self.buttons_down[1] {
+                (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
+            } else if self.buttons_down[2] {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
+            } else if self.buttons_down[3] {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 3)
+            } else if self.buttons_down[4] {
+                (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 4)
+            } else {
+                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
+            };
+
+            let ev = CGEventCreateMouseEvent(self.event_source, ev_type, pt, cg_btn);
+            ensure!(!ev.is_null(), "CGEventCreateMouseEvent 返回空");
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
+            if cg_btn >= 2 {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, i64::from(cg_btn));
+            }
+            self.post_with_flags(ev);
+            Ok(())
+        }
+    }
+
     fn send(&mut self, event: &InputEvent) -> Result<()> {
         // 注意：切勿在此处用 `is_accessibility_trusted()` (`AXIsProcessTrusted`) 拦截返回错误！
         // macOS `HIServices` / `TCC.framework` 会在进程内缓存初始 `authValue=0`，若提前 bail 会导致用户在
@@ -431,44 +468,9 @@ impl MacOsInjector {
 
             match *event {
                 InputEvent::MouseMoveAbs { x, y } => {
-                    let pt = self.map_pixel_to_global_point(x, y)?;
-                    let dx = (pt.x - self.last_cursor_pt.x).round() as i64;
-                    let dy = (pt.y - self.last_cursor_pt.y).round() as i64;
-                    self.last_cursor_pt = pt;
-                    if self.buttons_down.iter().any(|&b| b)
-                        && ((pt.x - self.last_click_pt.x).abs() > 6.0
-                            || (pt.y - self.last_click_pt.y).abs() > 6.0)
-                    {
-                        self.click_count = 1;
-                    }
-                    let (ev_type, cg_btn) = if self.buttons_down[0] {
-                        (K_CG_EVENT_LEFT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_LEFT)
-                    } else if self.buttons_down[1] {
-                        (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_RIGHT)
-                    } else if self.buttons_down[2] {
-                        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, K_CG_MOUSE_BUTTON_CENTER)
-                    } else if self.buttons_down[3] {
-                        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 3)
-                    } else if self.buttons_down[4] {
-                        (K_CG_EVENT_OTHER_MOUSE_DRAGGED, 4)
-                    } else {
-                        (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT)
-                    };
-
-                    let ev = CGEventCreateMouseEvent(source, ev_type, pt, cg_btn);
-                    ensure!(!ev.is_null(), "CGEventCreateMouseEvent 返回空");
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
-                    if cg_btn >= 2 {
-                        CGEventSetIntegerValueField(
-                            ev,
-                            K_CG_MOUSE_EVENT_BUTTON_NUMBER,
-                            i64::from(cg_btn),
-                        );
-                    }
-                    self.post_with_flags(ev);
-                    Ok(())
+                    self.move_pointer(self.map_pixel_to_global_point(x, y)?)
                 }
+                InputEvent::MouseMoveOnDisplay { .. } => anyhow::bail!("副屏坐标需要显示器边界"),
                 InputEvent::MouseButton { button, pressed } => {
                     let (idx, cg_btn) = Self::button_index_and_cg(button);
                     self.buttons_down[idx] = pressed;
@@ -577,6 +579,11 @@ impl InputInjector for MacOsInjector {
         if size.0 > 0 && size.1 > 0 {
             self.size = size;
         }
+    }
+
+    fn move_on_display(&mut self, area: DisplayInputArea, x: i32, y: i32) -> Result<()> {
+        let (x, y) = area.map_pixel(x, y)?;
+        self.move_pointer(CGPoint { x, y })
     }
 
     fn inject(&mut self, event: InputEvent) -> Result<()> {

@@ -16,22 +16,23 @@ use my_remote_media::tile_codec::{
 };
 use my_remote_media::video_codec::{create_video_decoder, Nv12Frame, VideoDecoder};
 use my_remote_net::nic_filter::enumerate_nics;
-use my_remote_net::quic_transport::{QuicConnection, QuicViewerClient};
+use my_remote_net::quic_transport::{QuicConnection, QuicViewerClient, RecvStream, SendStream};
 use my_remote_net::run_network_doctor;
 use my_remote_proto::*;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
 
 /// 发送给 winit 主事件循环的轻量唤醒事件
 #[derive(Debug, Clone, Copy)]
 pub enum GuiWake {
     StateChanged,
-    VideoFrame,
+    VideoFrame(Option<u32>),
     WebIpc,
     #[cfg(windows)]
     SyncHubDpi,
@@ -55,8 +56,19 @@ pub struct FrameBufferState {
     pub pending_nv12: Option<(Nv12Frame, Vec<DirtyRect>)>,
     pub period_bytes: u64,
     pub period_frames: u64,
+    pub fps: f64,
+    pub mbps: f64,
     pub total_frames: u64,
     pub generation: u64,
+}
+
+impl std::fmt::Debug for FrameBufferState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameBufferState")
+            .field("desktop_size", &self.desktop_size)
+            .field("total_frames", &self.total_frames)
+            .finish_non_exhaustive()
+    }
 }
 
 #[allow(dead_code)]
@@ -143,6 +155,8 @@ pub struct ConnectedSessionInfo {
     pub display_state: Option<RemoteDisplayState>,
     /// 远端会话隐私屏保与断开自动锁屏实时状态（由被控端控制流推送）
     pub privacy_state: Option<RemotePrivacyState>,
+    pub monitors: Vec<RemoteMonitor>,
+    pub display_frames: HashMap<u32, Arc<Mutex<FrameBufferState>>>,
     /// 远端实时鼠标光标形态（标准矢量光标 / 自定义 RGBA 位图 / 隐藏）
     pub remote_cursor: ResolvedCursor,
     /// 独立 QUIC Stream 3 上的图片/文件剪贴板分块传输实时进度（用于 HUD 轻量进度条）
@@ -231,6 +245,10 @@ pub enum EngineCommand {
     },
     SetViewOnly(bool),
     SetColorMode(ColorMode),
+    SetRemoteDisplayOpen {
+        display_id: u32,
+        open: bool,
+    },
     /// 实时切换远端主机显示器分辨率 / 系统 DPI 缩放 / 断连自动恢复 / 线框拖窗开关
     SetRemoteDisplayConfig {
         width: Option<u32>,
@@ -364,6 +382,7 @@ struct RunningHost {
 struct ActiveSessionTask {
     cancel_tx: watch::Sender<bool>,
     ctrl_tx: mpsc::Sender<ControlMsg>,
+    display_tx: mpsc::Sender<(u32, bool)>,
     task: JoinHandle<()>,
 }
 
@@ -938,6 +957,7 @@ impl EngineRuntime {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::channel::<ControlMsg>(32);
+        let (display_tx, display_rx) = mpsc::channel(32);
         let state = self.state.clone();
         let frames = self.frames.clone();
         let input_slot = self.input_tx.clone();
@@ -966,6 +986,7 @@ impl EngineRuntime {
                 cancel_rx,
                 ctrl_cmd_tx_for_task,
                 ctrl_cmd_rx,
+                display_rx,
                 state.clone(),
                 frames,
                 input_slot.clone(),
@@ -1011,6 +1032,7 @@ impl EngineRuntime {
         self.active_session = Some(ActiveSessionTask {
             cancel_tx,
             ctrl_tx: ctrl_cmd_tx,
+            display_tx,
             task,
         });
     }
@@ -1175,6 +1197,7 @@ async fn run_viewer_session_task(
     mut cancel_rx: watch::Receiver<bool>,
     ctrl_cmd_tx: mpsc::Sender<ControlMsg>,
     mut ctrl_cmd_rx: mpsc::Receiver<ControlMsg>,
+    display_rx: mpsc::Receiver<(u32, bool)>,
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
     input_slot: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
@@ -1255,13 +1278,11 @@ async fn run_viewer_session_task(
         }
     }
 
-    let conn = connected_conn.ok_or_else(|| {
-        last_err.unwrap_or_else(|| anyhow!("无法连接到 {}", target_addr))
-    })?;
+    let mut conn = connected_conn
+        .ok_or_else(|| last_err.unwrap_or_else(|| anyhow!("无法连接到 {}", target_addr)))?;
 
     set_stage("正在完成同网安全握手与 60fps 硬件流 + 4:4:4 协商...");
-    let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
-    let hello = ClientHello {
+    let mut hello = ClientHello {
         protocol_version: DESKTOP_PROTOCOL_VERSION,
         client_name: local_hostname(),
         client_os: PlatformOs::current(),
@@ -1269,10 +1290,13 @@ async fn run_viewer_session_task(
         preferred_color_mode: ColorMode::BuildToLossless444,
         preferred_keymap: KeymapProfile::Native,
     };
-    write_framed_msg(&mut ctrl_tx, &hello).await?;
-
-    let welcome: HostWelcome =
-        timeout(Duration::from_secs(10), read_framed_msg_limited(&mut ctrl_rx, 4096)).await??;
+    let (mut ctrl_tx, mut ctrl_rx, mut welcome) = exchange_desktop_hello(&conn, &hello).await?;
+    if rejected_by_legacy_host(&welcome) {
+        conn.close(0u32.into(), b"retry legacy desktop protocol");
+        hello.protocol_version = LEGACY_DESKTOP_PROTOCOL_VERSION;
+        conn = timeout(Duration::from_secs(10), client.connect(target_addr)).await??;
+        (ctrl_tx, ctrl_rx, welcome) = exchange_desktop_hello(&conn, &hello).await?;
+    }
     if !welcome.accepted {
         conn.close(0u32.into(), b"auth rejected");
         let reason = welcome.reason.unwrap_or_else(|| "被控端拒绝连接".to_string());
@@ -1289,10 +1313,7 @@ async fn run_viewer_session_task(
 
     let desktop = (welcome.display_width, welcome.display_height);
     anyhow::ensure!(
-        desktop.0 > 0
-            && desktop.1 > 0
-            && desktop.0.max(desktop.1) <= 8192
-            && u64::from(desktop.0) * u64::from(desktop.1) <= 16_777_216,
+        crate::desktop_size_supported(desktop),
         "不支持的远端桌面分辨率 {}×{}",
         desktop.0,
         desktop.1
@@ -1372,13 +1393,12 @@ async fn run_viewer_session_task(
         .replace(clipboard_sync.clone());
     drop(prev_clip);
 
-    let clip_stream_conn = conn.clone();
+    // Reserve the clipboard stream before the GUI can open any display streams.
+    let (clip_tx, clip_rx) = conn.open_bi().await?;
     let clip_stream_sync = clipboard_sync.clone();
     let clip_stream_task = tokio::spawn(async move {
-        if let Ok((clip_tx, clip_rx)) = clip_stream_conn.open_bi().await {
-            let _ = clip_tx.set_priority(-10);
-            let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
-        }
+        let _ = clip_tx.set_priority(-10);
+        let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
     });
 
     let initial_mode = peer_modes
@@ -1415,6 +1435,8 @@ async fn run_viewer_session_task(
             link_mode: initial_mode,
             display_state: None,
             privacy_state: None,
+            monitors: Vec::new(),
+            display_frames: HashMap::new(),
             remote_cursor: ResolvedCursor::default(),
             clipboard_transfer: None,
         });
@@ -1464,6 +1486,23 @@ async fn run_viewer_session_task(
                     }
                     (ctrl_rx_wake)(GuiWake::StateChanged);
                 }
+                Ok(ControlMsg::MonitorList(list))
+                    if hello.protocol_version == DESKTOP_PROTOCOL_VERSION =>
+                {
+                    let mut displays = list;
+                    displays.truncate(MAX_ADDITIONAL_DISPLAYS);
+                    displays.retain(|m| {
+                        m.id >= 2 && crate::desktop_size_supported((m.width, m.height))
+                    });
+                    displays.sort_by_key(|m| m.id);
+                    displays.dedup_by_key(|m| m.id);
+                    if let SessionStatus::Connected(info) =
+                        &mut ctrl_rx_state.lock().unwrap().session_status
+                    {
+                        info.monitors = displays;
+                    }
+                    (ctrl_rx_wake)(GuiWake::StateChanged);
+                }
                 Ok(ControlMsg::CursorShape(upd)) => {
                     if let Ok(resolved) = cursor_cache.apply(upd) {
                         {
@@ -1490,310 +1529,93 @@ async fn run_viewer_session_task(
     // 防止高回报率鼠标洪峰堵死 Electron/Chromium 拖窗与 WM_SIZE 布局 IPC；
     // 任意点击/松键/滚轮/键盘事件前立刻冲刷最新坐标，保证 0px 点击偏差与 0ms 首发移动延迟。
     let in_conn = conn.clone();
-    let input_task = tokio::spawn(async move {
+    let mut input_task = tokio::spawn(async move {
         const MOUSE_MOVE_HOVER_INTERVAL: Duration = Duration::from_millis(8);
         const MOUSE_MOVE_DRAG_INTERVAL: Duration = Duration::from_millis(16);
         let mut stream = in_conn.open_uni().await?;
         let _ = stream.set_priority(10);
-        let mut pending_move: Option<(i32, i32)> = None;
-        let mut last_sent_move: Option<(i32, i32)> = None;
+        let mut pending_move: Option<InputEvent> = None;
+        let mut last_sent_move = None;
         let mut left_down = false;
         let mut last_move_sent_at = Instant::now() - MOUSE_MOVE_DRAG_INTERVAL;
-
         loop {
             let move_interval = if left_down {
                 MOUSE_MOVE_DRAG_INTERVAL
             } else {
                 MOUSE_MOVE_HOVER_INTERVAL
             };
-            let next_ev = if let Some((px, py)) = pending_move {
+            let next = if pending_move.is_some() {
                 let due = tokio::time::Instant::from_std(last_move_sent_at + move_interval);
                 tokio::select! {
                     biased;
-                    maybe_ev = in_rx.recv() => maybe_ev,
+                    ev = in_rx.recv() => ev,
                     _ = tokio::time::sleep_until(due) => {
-                        pending_move = None;
-                        if last_sent_move != Some((px, py)) {
-                            write_framed_msg(&mut stream, &InputEvent::MouseMoveAbs { x: px, y: py }).await?;
-                            last_sent_move = Some((px, py));
-                            last_move_sent_at = Instant::now();
-                        }
+                        let movement = pending_move.take().unwrap();
+                        write_framed_msg(&mut stream, &movement).await?;
+                        last_sent_move = Some(movement);
+                        last_move_sent_at = Instant::now();
                         continue;
                     }
                 }
             } else {
                 in_rx.recv().await
             };
-
-            let Some(ev) = next_ev else {
-                if let Some((px, py)) = pending_move.take() {
-                    if last_sent_move != Some((px, py)) {
-                        let _ = write_framed_msg(
-                            &mut stream,
-                            &InputEvent::MouseMoveAbs { x: px, y: py },
-                        )
-                        .await;
-                    }
+            if next.as_ref().is_some_and(InputEvent::is_absolute_move) {
+                let movement = next.unwrap();
+                if last_sent_move.as_ref() == Some(&movement) {
+                    pending_move = None;
+                } else if pending_move.is_none() && last_move_sent_at.elapsed() >= move_interval {
+                    write_framed_msg(&mut stream, &movement).await?;
+                    last_sent_move = Some(movement);
+                    last_move_sent_at = Instant::now();
+                } else {
+                    pending_move = Some(movement);
                 }
+                continue;
+            }
+            if let Some(movement) = pending_move.take() {
+                write_framed_msg(&mut stream, &movement).await?;
+                last_sent_move = Some(movement);
+                last_move_sent_at = Instant::now();
+            }
+            let Some(event) = next else {
                 break;
             };
-
-            match ev {
-                InputEvent::MouseMoveAbs { x, y } => {
-                    if pending_move.is_none()
-                        && last_sent_move != Some((x, y))
-                        && last_move_sent_at.elapsed() >= move_interval
-                    {
-                        write_framed_msg(&mut stream, &InputEvent::MouseMoveAbs { x, y }).await?;
-                        last_sent_move = Some((x, y));
-                        last_move_sent_at = Instant::now();
-                    } else if last_sent_move != Some((x, y)) {
-                        pending_move = Some((x, y));
-                    }
+            match &event {
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed,
+                } => left_down = *pressed,
+                InputEvent::ReleaseAll => {
+                    left_down = false;
+                    last_sent_move = None;
                 }
-                other => {
-                    match &other {
-                        InputEvent::MouseButton {
-                            button: my_remote_proto::MouseButton::Left,
-                            pressed,
-                        } => left_down = *pressed,
-                        InputEvent::ReleaseAll => left_down = false,
-                        _ => {}
-                    }
-                    if let Some((px, py)) = pending_move.take() {
-                        if last_sent_move != Some((px, py)) {
-                            write_framed_msg(
-                                &mut stream,
-                                &InputEvent::MouseMoveAbs { x: px, y: py },
-                            )
-                            .await?;
-                            last_sent_move = Some((px, py));
-                            last_move_sent_at = Instant::now();
-                        }
-                    }
-                    write_framed_msg(&mut stream, &other).await?;
-                }
+                _ => {}
             }
+            write_framed_msg(&mut stream, &event).await?;
         }
         Ok::<(), anyhow::Error>(())
     });
 
-    // 视频接收与无锁解码任务（网络读取 -> 专用线程无锁硬解/多核 4:4:4 解码 -> <0.1ms 锁内交付渲染）
     let vid_conn = conn.clone();
     let vid_frames = frames.clone();
     let vid_state = state.clone();
     let vid_wake = wake.clone();
-    let video_task = tokio::spawn(async move {
-        let mut stream = vid_conn.accept_uni().await?;
-        let (pkt_tx, mut pkt_rx) = mpsc::channel::<VideoFramePacket>(6);
-
-        let dec_frames = vid_frames.clone();
-        let dec_state = vid_state.clone();
-        let dec_wake = vid_wake.clone();
-        let dec_ctrl_tx = ctrl_cmd_tx.clone();
-        let decode_worker = tokio::task::spawn_blocking(move || -> Result<()> {
-            let mut cur_desktop = desktop;
-            let mut pending_res_switch = false;
-            let mut h264_decoder: Option<Box<dyn VideoDecoder>> = None;
-            let mut tile_cache = Tile444Cache::new();
-            let mut h264_backend_logged = false;
-
-            let rects_overlap = |a: DirtyRect, b: DirtyRect| -> bool {
-                a.x < b.x.saturating_add(b.width)
-                    && b.x < a.x.saturating_add(a.width)
-                    && a.y < b.y.saturating_add(b.height)
-                    && b.y < a.y.saturating_add(a.height)
-            };
-
-            while let Some(packet) = pkt_rx.blocking_recv() {
-                let pkt_dims = (packet.screen_width, packet.screen_height);
-                let pkt_bytes: u64 = packet.tiles.iter().map(|t| t.data.len() as u64).sum();
-
-                if pkt_dims != cur_desktop {
-                    tracing::info!(
-                        "主控端收到远端分辨率热切换: {}×{} -> {}×{}",
-                        cur_desktop.0,
-                        cur_desktop.1,
-                        pkt_dims.0,
-                        pkt_dims.1
-                    );
-                    cur_desktop = pkt_dims;
-                    pending_res_switch = true;
-                    // 彻底重置硬件解码器与 4:4:4 瓦片缓存，杜绝旧 SPS/PPS 或旧分辨率纹理残留；
-                    // 但先保持旧画面直到新分辨率首帧解码产出后再原子切换，彻底消除切换瞬间黑屏闪动！
-                    h264_decoder = None;
-                    tile_cache.clear();
-                    let _ = dec_ctrl_tx.try_send(ControlMsg::QueryDisplayState);
-                }
-
-                match packet.codec {
-                    FrameCodec::H264AnnexB => {
-                        let Some(primary) = packet.tiles.first() else {
-                            continue;
-                        };
-                        let enc_w = primary.rect.width;
-                        let enc_h = primary.rect.height;
-                        let dirty_hints: Vec<DirtyRect> =
-                            packet.tiles[1..].iter().map(|t| t.rect).collect();
-
-                        if h264_decoder.is_none() {
-                            let dec = create_video_decoder()?;
-                            if !h264_backend_logged {
-                                tracing::info!("控制端已激活硬件 H.264 解码器: {}", dec.backend_name());
-                                h264_backend_logged = true;
-                            }
-                            h264_decoder = Some(dec);
-                        }
-
-                        // 完全在锁外执行 H.264 解码！
-                        let dec = h264_decoder.as_mut().unwrap();
-                        dec.configure_dimensions(enc_w, enc_h)?;
-                        if let Some(nv12) = dec.decode(&primary.data, packet.timestamp_us)? {
-                            let mut switched = false;
-                            let mut fb = dec_frames.lock().unwrap();
-                            if pending_res_switch {
-                                fb.decoder = Tile444Decoder::new();
-                                fb.desktop_size = pkt_dims;
-                                fb.pending_lossless_rects.clear();
-                                fb.pending_nv12 = None;
-                                fb.generation = fb.generation.wrapping_add(1);
-                                pending_res_switch = false;
-                                switched = true;
-                            }
-                            let wake_needed = switched
-                                || (fb.pending_nv12.is_none()
-                                    && fb.pending_lossless_rects.is_empty());
-                            // 若有未渲染的旧 NV12 帧，合并脏区提示后替换为最新帧，确保零堆积延迟
-                            let merged_hints = match fb.pending_nv12.take() {
-                                Some((_, prev_hints))
-                                    if !prev_hints.is_empty() && !dirty_hints.is_empty() =>
-                                {
-                                    let mut all = prev_hints;
-                                    all.extend(dirty_hints);
-                                    all
-                                }
-                                Some(_) => Vec::new(),
-                                None => dirty_hints,
-                            };
-                            if merged_hints.is_empty() {
-                                fb.pending_lossless_rects.clear();
-                            } else if !fb.pending_lossless_rects.is_empty() {
-                                // 丢弃与最新 H.264 运动区域重叠的旧 4:4:4 排队瓦片，避免回退旧画面
-                                fb.pending_lossless_rects
-                                    .retain(|r| !merged_hints.iter().any(|h| rects_overlap(*r, *h)));
-                            }
-                            fb.pending_nv12 = Some((nv12, merged_hints));
-                            fb.period_bytes += pkt_bytes;
-                            fb.period_frames += 1;
-                            fb.total_frames += 1;
-                            drop(fb);
-                            if switched {
-                                if let SessionStatus::Connected(info) =
-                                    &mut dec_state.lock().unwrap().session_status
-                                {
-                                    info.desktop_size = pkt_dims;
-                                }
-                                (dec_wake)(GuiWake::StateChanged);
-                            } else if wake_needed {
-                                (dec_wake)(GuiWake::VideoFrame);
-                            }
-                        } else {
-                            let mut fb = dec_frames.lock().unwrap();
-                            fb.period_bytes += pkt_bytes;
-                        }
-                    }
-                    FrameCodec::Lossless444BatchZstd => {
-                        // 完全在锁外执行共享字典单次 Zstd 解压 + 8192-LRU 零拷贝缓存命中！
-                        let (decoded_tiles, _stats) =
-                            decode_batch_packet_with_cache(&packet, &mut tile_cache)?;
-                        let mut switched = false;
-                        let mut fb = dec_frames.lock().unwrap();
-                        if pending_res_switch && !decoded_tiles.is_empty() {
-                            fb.decoder = Tile444Decoder::new();
-                            fb.desktop_size = pkt_dims;
-                            fb.pending_lossless_rects.clear();
-                            fb.pending_nv12 = None;
-                            fb.generation = fb.generation.wrapping_add(1);
-                            pending_res_switch = false;
-                            switched = true;
-                        }
-                        let wake_needed = switched
-                            || (fb.pending_nv12.is_none()
-                                && fb.pending_lossless_rects.is_empty());
-                        fb.decoder
-                            .blit_decoded_tiles(pkt_dims.0, pkt_dims.1, &decoded_tiles)?;
-                        for tile in &decoded_tiles {
-                            fb.pending_lossless_rects.push(tile.rect);
-                        }
-                        fb.period_bytes += pkt_bytes;
-                        fb.period_frames += 1;
-                        fb.total_frames += 1;
-                        drop(fb);
-                        if switched {
-                            if let SessionStatus::Connected(info) =
-                                &mut dec_state.lock().unwrap().session_status
-                            {
-                                info.desktop_size = pkt_dims;
-                            }
-                            (dec_wake)(GuiWake::StateChanged);
-                        } else if wake_needed && !decoded_tiles.is_empty() {
-                            (dec_wake)(GuiWake::VideoFrame);
-                        }
-                    }
-                    FrameCodec::Lossless444TileZstd => {
-                        // 完全在锁外执行 rayon 多核并行 + TLS 复用 Zstd 解码（兼容旧包格式）
-                        let decoded_tiles = decode_packet_tiles_parallel(&packet)?;
-                        let mut switched = false;
-                        let mut fb = dec_frames.lock().unwrap();
-                        if pending_res_switch && !decoded_tiles.is_empty() {
-                            fb.decoder = Tile444Decoder::new();
-                            fb.desktop_size = pkt_dims;
-                            fb.pending_lossless_rects.clear();
-                            fb.pending_nv12 = None;
-                            fb.generation = fb.generation.wrapping_add(1);
-                            pending_res_switch = false;
-                            switched = true;
-                        }
-                        let wake_needed = switched
-                            || (fb.pending_nv12.is_none()
-                                && fb.pending_lossless_rects.is_empty());
-                        fb.decoder
-                            .blit_decoded_tiles(pkt_dims.0, pkt_dims.1, &decoded_tiles)?;
-                        for tile in &decoded_tiles {
-                            fb.pending_lossless_rects.push(tile.rect);
-                        }
-                        fb.period_bytes += pkt_bytes;
-                        fb.period_frames += 1;
-                        fb.total_frames += 1;
-                        drop(fb);
-                        if switched {
-                            if let SessionStatus::Connected(info) =
-                                &mut dec_state.lock().unwrap().session_status
-                            {
-                                info.desktop_size = pkt_dims;
-                            }
-                            (dec_wake)(GuiWake::StateChanged);
-                        } else if wake_needed && !decoded_tiles.is_empty() {
-                            (dec_wake)(GuiWake::VideoFrame);
-                        }
-                    }
-                    other => {
-                        return Err(anyhow!("暂不支持的视频编码格式: {:?}", other));
-                    }
-                }
-            }
-            Ok(())
-        });
-
-        while let Ok(packet) = read_framed_msg::<_, VideoFramePacket>(&mut stream).await {
-            if pkt_tx.send(packet).await.is_err() {
-                break;
-            }
-        }
-        drop(pkt_tx);
-        decode_worker.await??;
-        Ok::<(), anyhow::Error>(())
+    let vid_ctrl = ctrl_cmd_tx.clone();
+    let mut video_task = tokio::spawn(async move {
+        let stream = vid_conn.accept_uni().await?;
+        receive_video(
+            stream,
+            vid_frames,
+            desktop,
+            vid_wake,
+            None,
+            Some((vid_state, vid_ctrl)),
+        )
+        .await
     });
+
+    let display_task = drive_display_windows(conn.clone(), display_rx, state.clone(), wake.clone());
 
     // 每秒遥测更新任务（RTT / FPS / Mbps / P2P 状态）
     let stat_conn = conn.clone();
@@ -1830,6 +1652,13 @@ async fn run_viewer_session_task(
                     info.fps = fps;
                     info.mbps = mbps;
                     info.link_mode = mode;
+                    for frames in info.display_frames.values() {
+                        let mut frames = frames.lock().unwrap();
+                        frames.fps = std::mem::take(&mut frames.period_frames) as f64 / secs;
+                        frames.mbps = std::mem::take(&mut frames.period_bytes) as f64 * 8.0
+                            / secs
+                            / 1_000_000.0;
+                    }
                 } else {
                     break;
                 }
@@ -1840,21 +1669,24 @@ async fn run_viewer_session_task(
 
     let result: Result<SessionEnd> = tokio::select! {
         _ = cancel_rx.changed() => Ok(SessionEnd::ClosedByUser),
-        res = video_task => match res {
+        res = &mut video_task => match res {
             Ok(Ok(())) => Ok(SessionEnd::ClosedByUser),
             Ok(Err(e)) => Err(e),
             Err(e) => Err(anyhow!("视频解码任务异常: {e}")),
         },
-        res = input_task => match res {
+        res = &mut input_task => match res {
             Ok(Ok(())) => Ok(SessionEnd::ClosedByUser),
             Ok(Err(e)) => Err(e),
             Err(e) => Err(anyhow!("键鼠发送任务异常: {e}")),
         },
+        _ = display_task => Ok(SessionEnd::ClosedByUser),
         reason = conn.closed() => Err(anyhow!("{reason}")),
     };
 
     conn.close(0u32.into(), b"session ended");
     let old_clip = clipboard_slot.lock().unwrap().take();
+    input_task.abort();
+    video_task.abort();
     ctrl_task.abort();
     ctrl_recv_task.abort();
     clip_stream_task.abort();
@@ -1862,6 +1694,320 @@ async fn run_viewer_session_task(
     drop(old_clip);
     drop(clipboard_sync);
     result
+}
+
+fn rejected_by_legacy_host(welcome: &HostWelcome) -> bool {
+    !welcome.accepted
+        && welcome.reason.as_deref().is_some_and(|reason| {
+            reason.starts_with("桌面协议版本不匹配 (")
+                && reason.contains(&format!("被控端=v{}，", LEGACY_DESKTOP_PROTOCOL_VERSION))
+        })
+}
+
+async fn exchange_desktop_hello(
+    conn: &QuicConnection,
+    hello: &ClientHello,
+) -> Result<(SendStream, RecvStream, HostWelcome)> {
+    let (mut tx, mut rx) = conn.open_bi().await?;
+    write_framed_msg(&mut tx, hello).await?;
+    let welcome = timeout(
+        Duration::from_secs(10),
+        read_framed_msg_limited(&mut rx, 4096),
+    )
+    .await??;
+    Ok((tx, rx, welcome))
+}
+
+async fn drive_display_windows(
+    conn: QuicConnection,
+    mut requests: mpsc::Receiver<(u32, bool)>,
+    state: Arc<Mutex<EngineUiSnapshot>>,
+    wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
+) {
+    let mut streams = JoinSet::new();
+    let mut active: HashMap<u32, (tokio::task::AbortHandle, Arc<AtomicBool>)> = HashMap::new();
+    loop {
+        tokio::select! {
+            request = requests.recv() => match request {
+                Some((id, true)) => {
+                    let supported = matches!(&state.lock().unwrap().session_status,
+                        SessionStatus::Connected(info) if info.monitors.iter().any(|m| m.id == id));
+                    if supported && !active.contains_key(&id) {
+                        let (conn, state, wake) = (conn.clone(), state.clone(), wake.clone());
+                        let closing = Arc::new(AtomicBool::new(false));
+                        let worker_closing = closing.clone();
+                        let worker = streams.spawn(async move {
+                            (id, receive_display(conn, id, state, wake, worker_closing).await)
+                        });
+                        active.insert(id, (worker, closing));
+                    }
+                }
+                Some((id, false)) => {
+                    if let Some((worker, closing)) = active.remove(&id) {
+                        closing.store(true, Ordering::Release);
+                        worker.abort();
+                    }
+                    finish_display_window(id, &state, None);
+                    (wake)(GuiWake::StateChanged);
+                }
+                None => break,
+            },
+            Some(result) = streams.join_next_with_id(), if !streams.is_empty() => {
+                if let Ok((task_id, (id, result))) = result {
+                    if active.get(&id).is_some_and(|(worker, _)| worker.id() == task_id) {
+                        active.remove(&id);
+                        finish_display_window(id, &state, result.err());
+                        (wake)(GuiWake::StateChanged);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn finish_display_window(id: u32, state: &Mutex<EngineUiSnapshot>, error: Option<anyhow::Error>) {
+    let mut snapshot = state.lock().unwrap();
+    if let SessionStatus::Connected(info) = &mut snapshot.session_status {
+        info.display_frames.remove(&id);
+        if let Some(error) = error {
+            snapshot.toast = Some((format!("屏幕 {id}：{error:#}"), true));
+        }
+    }
+}
+
+async fn receive_display(
+    conn: QuicConnection,
+    id: u32,
+    state: Arc<Mutex<EngineUiSnapshot>>,
+    wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
+    closing: Arc<AtomicBool>,
+) -> Result<()> {
+    let (mut request, mut stream) = conn.open_bi().await?;
+    write_framed_msg(&mut request, &id).await?;
+    let reply: std::result::Result<(u32, u32), String> = timeout(
+        Duration::from_secs(8),
+        read_framed_msg_limited(&mut stream, 4096),
+    )
+    .await??;
+    let size = reply.map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(crate::desktop_size_supported(size), "无效的副屏尺寸");
+    let frames = Arc::new(Mutex::new(FrameBufferState {
+        desktop_size: size,
+        generation: 1,
+        ..Default::default()
+    }));
+    {
+        let mut snapshot = state.lock().unwrap();
+        if closing.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let SessionStatus::Connected(info) = &mut snapshot.session_status else {
+            return Ok(());
+        };
+        info.display_frames.insert(id, frames.clone());
+    }
+    (wake)(GuiWake::StateChanged);
+    receive_video(stream, frames, size, wake, Some(id), None).await?;
+    anyhow::bail!("副屏连接已结束，可重新打开")
+}
+
+type PrimaryVideoState = (Arc<Mutex<EngineUiSnapshot>>, mpsc::Sender<ControlMsg>);
+
+async fn receive_video(
+    mut stream: RecvStream,
+    frames: Arc<Mutex<FrameBufferState>>,
+    desktop: (u32, u32),
+    wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
+    display_id: Option<u32>,
+    primary: Option<PrimaryVideoState>,
+) -> Result<()> {
+    let (pkt_tx, mut pkt_rx) = mpsc::channel::<VideoFramePacket>(6);
+
+    let mut decode_worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut cur_desktop = desktop;
+        let mut pending_res_switch = false;
+        let mut h264_decoder: Option<Box<dyn VideoDecoder>> = None;
+        let mut tile_cache = Tile444Cache::new();
+        let mut h264_backend_logged = false;
+
+        let rects_overlap = |a: DirtyRect, b: DirtyRect| -> bool {
+            a.x < b.x.saturating_add(b.width)
+                && b.x < a.x.saturating_add(a.width)
+                && a.y < b.y.saturating_add(b.height)
+                && b.y < a.y.saturating_add(a.height)
+        };
+
+        while let Some(packet) = pkt_rx.blocking_recv() {
+            let pkt_dims = (packet.screen_width, packet.screen_height);
+            anyhow::ensure!(
+                crate::desktop_size_supported(pkt_dims),
+                "不支持的远端桌面分辨率 {}×{}",
+                pkt_dims.0,
+                pkt_dims.1
+            );
+            let pkt_bytes: u64 = packet.tiles.iter().map(|t| t.data.len() as u64).sum();
+
+            if pkt_dims != cur_desktop {
+                tracing::info!(
+                    "主控端收到远端分辨率热切换: {}×{} -> {}×{}",
+                    cur_desktop.0,
+                    cur_desktop.1,
+                    pkt_dims.0,
+                    pkt_dims.1
+                );
+                cur_desktop = pkt_dims;
+                pending_res_switch = true;
+                // 彻底重置硬件解码器与 4:4:4 瓦片缓存，杜绝旧 SPS/PPS 或旧分辨率纹理残留；
+                // 但先保持旧画面直到新分辨率首帧解码产出后再原子切换，彻底消除切换瞬间黑屏闪动！
+                h264_decoder = None;
+                tile_cache.clear();
+                if let Some((_, ctrl)) = &primary {
+                    let _ = ctrl.try_send(ControlMsg::QueryDisplayState);
+                }
+            }
+
+            match packet.codec {
+                FrameCodec::H264AnnexB => {
+                    let Some(encoded) = packet.tiles.first() else {
+                        continue;
+                    };
+                    let enc_w = encoded.rect.width;
+                    let enc_h = encoded.rect.height;
+                    let dirty_hints: Vec<DirtyRect> =
+                        packet.tiles[1..].iter().map(|t| t.rect).collect();
+
+                    if h264_decoder.is_none() {
+                        let dec = create_video_decoder()?;
+                        if !h264_backend_logged {
+                            tracing::info!("控制端已激活硬件 H.264 解码器: {}", dec.backend_name());
+                            h264_backend_logged = true;
+                        }
+                        h264_decoder = Some(dec);
+                    }
+
+                    // 完全在锁外执行 H.264 解码！
+                    let dec = h264_decoder.as_mut().unwrap();
+                    dec.configure_dimensions(enc_w, enc_h)?;
+                    if let Some(nv12) = dec.decode(&encoded.data, packet.timestamp_us)? {
+                        let mut switched = false;
+                        let mut fb = frames.lock().unwrap();
+                        if pending_res_switch {
+                            fb.decoder = Tile444Decoder::new();
+                            fb.desktop_size = pkt_dims;
+                            fb.pending_lossless_rects.clear();
+                            fb.pending_nv12 = None;
+                            fb.generation = fb.generation.wrapping_add(1);
+                            pending_res_switch = false;
+                            switched = true;
+                        }
+                        let wake_needed = switched
+                            || (fb.pending_nv12.is_none() && fb.pending_lossless_rects.is_empty());
+                        // 若有未渲染的旧 NV12 帧，合并脏区提示后替换为最新帧，确保零堆积延迟
+                        let merged_hints = match fb.pending_nv12.take() {
+                            Some((_, prev_hints))
+                                if !prev_hints.is_empty() && !dirty_hints.is_empty() =>
+                            {
+                                let mut all = prev_hints;
+                                all.extend(dirty_hints);
+                                all
+                            }
+                            Some(_) => Vec::new(),
+                            None => dirty_hints,
+                        };
+                        if merged_hints.is_empty() {
+                            fb.pending_lossless_rects.clear();
+                        } else if !fb.pending_lossless_rects.is_empty() {
+                            // 丢弃与最新 H.264 运动区域重叠的旧 4:4:4 排队瓦片，避免回退旧画面
+                            fb.pending_lossless_rects
+                                .retain(|r| !merged_hints.iter().any(|h| rects_overlap(*r, *h)));
+                        }
+                        fb.pending_nv12 = Some((nv12, merged_hints));
+                        fb.period_bytes += pkt_bytes;
+                        fb.period_frames += 1;
+                        fb.total_frames += 1;
+                        drop(fb);
+                        if switched {
+                            if let Some((state, _)) = &primary {
+                                if let SessionStatus::Connected(info) =
+                                    &mut state.lock().unwrap().session_status
+                                {
+                                    info.desktop_size = pkt_dims;
+                                }
+                            }
+                            (wake)(GuiWake::StateChanged);
+                        } else if wake_needed {
+                            (wake)(GuiWake::VideoFrame(display_id));
+                        }
+                    } else {
+                        let mut fb = frames.lock().unwrap();
+                        fb.period_bytes += pkt_bytes;
+                    }
+                }
+                FrameCodec::Lossless444BatchZstd | FrameCodec::Lossless444TileZstd => {
+                    // 完全在锁外执行 rayon 多核并行 + TLS 复用 Zstd 解码（兼容旧包格式）
+                    let decoded_tiles = if packet.codec == FrameCodec::Lossless444BatchZstd {
+                        decode_batch_packet_with_cache(&packet, &mut tile_cache)?.0
+                    } else {
+                        decode_packet_tiles_parallel(&packet)?
+                    };
+                    let mut switched = false;
+                    let mut fb = frames.lock().unwrap();
+                    if pending_res_switch && !decoded_tiles.is_empty() {
+                        fb.decoder = Tile444Decoder::new();
+                        fb.desktop_size = pkt_dims;
+                        fb.pending_lossless_rects.clear();
+                        fb.pending_nv12 = None;
+                        fb.generation = fb.generation.wrapping_add(1);
+                        pending_res_switch = false;
+                        switched = true;
+                    }
+                    let wake_needed = switched
+                        || (fb.pending_nv12.is_none() && fb.pending_lossless_rects.is_empty());
+                    fb.decoder
+                        .blit_decoded_tiles(pkt_dims.0, pkt_dims.1, &decoded_tiles)?;
+                    for tile in &decoded_tiles {
+                        fb.pending_lossless_rects.push(tile.rect);
+                    }
+                    fb.period_bytes += pkt_bytes;
+                    fb.period_frames += 1;
+                    fb.total_frames += 1;
+                    drop(fb);
+                    if switched {
+                        if let Some((state, _)) = &primary {
+                            if let SessionStatus::Connected(info) =
+                                &mut state.lock().unwrap().session_status
+                            {
+                                info.desktop_size = pkt_dims;
+                            }
+                        }
+                        (wake)(GuiWake::StateChanged);
+                    } else if wake_needed && !decoded_tiles.is_empty() {
+                        (wake)(GuiWake::VideoFrame(display_id));
+                    }
+                }
+                other => {
+                    return Err(anyhow!("暂不支持的视频编码格式: {:?}", other));
+                }
+            }
+        }
+        Ok(())
+    });
+
+    loop {
+        let packet = tokio::select! {
+            result = &mut decode_worker => return result?,
+            packet = read_framed_msg::<_, VideoFramePacket>(&mut stream) => packet,
+        };
+        let Ok(packet) = packet else {
+            break;
+        };
+        if pkt_tx.send(packet).await.is_err() {
+            break;
+        }
+    }
+    drop(pkt_tx);
+    decode_worker.await??;
+    Ok::<(), anyhow::Error>(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2076,6 +2222,11 @@ async fn engine_loop(
                             };
                         }
                         rt.notify(GuiWake::StateChanged);
+                    }
+                    EngineCommand::SetRemoteDisplayOpen { display_id, open } => {
+                        if let Some(sess) = &rt.active_session {
+                            let _ = sess.display_tx.try_send((display_id, open));
+                        }
                     }
                     EngineCommand::SetRemoteDisplayConfig {
                         width,
@@ -2441,6 +2592,7 @@ mod tests {
         rt.active_session = Some(ActiveSessionTask {
             cancel_tx,
             ctrl_tx,
+            display_tx: mpsc::channel(4).0,
             task: finished_task,
         });
         assert!(!rt.has_live_connected_session());
@@ -2455,6 +2607,7 @@ mod tests {
         rt.active_session = Some(ActiveSessionTask {
             cancel_tx: cancel_tx2,
             ctrl_tx: ctrl_tx2,
+            display_tx: mpsc::channel(4).0,
             task: pending_task,
         });
         rt.state.lock().unwrap().session_status = SessionStatus::Connecting {
@@ -2479,6 +2632,8 @@ mod tests {
             link_mode: LinkMode::P2pDirect,
             display_state: None,
             privacy_state: None,
+            monitors: Vec::new(),
+            display_frames: HashMap::new(),
             remote_cursor: ResolvedCursor::Standard(my_remote_proto::StandardCursor::Default),
             clipboard_transfer: None,
         });

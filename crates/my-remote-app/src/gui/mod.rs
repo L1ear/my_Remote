@@ -2,7 +2,7 @@
 //! - **主工作台窗口 (`hub_window`)**：`winit` 无边框/透明标题栏窗口 + `wry` 系统原生 WebView
 //!   （Windows Edge WebView2 / macOS WKWebView / Linux WebKitGTK），提供 ClearType/CoreText/FreeType
 //!   亚像素锐利排版与 1:1 设计稿交互，通过轻量 JSON IPC 直连 `EngineHandle`；
-//! - **远控桌面窗口 (`session_window`)**：会话建立后自动弹出的独立原生 `winit + wgpu` 渲染窗口
+//! - **远控桌面窗口**：同一远控会话可为每块远端显示器打开独立渲染窗口
 //!   （DX12 / Metal / Vulkan 零拷贝混合管线 + 36px `.sbar` 状态顶栏 + `egui` 悬浮控制胶囊 HUD +
 //!   Windows 低级键盘钩子动态跟随），与主工作台窗口互不抢占层级、零性能折损。
 
@@ -19,8 +19,8 @@ mod snapshot_test;
 
 use crate::config::ScaleMode;
 use crate::engine::{
-    spawn_engine, ConnectedSessionInfo, EngineCommand, EngineHandle, EngineUiSnapshot, GuiWake,
-    SessionStatus,
+    spawn_engine, ConnectedSessionInfo, EngineCommand, EngineHandle, EngineUiSnapshot,
+    FrameBufferState, GuiWake, SessionStatus,
 };
 use crate::tray::{acquire_single_instance_or_wake, SystemTrayHandle, TrayAction};
 use crate::viewer::renderer;
@@ -29,14 +29,14 @@ use anyhow::Result;
 use ipc::WebIpcCommand;
 use my_remote_proto::{InputEvent, MouseButton};
 use state::{AppearanceState, ThemeMode, UiLocalState, WindowCmd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use webview_hub::WebViewHub;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Event, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Fullscreen, Icon as WinitIcon, Window, WindowBuilder};
+use winit::window::{Fullscreen, Icon as WinitIcon, Window, WindowBuilder, WindowId};
 
 const APP_ICON_128_RGBA: &[u8] = include_bytes!("../../assets/icon_128.rgba");
 const APP_TITLE: &str = "Lucidesk 澄屏 · 跨平台 4:4:4 P2P 远程桌面";
@@ -207,6 +207,7 @@ fn map_window_cursor_to_remote(
 /// 独立原生 `wgpu + egui` 远控桌面会话窗口实例
 struct ActiveSessionWindow {
     window: Arc<Window>,
+    frames: Arc<Mutex<FrameBufferState>>,
     renderer: renderer::Renderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -217,27 +218,60 @@ struct ActiveSessionWindow {
 }
 
 impl ActiveSessionWindow {
+    fn desktop_size(&self) -> (u32, u32) {
+        self.frames.lock().unwrap().desktop_size
+    }
+
+    fn move_event(&self, x: i32, y: i32) -> InputEvent {
+        match self.ui_state.remote_monitor_id {
+            Some(display_id) => InputEvent::MouseMoveOnDisplay { display_id, x, y },
+            None => InputEvent::MouseMoveAbs { x, y },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create(
         target: &EventLoopWindowTarget<GuiWake>,
         rt: &tokio::runtime::Handle,
-        hub_window: &Window,
+        anchor_window: &Window,
         snap: &EngineUiSnapshot,
         info: &ConnectedSessionInfo,
         appearance: AppearanceState,
+        display_id: Option<u32>,
+        frames: Arc<Mutex<FrameBufferState>>,
     ) -> Result<Self> {
-        let monitor = hub_window
+        let desktop_size = frames.lock().unwrap().desktop_size;
+        let anchor = anchor_window
             .current_monitor()
             .or_else(|| target.primary_monitor());
+        let monitor = display_id
+            .and_then(|id| {
+                target
+                    .available_monitors()
+                    .filter(|m| {
+                        anchor
+                            .as_ref()
+                            .is_none_or(|anchor| anchor.position() != m.position())
+                    })
+                    .nth(id.saturating_sub(2) as usize)
+            })
+            .or(anchor);
         let sf = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
         let bar_px = (chrome::SESSION_BAR_H as f64 * sf).round() as u32;
         let avail_mon_px = monitor
             .as_ref()
             .map(|m| (m.size().width, m.size().height.saturating_sub(bar_px)));
-        let comfort = crate::viewer::compute_comfortable_window_size(avail_mon_px, info.desktop_size);
+        let comfort = crate::viewer::compute_comfortable_window_size(avail_mon_px, desktop_size);
         let win_w = comfort.width;
         let win_h = comfort.height.saturating_add(bar_px);
 
-        let title = format!("{} ({}) · Lucidesk 澄屏", info.host_name, info.host_ip);
+        let title = match display_id {
+            Some(id) => format!(
+                "{} ({}) · 屏幕 {id} · Lucidesk 澄屏",
+                info.host_name, info.host_ip
+            ),
+            None => format!("{} ({}) · Lucidesk 澄屏", info.host_name, info.host_ip),
+        };
         let mut wb = configure_frameless_window(
             WindowBuilder::new()
                 .with_title(&title)
@@ -282,7 +316,8 @@ impl ActiveSessionWindow {
             None,
         );
 
-        let ui_state = UiLocalState::new_session(&snap.config, appearance);
+        let mut ui_state = UiLocalState::new_session(&snap.config, appearance);
+        ui_state.remote_monitor_id = display_id;
         renderer.set_scale_mode(ui_state.scale_mode);
         renderer.set_top_inset_px(session_top_inset_px(&window, true));
         renderer.pan(0, 0);
@@ -292,6 +327,7 @@ impl ActiveSessionWindow {
 
         Ok(Self {
             window,
+            frames,
             renderer,
             egui_ctx,
             egui_state,
@@ -310,7 +346,8 @@ struct HybridGuiController {
     hub_focused: bool,
     hub_maximized: bool,
     appearance: AppearanceState,
-    session_window: Option<ActiveSessionWindow>,
+    session_windows: Vec<ActiveSessionWindow>,
+    focused_session: Option<WindowId>,
     engine: EngineHandle,
     rt: tokio::runtime::Handle,
     tray_handle: Option<SystemTrayHandle>,
@@ -344,7 +381,7 @@ impl HybridGuiController {
         theme::sync_global_appearance(kind, self.appearance.accent);
         sync_window_theme(&self.hub_window, self.appearance.theme_mode, light);
         self.webview_hub.set_background_light(light);
-        if let Some(sess) = &mut self.session_window {
+        for sess in &mut self.session_windows {
             sess.ui_state.theme_mode = self.appearance.theme_mode;
             sess.ui_state.accent = self.appearance.accent;
             sess.ui_state.system_dark = self.appearance.system_dark;
@@ -367,19 +404,30 @@ impl HybridGuiController {
         self.sync_hub_state(&snap, true);
     }
 
-    fn drop_session_window(&mut self, notify_engine_disconnect: bool) {
+    fn focused_window(&mut self) -> Option<&mut ActiveSessionWindow> {
+        let id = self.focused_session?;
+        self.session_windows
+            .iter_mut()
+            .find(|sess| sess.window.id() == id)
+    }
+
+    fn release_session_focus(&mut self) {
+        self.focused_session = None;
         if let Some(hook) = &self.kbd_hook {
             hook.set_active(false);
             hook.set_target_hwnd(0);
         }
-        if self.session_window.is_some() {
-            self.engine.send_input(InputEvent::ReleaseAll);
-            if let Some(sess) = &self.session_window {
+        self.engine.send_input(InputEvent::ReleaseAll);
+    }
+
+    fn drop_session_windows(&mut self, notify_engine_disconnect: bool) {
+        if !self.session_windows.is_empty() {
+            self.release_session_focus();
+            for sess in self.session_windows.drain(..) {
                 if sess.window.fullscreen().is_some() {
                     sess.window.set_fullscreen(None);
                 }
             }
-            self.session_window = None;
         }
         if notify_engine_disconnect {
             self.engine.send(EngineCommand::CancelOrDisconnect);
@@ -387,7 +435,7 @@ impl HybridGuiController {
     }
 
     fn shutdown_all(&mut self) {
-        self.drop_session_window(false);
+        self.drop_session_windows(false);
         self.engine.send(EngineCommand::Shutdown);
         self.should_exit = true;
     }
@@ -416,51 +464,86 @@ impl HybridGuiController {
         target: &EventLoopWindowTarget<GuiWake>,
         snap: &EngineUiSnapshot,
     ) {
-        match &snap.session_status {
-            SessionStatus::Connected(info) => {
-                if self.session_window.is_none() {
-                    match ActiveSessionWindow::create(
-                        target,
-                        &self.rt,
-                        &self.hub_window,
-                        snap,
-                        info,
-                        self.appearance,
-                    ) {
-                        Ok(sess) => {
-                            if let Some(hook) = &self.kbd_hook {
-                                let hwnd = window_native_hwnd(&sess.window);
-                                hook.set_target_hwnd(hwnd);
-                                let can_pan = renderer::can_pan_viewport(
-                                    remote_viewport_size(&sess.window),
-                                    info.desktop_size,
-                                    sess.ui_state.scale_mode,
-                                );
-                                hook.set_can_pan(can_pan);
-                                hook.set_active(
-                                    !info.view_only
-                                        && sess.ui_state.focused
-                                        && !sess.ui_state.pan_mode
-                                        && sess.ui_state.capture_hotkeys,
-                                );
-                            }
-                            self.engine.sync_clipboard_now();
-                            self.session_window = Some(sess);
-                        }
-                        Err(e) => {
-                            tracing::error!("创建独立远控渲染窗口失败: {e:#}");
-                            self.engine.send(EngineCommand::CancelOrDisconnect);
-                        }
-                    }
+        let SessionStatus::Connected(info) = &snap.session_status else {
+            if !self.session_windows.is_empty() {
+                self.drop_session_windows(false);
+                if !self.hub_visible && snap.toast.is_some() {
+                    self.show_hub_window();
                 }
             }
-            _ => {
-                if self.session_window.is_some() {
-                    self.drop_session_window(false);
-                    // 若主工作台此前隐藏在托盘而远控会话被动断开（如对端下线/网络中断），自动唤起主界面展示提示
-                    if !self.hub_visible && snap.toast.is_some() {
-                        self.show_hub_window();
-                    }
+            return;
+        };
+
+        self.session_windows.retain(|sess| {
+            let Some(id) = sess.ui_state.remote_monitor_id else {
+                return true;
+            };
+            let keep = info
+                .display_frames
+                .get(&id)
+                .is_some_and(|frames| Arc::ptr_eq(frames, &sess.frames));
+            if !keep && sess.window.fullscreen().is_some() {
+                sess.window.set_fullscreen(None);
+            }
+            keep
+        });
+        if self
+            .focused_session
+            .is_some_and(|id| !self.session_windows.iter().any(|s| s.window.id() == id))
+        {
+            self.release_session_focus();
+        }
+        if self.session_windows.is_empty() {
+            match ActiveSessionWindow::create(
+                target,
+                &self.rt,
+                &self.hub_window,
+                snap,
+                info,
+                self.appearance,
+                None,
+                self.engine.frames.clone(),
+            ) {
+                Ok(sess) => {
+                    self.engine.sync_clipboard_now();
+                    self.session_windows.push(sess);
+                }
+                Err(err) => {
+                    tracing::error!("创建独立远控渲染窗口失败: {err:#}");
+                    self.engine.send(EngineCommand::CancelOrDisconnect);
+                    return;
+                }
+            }
+        }
+        for monitor in &info.monitors {
+            let id = monitor.id;
+            let Some(frames) = info.display_frames.get(&id) else {
+                continue;
+            };
+            if self
+                .session_windows
+                .iter()
+                .any(|sess| sess.ui_state.remote_monitor_id == Some(id))
+            {
+                continue;
+            }
+            match ActiveSessionWindow::create(
+                target,
+                &self.rt,
+                &self.session_windows[0].window,
+                snap,
+                info,
+                self.appearance,
+                Some(id),
+                frames.clone(),
+            ) {
+                Ok(sess) => self.session_windows.push(sess),
+                Err(err) => {
+                    tracing::error!("无法创建屏幕 {id} 的窗口: {err:#}");
+                    self.engine.send(EngineCommand::SetRemoteDisplayOpen {
+                        display_id: id,
+                        open: false,
+                    });
                 }
             }
         }
@@ -531,7 +614,7 @@ impl HybridGuiController {
                     }
                 }
                 WebIpcCommand::FocusSessionWindow => {
-                    if let Some(sess) = &self.session_window {
+                    if let Some(sess) = self.session_windows.first() {
                         sess.window.set_minimized(false);
                         sess.window.set_visible(true);
                         sess.window.focus_window();
@@ -571,7 +654,7 @@ impl HybridGuiController {
                     });
                 }
                 WebIpcCommand::CancelOrDisconnect => {
-                    self.drop_session_window(true);
+                    self.drop_session_windows(true);
                 }
                 WebIpcCommand::DismissPasswordPrompt => {
                     self.engine.send(EngineCommand::DismissPasswordPrompt);
@@ -651,10 +734,16 @@ impl HybridGuiController {
         self.reconcile_session_lifecycle(target, &snap);
     }
 
-    fn handle_session_window_event(&mut self, event: WindowEvent) {
+    fn handle_session_window_event(&mut self, window_id: WindowId, event: WindowEvent) {
         let mut request_close_session = false;
+        let mut closing_display = None;
 
-        if let Some(sess) = &mut self.session_window {
+        if let Some(sess) = self
+            .session_windows
+            .iter_mut()
+            .find(|s| s.window.id() == window_id)
+        {
+            let desktop_size = sess.desktop_size();
             let egui_resp = sess.egui_state.on_window_event(&sess.window, &event);
             if egui_resp.repaint {
                 sess.window.request_redraw();
@@ -672,24 +761,28 @@ impl HybridGuiController {
                         let snap = self.engine.snapshot();
                         self.sync_hub_state(&snap, true);
                     }
+                    return;
                 }
                 WindowEvent::ModifiersChanged(m) => {
                     sess.modifiers = m.state();
                 }
-                WindowEvent::Focused(f) => {
-                    sess.ui_state.focused = f;
-                    if !f {
-                        if let Some(hook) = &self.kbd_hook {
-                            hook.set_active(false);
+                WindowEvent::Focused(focused) => {
+                    sess.ui_state.focused = focused;
+                    if focused {
+                        if self.focused_session != Some(window_id) {
+                            self.engine.send_input(InputEvent::ReleaseAll);
                         }
-                        sess.ui_state.middle_dragging = false;
-                        sess.ui_state.hud.dragging = false;
-                        self.engine.send_input(InputEvent::ReleaseAll);
-                    } else {
+                        self.focused_session = Some(window_id);
                         let snap = self.engine.snapshot();
                         if let SessionStatus::Connected(info) = &snap.session_status {
                             self.engine.sync_clipboard_now();
                             if let Some(hook) = &self.kbd_hook {
+                                hook.set_target_hwnd(window_native_hwnd(&sess.window));
+                                hook.set_can_pan(renderer::can_pan_viewport(
+                                    remote_viewport_size(&sess.window),
+                                    desktop_size,
+                                    sess.ui_state.scale_mode,
+                                ));
                                 hook.set_active(
                                     !info.view_only
                                         && !sess.ui_state.pan_mode
@@ -698,15 +791,26 @@ impl HybridGuiController {
                                 );
                             }
                         }
+                    } else {
+                        sess.ui_state.middle_dragging = false;
+                        sess.ui_state.hud.dragging = false;
+                        if self.focused_session == Some(window_id) {
+                            self.focused_session = None;
+                            if let Some(hook) = &self.kbd_hook {
+                                hook.set_active(false);
+                                hook.set_target_hwnd(0);
+                            }
+                            self.engine.send_input(InputEvent::ReleaseAll);
+                        }
                     }
                 }
                 WindowEvent::Resized(size) => {
                     sess.renderer.resize(size);
                     let snap = self.engine.snapshot();
-                    if let SessionStatus::Connected(info) = &snap.session_status {
+                    if matches!(&snap.session_status, SessionStatus::Connected(_)) {
                         renderer::clamp_pan_origin(
                             &mut sess.ui_state.pan_origin,
-                            info.desktop_size,
+                            desktop_size,
                             remote_viewport_size(&sess.window),
                             sess.ui_state.scale_mode,
                         );
@@ -728,12 +832,20 @@ impl HybridGuiController {
                         return;
                     }
                     let SessionStatus::Connected(info) = &snap.session_status else {
-                        request_close_session = true;
-                        // Session ended; drop outside borrow block below
-                        if request_close_session {
-                            self.drop_session_window(false);
-                        }
+                        self.drop_session_windows(false);
                         return;
+                    };
+                    let mut display_info;
+                    let info = if let Some(id) = sess.ui_state.remote_monitor_id {
+                        display_info = info.clone();
+                        let fb = sess.frames.lock().unwrap();
+                        display_info.desktop_size = fb.desktop_size;
+                        display_info.fps = fb.fps;
+                        display_info.mbps = fb.mbps;
+                        display_info.host_name = format!("{} · 屏幕 {id}", info.host_name);
+                        &display_info
+                    } else {
+                        info
                     };
 
                     sess.renderer
@@ -741,7 +853,7 @@ impl HybridGuiController {
 
                     // 按 NV12 硬件视频层 + 4:4:4 多脏区无损层增量上传 GPU
                     {
-                        let mut fb = self.engine.frames.lock().unwrap();
+                        let mut fb = sess.frames.lock().unwrap();
                         if fb.desktop_size.0 > 0 && fb.desktop_size.1 > 0 {
                             if fb.generation != sess.ui_state.synced_generation
                                 && sess.renderer.set_desktop_size(fb.desktop_size).is_ok()
@@ -784,8 +896,8 @@ impl HybridGuiController {
                             "{} ({}) · {}×{} {} · {:.1}ms · {:.0} FPS · {:.2} Mbps",
                             info.host_name,
                             info.host_ip,
-                            info.desktop_size.0,
-                            info.desktop_size.1,
+                            desktop_size.0,
+                            desktop_size.1,
                             mode_str,
                             info.rtt_ms,
                             info.fps,
@@ -903,7 +1015,7 @@ impl HybridGuiController {
                         let vp = remote_viewport_size(&sess.window);
                         renderer::clamp_pan_origin(
                             &mut sess.ui_state.pan_origin,
-                            info.desktop_size,
+                            desktop_size,
                             vp,
                             sess.ui_state.scale_mode,
                         );
@@ -911,11 +1023,7 @@ impl HybridGuiController {
                             sess.ui_state.pan_origin[0] as u32,
                             sess.ui_state.pan_origin[1] as u32,
                         );
-                        if !renderer::can_pan_viewport(
-                            vp,
-                            info.desktop_size,
-                            sess.ui_state.scale_mode,
-                        ) {
+                        if !renderer::can_pan_viewport(vp, desktop_size, sess.ui_state.scale_mode) {
                             sess.ui_state.pan_mode = false;
                         }
                     }
@@ -937,10 +1045,14 @@ impl HybridGuiController {
                         }
                     }
 
-                    if let Some(hook) = &self.kbd_hook {
+                    if let Some(hook) = self
+                        .kbd_hook
+                        .as_ref()
+                        .filter(|_| self.focused_session == Some(window_id))
+                    {
                         let can_pan = renderer::can_pan_viewport(
                             remote_viewport_size(&sess.window),
-                            info.desktop_size,
+                            desktop_size,
                             sess.ui_state.scale_mode,
                         );
                         let hook_active = !request_close_session
@@ -1014,14 +1126,14 @@ impl HybridGuiController {
                                 let vp = remote_viewport_size(&sess.window);
                                 if !renderer::can_pan_viewport(
                                     vp,
-                                    info.desktop_size,
+                                    desktop_size,
                                     sess.ui_state.scale_mode,
                                 ) {
                                     sess.ui_state.pan_mode = false;
                                 }
                                 renderer::clamp_pan_origin(
                                     &mut sess.ui_state.pan_origin,
-                                    info.desktop_size,
+                                    desktop_size,
                                     vp,
                                     sess.ui_state.scale_mode,
                                 );
@@ -1037,7 +1149,7 @@ impl HybridGuiController {
                         if event.physical_key == PhysicalKey::Code(KeyCode::ScrollLock)
                             && renderer::can_pan_viewport(
                                 remote_viewport_size(&sess.window),
-                                info.desktop_size,
+                                desktop_size,
                                 sess.ui_state.scale_mode,
                             )
                         {
@@ -1067,7 +1179,7 @@ impl HybridGuiController {
                                 }
                                 renderer::clamp_pan_origin(
                                     &mut sess.ui_state.pan_origin,
-                                    info.desktop_size,
+                                    desktop_size,
                                     remote_viewport_size(&sess.window),
                                     sess.ui_state.scale_mode,
                                 );
@@ -1116,7 +1228,7 @@ impl HybridGuiController {
                                 sess.ui_state.pan_origin[1] += dy;
                                 renderer::clamp_pan_origin(
                                     &mut sess.ui_state.pan_origin,
-                                    info.desktop_size,
+                                    desktop_size,
                                     remote_viewport_size(&sess.window),
                                     sess.ui_state.scale_mode,
                                 );
@@ -1146,11 +1258,11 @@ impl HybridGuiController {
                             if let Some((x, y)) = map_window_cursor_to_remote(
                                 cur,
                                 &sess.window,
-                                info.desktop_size,
+                                desktop_size,
                                 sess.ui_state.scale_mode,
                                 sess.ui_state.pan_origin,
                             ) {
-                                self.engine.send_input(InputEvent::MouseMoveAbs { x, y });
+                                self.engine.send_input(sess.move_event(x, y));
                             }
                         }
                     }
@@ -1189,13 +1301,13 @@ impl HybridGuiController {
                             let Some((x, y)) = map_window_cursor_to_remote(
                                 pt,
                                 &sess.window,
-                                info.desktop_size,
+                                desktop_size,
                                 sess.ui_state.scale_mode,
                                 sess.ui_state.pan_origin,
                             ) else {
                                 return;
                             };
-                            self.engine.send_input(InputEvent::MouseMoveAbs { x, y });
+                            self.engine.send_input(sess.move_event(x, y));
                         }
                         use winit::event::MouseButton as B;
                         let btn = match button {
@@ -1228,11 +1340,11 @@ impl HybridGuiController {
                             if let Some((x, y)) = map_window_cursor_to_remote(
                                 pt,
                                 &sess.window,
-                                info.desktop_size,
+                                desktop_size,
                                 sess.ui_state.scale_mode,
                                 sess.ui_state.pan_origin,
                             ) {
-                                self.engine.send_input(InputEvent::MouseMoveAbs { x, y });
+                                self.engine.send_input(sess.move_event(x, y));
                                 let (dx, dy) = match delta {
                                     MouseScrollDelta::LineDelta(x, y) => {
                                         (x as f64 * 120.0, y as f64 * 120.0)
@@ -1249,10 +1361,26 @@ impl HybridGuiController {
                 }
                 _ => {}
             }
+            if request_close_session {
+                closing_display = sess.ui_state.remote_monitor_id;
+                if closing_display.is_some() {
+                    sess.window.set_visible(false);
+                }
+            }
         }
 
         if request_close_session {
-            self.drop_session_window(true);
+            if let Some(display_id) = closing_display {
+                if self.focused_session == Some(window_id) {
+                    self.release_session_focus();
+                }
+                self.engine.send(EngineCommand::SetRemoteDisplayOpen {
+                    display_id,
+                    open: false,
+                });
+            } else {
+                self.drop_session_windows(true);
+            }
         }
     }
 }
@@ -1414,7 +1542,8 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         hub_visible,
         hub_maximized,
         appearance,
-        session_window: None,
+        session_windows: Vec::new(),
+        focused_session: None,
         engine,
         rt,
         tray_handle,
@@ -1431,7 +1560,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
 
         let base_poll_ms = if cfg!(target_os = "linux") && app.hub_visible {
             20
-        } else if app.session_window.is_some() {
+        } else if !app.session_windows.is_empty() {
             250
         } else if app.hub_visible {
             500
@@ -1440,9 +1569,10 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         };
         let idle_deadline = Instant::now() + Duration::from_millis(base_poll_ms);
         let wait_until = app
-            .session_window
-            .as_ref()
-            .and_then(|s| s.next_repaint)
+            .session_windows
+            .iter()
+            .filter_map(|s| s.next_repaint)
+            .min()
             .map(|t| t.min(idle_deadline))
             .unwrap_or(idle_deadline);
         target.set_control_flow(ControlFlow::WaitUntil(wait_until));
@@ -1465,17 +1595,17 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 } else {
                     app.reconcile_session_lifecycle(target, &snap);
                     app.sync_hub_state(&snap, false);
-                    if let Some(sess) = &app.session_window {
+                    for sess in &app.session_windows {
                         sess.window.request_redraw();
                     }
                 }
             }
-            Event::UserEvent(GuiWake::VideoFrame) => {
-                if app.session_window.is_none() {
-                    let snap = app.engine.snapshot();
-                    app.reconcile_session_lifecycle(target, &snap);
-                }
-                if let Some(sess) = &app.session_window {
+            Event::UserEvent(GuiWake::VideoFrame(display_id)) => {
+                if let Some(sess) = app
+                    .session_windows
+                    .iter()
+                    .find(|s| s.ui_state.remote_monitor_id == display_id)
+                {
                     sess.window.request_redraw();
                 }
             }
@@ -1494,35 +1624,32 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 app.shutdown_all();
             }
             Event::UserEvent(GuiWake::ToggleFullscreen) => {
-                if let Some(sess) = &app.session_window {
+                if let Some(sess) = app.focused_window() {
                     if sess.window.fullscreen().is_some() {
                         sess.window.set_fullscreen(None);
                     } else {
                         sess.window
                             .set_fullscreen(Some(Fullscreen::Borderless(None)));
                     }
-                    app.engine.send_input(InputEvent::ReleaseAll);
                     sess.window.request_redraw();
+                    app.engine.send_input(InputEvent::ReleaseAll);
                 }
             }
             Event::UserEvent(GuiWake::CycleScaleMode) => {
-                let snap = app.engine.snapshot();
-                if let (Some(sess), SessionStatus::Connected(info)) =
-                    (&mut app.session_window, &snap.session_status)
-                {
+                if let Some(sess) = app.focused_window() {
                     sess.ui_state.scale_mode = match sess.ui_state.scale_mode {
                         ScaleMode::Fit => ScaleMode::OneToOne,
                         ScaleMode::OneToOne => ScaleMode::Stretch,
                         ScaleMode::Stretch | ScaleMode::CustomPercent(_) => ScaleMode::Fit,
                     };
                     let vp = remote_viewport_size(&sess.window);
-                    if !renderer::can_pan_viewport(vp, info.desktop_size, sess.ui_state.scale_mode)
-                    {
+                    let size = sess.desktop_size();
+                    if !renderer::can_pan_viewport(vp, size, sess.ui_state.scale_mode) {
                         sess.ui_state.pan_mode = false;
                     }
                     renderer::clamp_pan_origin(
                         &mut sess.ui_state.pan_origin,
-                        info.desktop_size,
+                        size,
                         vp,
                         sess.ui_state.scale_mode,
                     );
@@ -1535,43 +1662,22 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 }
             }
             Event::UserEvent(GuiWake::ToggleHotkeyCapture) => {
-                let snap = app.engine.snapshot();
-                if let Some(sess) = &mut app.session_window {
+                if let Some(sess) = app.focused_window() {
                     sess.ui_state.capture_hotkeys = !sess.ui_state.capture_hotkeys;
-                    if let Some(hook) = &app.kbd_hook {
-                        let active = matches!(
-                            &snap.session_status,
-                            SessionStatus::Connected(info) if !info.view_only
-                        ) && sess.ui_state.focused
-                            && !sess.ui_state.pan_mode
-                            && sess.ui_state.capture_hotkeys
-                            && !sess.egui_ctx.wants_keyboard_input();
-                        hook.set_active(active);
-                    }
                     sess.window.request_redraw();
+                    app.engine.send_input(InputEvent::ReleaseAll);
                 }
             }
             Event::UserEvent(GuiWake::TogglePanMode) => {
-                let snap = app.engine.snapshot();
-                if let (Some(sess), SessionStatus::Connected(info)) =
-                    (&mut app.session_window, &snap.session_status)
-                {
+                if let Some(sess) = app.focused_window() {
                     if renderer::can_pan_viewport(
                         remote_viewport_size(&sess.window),
-                        info.desktop_size,
+                        sess.desktop_size(),
                         sess.ui_state.scale_mode,
                     ) {
                         sess.ui_state.pan_mode = !sess.ui_state.pan_mode;
-                        app.engine.send_input(InputEvent::ReleaseAll);
-                        if let Some(hook) = &app.kbd_hook {
-                            let active = !info.view_only
-                                && sess.ui_state.focused
-                                && !sess.ui_state.pan_mode
-                                && sess.ui_state.capture_hotkeys
-                                && !sess.egui_ctx.wants_keyboard_input();
-                            hook.set_active(active);
-                        }
                         sess.window.request_redraw();
+                        app.engine.send_input(InputEvent::ReleaseAll);
                     }
                 }
             }
@@ -1623,12 +1729,8 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                         }
                         _ => {}
                     }
-                } else if app
-                    .session_window
-                    .as_ref()
-                    .is_some_and(|s| s.window.id() == window_id)
-                {
-                    app.handle_session_window_event(event);
+                } else {
+                    app.handle_session_window_event(window_id, event);
                 }
             }
             Event::AboutToWait => {
@@ -1639,7 +1741,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                     gtk::main_iteration_do(false);
                 }
 
-                if let Some(sess) = &mut app.session_window {
+                for sess in &mut app.session_windows {
                     let due = sess
                         .next_repaint
                         .map(|t| Instant::now() >= t)
