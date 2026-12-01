@@ -473,6 +473,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_shift_arrow_chord_is_forwarded_with_paired_releases() {
+        for (win, shift, arrow) in [(0x5b, 0xa0, 0x25), (0x5c, 0xa1, 0x27)] {
+            let tracker = HookKeyTracker::new();
+            for vk in [win, shift, arrow] {
+                assert_eq!(
+                    tracker.decide_event(vk, true, true, false, false, false, true),
+                    HookDecision::ForwardToRemote { pressed: true },
+                );
+            }
+            for vk in [arrow, shift, win] {
+                assert_eq!(
+                    tracker.decide_event(vk, false, true, false, false, false, true),
+                    HookDecision::ForwardToRemote { pressed: false },
+                );
+            }
+            assert_eq!(
+                tracker.decide_event(arrow, true, false, false, false, false, true),
+                HookDecision::PassThrough,
+            );
+        }
+    }
+
+    #[test]
     fn keyup_for_preexisting_local_modifier_passes_through_without_sticking() {
         let tracker = HookKeyTracker::new();
         // 模拟用户在切入窗口前就按住了 LWin (0x5B)，切入后钩子激活，随后松开 LWin

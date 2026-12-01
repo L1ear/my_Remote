@@ -207,6 +207,12 @@ pub struct UiLocalState {
 }
 
 impl UiLocalState {
+    /// The session HUD can hold widget focus while the native viewer still owns
+    /// system shortcut capture.
+    pub fn captures_system_hotkeys(&self, view_only: bool) -> bool {
+        self.focused && self.capture_hotkeys && !self.pan_mode && !view_only
+    }
+
     pub fn new_session(
         cfg: &AppConfig,
         peer_ip: Option<&str>,
