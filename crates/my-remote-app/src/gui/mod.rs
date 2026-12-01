@@ -807,10 +807,7 @@ impl HybridGuiController {
                                     sess.ui_state.scale_mode,
                                 ));
                                 hook.set_active(
-                                    !info.view_only
-                                        && !sess.ui_state.pan_mode
-                                        && sess.ui_state.capture_hotkeys
-                                        && !sess.egui_ctx.wants_keyboard_input(),
+                                    sess.ui_state.captures_system_hotkeys(info.view_only),
                                 );
                             }
                         }
@@ -1096,11 +1093,7 @@ impl HybridGuiController {
                             sess.ui_state.scale_mode,
                         );
                         let hook_active = !request_close_session
-                            && !info.view_only
-                            && sess.ui_state.focused
-                            && !sess.ui_state.pan_mode
-                            && sess.ui_state.capture_hotkeys
-                            && !sess.egui_ctx.wants_keyboard_input();
+                            && sess.ui_state.captures_system_hotkeys(info.view_only);
                         hook.set_can_pan(can_pan);
                         hook.set_active(hook_active);
                     }

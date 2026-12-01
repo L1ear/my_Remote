@@ -421,6 +421,34 @@ fn headless_session_privacy_popover_smoke_test() {
 }
 
 #[test]
+fn session_hud_focus_keeps_system_shortcut_capture_enabled() {
+    let ctx = egui::Context::default();
+    ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("display_popover_button")));
+    assert!(ctx.wants_keyboard_input());
+
+    let mut session = state::UiLocalState::new_session(
+        &AppConfig::default(),
+        None,
+        state::AppearanceState {
+            theme_mode: state::ThemeMode::Dark,
+            accent: theme::AccentPreset::Blue,
+            system_dark: true,
+        },
+    );
+    assert!(session.captures_system_hotkeys(false));
+    assert!(!session.captures_system_hotkeys(true));
+
+    session.capture_hotkeys = false;
+    assert!(!session.captures_system_hotkeys(false));
+    session.capture_hotkeys = true;
+    session.pan_mode = true;
+    assert!(!session.captures_system_hotkeys(false));
+    session.pan_mode = false;
+    session.focused = false;
+    assert!(!session.captures_system_hotkeys(false));
+}
+
+#[test]
 fn headless_session_hud_layout_and_mip_atlas_smoke_test() {
     let snap = mock_populated_snapshot();
     let mut info = mock_connected_info();
