@@ -159,6 +159,8 @@ pub struct ConnectedSessionInfo {
     pub privacy_state: Option<RemotePrivacyState>,
     pub monitors: Vec<RemoteMonitor>,
     pub display_frames: HashMap<u32, Arc<Mutex<FrameBufferState>>>,
+    /// Present when the peer negotiated per-display stream quality controls.
+    pub stream_qualities: Option<HashMap<u32, StreamQuality>>,
     /// 远端实时鼠标光标形态（标准矢量光标 / 自定义 RGBA 位图 / 隐藏）
     pub remote_cursor: ResolvedCursor,
     /// 独立 QUIC Stream 3 上的图片/文件剪贴板分块传输实时进度（用于 HUD 轻量进度条）
@@ -257,6 +259,11 @@ pub enum EngineCommand {
     ConnectAssistance(String),
     SetViewOnly(bool),
     SetColorMode(ColorMode),
+    SetStreamQuality {
+        display_id: u32,
+        bitrate_mbps: Option<u8>,
+        max_fps: Option<u8>,
+    },
     SetRemoteDisplayOpen {
         display_id: u32,
         open: bool,
@@ -1516,7 +1523,12 @@ async fn run_viewer_session_task(
             .unwrap_or(ColorMode::BuildToLossless444)
     };
     let mut hello = ClientHello {
-        protocol_version: DESKTOP_PROTOCOL_VERSION,
+        // The assistance relay is bound to the approved connection.
+        protocol_version: if assisted {
+            MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION
+        } else {
+            DESKTOP_PROTOCOL_VERSION
+        },
         client_name: local_hostname(),
         client_os: PlatformOs::current(),
         auth_token,
@@ -1524,11 +1536,13 @@ async fn run_viewer_session_task(
         preferred_keymap: KeymapProfile::Native,
     };
     let (mut ctrl_tx, mut ctrl_rx, mut welcome) = exchange_desktop_hello(&conn, &hello).await?;
-    if !assisted && rejected_by_legacy_host(&welcome) {
-        conn.close(0u32.into(), b"retry legacy desktop protocol");
-        hello.protocol_version = LEGACY_DESKTOP_PROTOCOL_VERSION;
-        conn = timeout(Duration::from_secs(10), client.connect(target_addr)).await??;
-        (ctrl_tx, ctrl_rx, welcome) = exchange_desktop_hello(&conn, &hello).await?;
+    if !assisted {
+        if let Some(legacy_version) = legacy_host_version(&welcome) {
+            conn.close(0u32.into(), b"retry legacy desktop protocol");
+            hello.protocol_version = legacy_version;
+            conn = timeout(Duration::from_secs(10), client.connect(target_addr)).await??;
+            (ctrl_tx, ctrl_rx, welcome) = exchange_desktop_hello(&conn, &hello).await?;
+        }
     }
     if !welcome.accepted {
         conn.close(0u32.into(), b"auth rejected");
@@ -1673,6 +1687,8 @@ async fn run_viewer_session_task(
             privacy_state: None,
             monitors: Vec::new(),
             display_frames: HashMap::new(),
+            stream_qualities: (hello.protocol_version == DESKTOP_PROTOCOL_VERSION)
+                .then(HashMap::new),
             remote_cursor: ResolvedCursor::default(),
             clipboard_transfer: None,
         });
@@ -1764,7 +1780,7 @@ async fn run_viewer_session_task(
                     (ctrl_rx_wake)(GuiWake::StateChanged);
                 }
                 Ok(ControlMsg::MonitorList(list))
-                    if hello.protocol_version == DESKTOP_PROTOCOL_VERSION =>
+                    if hello.protocol_version >= MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION =>
                 {
                     let mut displays = list;
                     displays.truncate(MAX_ADDITIONAL_DISPLAYS);
@@ -1977,12 +1993,21 @@ async fn run_viewer_session_task(
     result
 }
 
-fn rejected_by_legacy_host(welcome: &HostWelcome) -> bool {
-    !welcome.accepted
-        && welcome.reason.as_deref().is_some_and(|reason| {
-            reason.starts_with("桌面协议版本不匹配 (")
-                && reason.contains(&format!("被控端=v{}，", LEGACY_DESKTOP_PROTOCOL_VERSION))
-        })
+fn legacy_host_version(welcome: &HostWelcome) -> Option<u16> {
+    if welcome.accepted {
+        return None;
+    }
+    let reason = welcome.reason.as_deref()?;
+    if !reason.starts_with("桌面协议版本不匹配 (") {
+        return None;
+    }
+    let (_, host_info) = reason.split_once("被控端=v")?;
+    let (version, _) = host_info.split_once('，')?;
+    let version = version.parse().ok()?;
+    match version {
+        LEGACY_DESKTOP_PROTOCOL_VERSION | MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION => Some(version),
+        _ => None,
+    }
 }
 
 async fn exchange_desktop_hello(
@@ -2543,6 +2568,33 @@ async fn engine_loop(
                         }
                         rt.notify(GuiWake::StateChanged);
                     }
+                    EngineCommand::SetStreamQuality { display_id, bitrate_mbps, max_fps } => {
+                        let Some(session) = &rt.active_session else {
+                            continue;
+                        };
+                        let mut state = rt.state.lock().unwrap();
+                        let SessionStatus::Connected(info) = &mut state.session_status else {
+                            continue;
+                        };
+                        let Some(qualities) = &mut info.stream_qualities else {
+                            continue;
+                        };
+                        if display_id != 1 && !info.display_frames.contains_key(&display_id) {
+                            continue;
+                        }
+                        let current = qualities.get(&display_id).copied().unwrap_or_default();
+                        let quality = StreamQuality {
+                            bitrate_mbps: bitrate_mbps.unwrap_or(current.bitrate_mbps),
+                            max_fps: max_fps.unwrap_or(current.max_fps),
+                        };
+                        let message = ControlMsg::SetStreamQuality { display_id, quality };
+                        if quality != current && quality.is_supported()
+                            && session.ctrl_tx.try_send(message).is_ok() {
+                            qualities.insert(display_id, quality);
+                            drop(state);
+                            rt.notify(GuiWake::StateChanged);
+                        }
+                    }
                     EngineCommand::SetRemoteDisplayOpen { display_id, open } => {
                         if let Some(sess) = &rt.active_session {
                             let _ = sess.display_tx.try_send((display_id, open));
@@ -2967,6 +3019,28 @@ async fn engine_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_version_retry_keeps_v11_multi_monitor_connections() {
+        let mut welcome = HostWelcome {
+            accepted: false,
+            reason: None,
+            host_name: String::new(),
+            host_os: PlatformOs::current(),
+            display_width: 0,
+            display_height: 0,
+            active_color_mode: ColorMode::BuildToLossless444,
+        };
+        for version in [10, 11, 12] {
+            welcome.reason = Some(format!(
+                "桌面协议版本不匹配 (主控端=v12, 被控端=v{version}，请同步升级两端程序)"
+            ));
+            let expected = (version < DESKTOP_PROTOCOL_VERSION).then_some(version);
+            assert_eq!(legacy_host_version(&welcome), expected);
+        }
+        welcome.reason = Some("私人网络凭证不匹配".into());
+        assert_eq!(legacy_host_version(&welcome), None);
+    }
+
     fn dummy_runtime() -> EngineRuntime {
         let cfg = AppConfig::default();
         EngineRuntime {
@@ -3043,6 +3117,7 @@ mod tests {
             privacy_state: None,
             monitors: Vec::new(),
             display_frames: HashMap::new(),
+            stream_qualities: None,
             remote_cursor: ResolvedCursor::Standard(my_remote_proto::StandardCursor::Default),
             clipboard_transfer: None,
         });

@@ -480,7 +480,7 @@ impl VtH264Encoder {
                 kCVImageBufferYCbCrMatrix_ITU_R_709_2,
             );
 
-            let fps_i32 = cfg.max_fps.max(30) as i32;
+            let fps_i32 = cfg.max_fps.max(1) as i32;
             let fps_num = CFNumberCreate(
                 ptr::null(),
                 K_CF_NUMBER_SINT32_TYPE,

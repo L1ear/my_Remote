@@ -100,65 +100,47 @@ impl LinuxH264Encoder {
         cmd.args(["-c:v", codec, "-g", &gop_str, "-bf", "0"]);
         match codec {
             "h264_nvenc" => {
-                cmd.args([
-                    "-preset",
-                    "p1",
-                    "-tune",
-                    "ull",
-                    "-zerolatency",
-                    "1",
-                    "-rc",
-                    "vbr",
-                    "-cq",
-                    &qp_str,
-                    "-qmax",
-                    "30",
-                    "-b:v",
-                    "0",
-                    "-maxrate",
-                    &maxrate_str,
-                    "-bufsize",
-                    &bufsize_str,
-                ]);
+                cmd.args(["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-rc", "vbr"]);
+                if !cfg.use_target_bitrate {
+                    cmd.args([
+                        "-cq", &qp_str, "-qmax", "30", "-b:v", "0", "-maxrate", &maxrate_str,
+                        "-bufsize", &bufsize_str,
+                    ]);
+                }
+            }
+            "h264_vaapi" if cfg.use_target_bitrate => {
+                cmd.args(["-rc_mode", "VBR"]);
             }
             "h264_vaapi" => {
                 cmd.args(["-rc_mode", "CQP", "-qp", &qp_str]);
             }
             "h264_qsv" => {
-                cmd.args([
-                    "-preset",
-                    "veryfast",
-                    "-look_ahead",
-                    "0",
-                    "-global_quality",
-                    &qp_str,
-                    "-qmax",
-                    "30",
-                    "-maxrate",
-                    &maxrate_str,
-                    "-bufsize",
-                    &bufsize_str,
-                ]);
+                cmd.args(["-preset", "veryfast", "-look_ahead", "0"]);
+                if !cfg.use_target_bitrate {
+                    cmd.args([
+                        "-global_quality", &qp_str, "-qmax", "30", "-maxrate", &maxrate_str,
+                        "-bufsize", &bufsize_str,
+                    ]);
+                }
             }
             "libx264" => {
-                cmd.args([
-                    "-preset",
-                    "ultrafast",
-                    "-tune",
-                    "zerolatency",
-                    "-crf",
-                    &qp_str,
-                    "-qmax",
-                    "30",
-                    "-maxrate",
-                    &maxrate_str,
-                    "-bufsize",
-                    &bufsize_str,
-                ]);
+                cmd.args(["-preset", "ultrafast", "-tune", "zerolatency"]);
+                if !cfg.use_target_bitrate {
+                    cmd.args([
+                        "-crf", &qp_str, "-qmax", "30", "-maxrate", &maxrate_str, "-bufsize",
+                        &bufsize_str,
+                    ]);
+                }
             }
-            _ => {
+            _ if !cfg.use_target_bitrate => {
                 cmd.args(["-b:v", &maxrate_str]);
             }
+            _ => {}
+        }
+        if cfg.use_target_bitrate {
+            cmd.args([
+                "-b:v", &maxrate_str, "-maxrate", &bufsize_str, "-bufsize", &bufsize_str,
+            ]);
         }
         cmd.args([
             "-fflags",

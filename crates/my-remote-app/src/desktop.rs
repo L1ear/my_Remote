@@ -267,7 +267,9 @@ fn verify_auth(policy: &HostAuthPolicy, hello: &ClientHello) -> Result<()> {
     ensure!(
         matches!(
             hello.protocol_version,
-            LEGACY_DESKTOP_PROTOCOL_VERSION | DESKTOP_PROTOCOL_VERSION
+            LEGACY_DESKTOP_PROTOCOL_VERSION
+                | MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION
+                | DESKTOP_PROTOCOL_VERSION
         ),
         "桌面协议版本不匹配 (主控端=v{}, 被控端=v{}，请同步升级两端程序)",
         hello.protocol_version,
@@ -479,20 +481,29 @@ async fn session(
         ))
     });
     let clip_for_ctrl = clipboard_sync.clone();
-    let display_catalog =
-        if trusted_session && hello.protocol_version == DESKTOP_PROTOCOL_VERSION {
-            tokio::task::spawn_blocking(monitors::available)
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let client_supports_v11 =
+        trusted_session && hello.protocol_version >= MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION;
+    let display_catalog = if client_supports_v11 {
+        tokio::task::spawn_blocking(monitors::available)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let inputs = monitors::DisplayInputs::default();
     let inputs_for_input = inputs.clone();
+    let quality_by_display: Arc<[_]> = if hello.protocol_version == DESKTOP_PROTOCOL_VERSION {
+        (0..=display_catalog.len())
+            .map(|_| watch::channel(StreamQuality::default()).0)
+            .collect()
+    } else {
+        Arc::from([])
+    };
     let video_settings = VideoSettings {
         mode: mode_atomic.clone(),
         last_input_us: last_input_us.clone(),
         left_button_down: left_button_down.clone(),
+        quality_by_display: quality_by_display.clone(),
     };
     let secondary_video = video_settings.clone();
     if !display_catalog.is_empty() {
@@ -522,7 +533,6 @@ async fn session(
     });
 
     // 握手成功后立刻推送一次远端显示器完整分辨率列表、当前 DPI 缩放及隐私/锁屏状态，主控端悬浮窗秒开可用
-    let client_supports_v11 = trusted_session && hello.protocol_version >= DESKTOP_PROTOCOL_VERSION;
     if trusted_session {
         let initial_snap = {
             let guard = display_ctrl.lock().unwrap();
@@ -568,6 +578,14 @@ async fn session(
                     tracing::info!("主控端切换画质模式 -> {:?}", new_mode);
                     mode_for_ctrl.store(color_mode_to_u8(new_mode), Ordering::Relaxed);
                     force_idr_ctrl.store(true, Ordering::Relaxed);
+                }
+                ControlMsg::SetStreamQuality { display_id, quality } if quality.is_supported() => {
+                    if let Some(quality_tx) = display_id
+                        .checked_sub(1)
+                        .and_then(|index| quality_by_display.get(index as usize))
+                    {
+                        quality_tx.send_replace(quality);
+                    }
                 }
                 ControlMsg::RequestKeyFrame => {
                     force_idr_ctrl.store(true, Ordering::Relaxed);
@@ -1054,6 +1072,7 @@ struct VideoSettings {
     mode: Arc<AtomicU8>,
     last_input_us: Arc<AtomicU64>,
     left_button_down: Arc<AtomicBool>,
+    quality_by_display: Arc<[watch::Sender<StreamQuality>]>,
 }
 
 enum VideoOutput {
@@ -1062,7 +1081,24 @@ enum VideoOutput {
         desktop_size: Arc<AtomicU64>,
         display_epoch: Arc<AtomicU64>,
     },
-    Secondary(monitors::InputArea),
+    Secondary {
+        display_id: u32,
+        area: monitors::InputArea,
+    },
+}
+
+fn video_encoder_config(
+    width: u32,
+    height: u32,
+    quality: Option<StreamQuality>,
+) -> VideoEncoderConfig {
+    let mut config = VideoEncoderConfig::for_display(width, height);
+    if let Some(quality) = quality {
+        config.bitrate_bps = u32::from(quality.bitrate_mbps) * 1_000_000;
+        config.max_fps = u32::from(quality.max_fps);
+        config.use_target_bitrate = true;
+    }
+    config
 }
 
 async fn video(
@@ -1075,7 +1111,13 @@ async fn video(
         mode: mode_atomic,
         last_input_us,
         left_button_down,
+        quality_by_display,
     } = settings;
+    let display_index = match &output {
+        VideoOutput::Primary { .. } => 0,
+        VideoOutput::Secondary { display_id, .. } => (*display_id - 1) as usize,
+    };
+    let quality_tx = quality_by_display.get(display_index).cloned();
     let (tx, mut rx) = mpsc::channel::<VideoFramePacket>(4);
 
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -1083,9 +1125,12 @@ async fn video(
         let mut cols = width.div_ceil(DEFAULT_TILE_SIZE).max(1);
         let mut rows = height.div_ceil(DEFAULT_TILE_SIZE).max(1);
         let mut tile_encoder = Tile444Encoder::new(DEFAULT_TILE_SIZE, BATCH_ZSTD_LIVE_LEVEL);
+        let mut encoder_quality = quality_tx.as_ref().map(|tx| *tx.borrow());
+        let mut last_capture_at: Option<Instant> = None;
 
-        // 优先激活平台原生硬件 H.264 编码器（长 GOP + 质量优先码控）
-        let mut hw_encoder = match create_video_encoder(VideoEncoderConfig::for_display(width, height)) {
+        // 优先激活平台原生硬件 H.264 编码器。
+        let encoder_config = video_encoder_config(width, height, encoder_quality);
+        let mut hw_encoder = match create_video_encoder(encoder_config) {
             Ok(enc) => {
                 tracing::info!(
                     "桌面串流已启用混合省流硬件引擎: {} ({}×{} -> 编码 {:?}) + 32×32 精细 4:4:4 + 8192-LRU 瓦片缓存",
@@ -1212,20 +1257,31 @@ async fn video(
 
             // 常态 16ms 捕获节拍（60fps 极速响应）；当已有停稳 >= 120ms 的成熟瓦片正在分片排空时缩至 1ms，
             // 使整屏 4:4:4 锐化在 ~10ms（单次 VSync）内一气呵成，避免肉眼可见自上而下分块刷新条带，同时保留 1ms 抢占响应！
+            let target_quality = quality_tx.as_ref().map(|tx| *tx.borrow());
+            if let Some(quality) = target_quality {
+                let interval = Duration::from_secs(1) / u32::from(quality.max_fps);
+                if let Some(wait) =
+                    last_capture_at.and_then(|last| interval.checked_sub(last.elapsed()))
+                {
+                    std::thread::sleep(wait);
+                }
+                last_capture_at = Some(Instant::now());
+            }
             let poll_ms = if actively_draining_refine { 1 } else { 16 };
             let captured = capture.capture_in_place(poll_ms)?;
-            if let VideoOutput::Secondary(shared) = &output {
-                let area = capture.input_area();
-                if area != last_area {
-                    *shared.lock().unwrap() = area;
-                    last_area = area;
+            if let VideoOutput::Secondary { area, .. } = &output {
+                let current_area = capture.input_area();
+                if current_area != last_area {
+                    *area.lock().unwrap() = current_area;
+                    last_area = current_area;
                 }
             }
             let tick_ms = elapsed_ms();
 
             // 检测采集器分辨率热切换（来自远端切换分辨率或本机显示设置变更），无缝原地重建编码器！
             let (cur_w, cur_h) = capture.display_size();
-            if cur_w > 0 && cur_h > 0 && (cur_w != width || cur_h != height) {
+            let resolution_changed = cur_w > 0 && cur_h > 0 && (cur_w != width || cur_h != height);
+            if resolution_changed {
                 tracing::info!(
                     "视频管线检测到分辨率热切换: {}×{} -> {}×{}，正在无缝重建编码器...",
                     width,
@@ -1260,19 +1316,29 @@ async fn video(
                     );
                     display_epoch.fetch_add(1, Ordering::Relaxed);
                 }
-                hw_encoder = match create_video_encoder(VideoEncoderConfig::for_display(width, height)) {
+            }
+            if resolution_changed || target_quality != encoder_quality {
+                encoder_quality = target_quality;
+                need_h264_idr = true;
+                last_h264_idr_ms = 0;
+                last_h264_emit_ms = 0;
+                // Release the old encoder before opening another hardware session.
+                drop(hw_encoder.take());
+                let encoder_config = video_encoder_config(width, height, encoder_quality);
+                hw_encoder = match create_video_encoder(encoder_config) {
                     Ok(enc) => {
                         tracing::info!(
-                            "已按新分辨率重建硬件 H.264 编码器: {} ({}×{} -> 编码 {:?})",
+                            "已重建硬件 H.264 编码器: {} ({}×{} -> 编码 {:?}, 串流设置 {:?})",
                             enc.backend_name(),
                             width,
                             height,
-                            enc.encode_dimensions()
+                            enc.encode_dimensions(),
+                            encoder_quality
                         );
                         Some(enc)
                     }
                     Err(e) => {
-                        tracing::warn!("新分辨率下重建硬件编码器失败，切回 4:4:4 无损引擎: {e:#}");
+                        tracing::warn!("重建硬件编码器失败，切回 4:4:4 无损引擎: {e:#}");
                         None
                     }
                 };

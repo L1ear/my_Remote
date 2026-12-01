@@ -269,13 +269,14 @@ impl MfH264Encoder {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
-                // 优先采用 Quality 质量码控（静止背景全部编为近 0 字节 P_SKIP）；不支持时平滑回退到 2.0× 突发窗口的 PeakConstrainedVBR / LowDelayVBR
-                let rc_mode = if api
-                    .SetValue(
-                        &CODECAPI_AVEncCommonRateControlMode,
-                        &VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
-                    )
-                    .is_ok()
+                // 手动选择的码率用 VBR；旧会话保持质量优先，并保留 2× 突发窗口。
+                let rc_mode = if !cfg.use_target_bitrate
+                    && api
+                        .SetValue(
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            &VARIANT::from(eAVEncCommonRateControlMode_Quality.0 as u32),
+                        )
+                        .is_ok()
                 {
                     let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &VARIANT::from(quality));
                     let _ = api.SetValue(
