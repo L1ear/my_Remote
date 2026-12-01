@@ -401,6 +401,8 @@ async fn session(
     let (_permit, capture) = setup?;
     #[cfg(windows)]
     let _awake_guard = my_remote_input::win32::DisplayAwakeGuard::acquire();
+    #[cfg(target_os = "macos")]
+    let _awake_guard = my_remote_input::macos::DisplayAwakeGuard::acquire();
     let session_stop = SessionStop(Arc::new(AtomicBool::new(false)));
     let stop_for_cursor = session_stop.0.clone();
     let stop_for_input = session_stop.0.clone();

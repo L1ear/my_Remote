@@ -551,6 +551,11 @@ impl VtH264Encoder {
                 CFRelease(n_sec);
             }
 
+            let effective_max_qp: i32 = if cfg.use_target_bitrate && cfg.bitrate_bps <= 8_000_000 {
+                36
+            } else {
+                MAX_ALLOWED_FRAME_QP
+            };
             let max_qp_key = CFStringCreateWithCString(
                 ptr::null(),
                 c"MaxAllowedFrameQP".as_ptr(),
@@ -559,7 +564,7 @@ impl VtH264Encoder {
             let max_qp_num = CFNumberCreate(
                 ptr::null(),
                 K_CF_NUMBER_SINT32_TYPE,
-                (&MAX_ALLOWED_FRAME_QP as *const i32).cast(),
+                (&effective_max_qp as *const i32).cast(),
             );
             if !max_qp_key.is_null() && !max_qp_num.is_null() {
                 let _ = VTSessionSetProperty(session, max_qp_key, max_qp_num);

@@ -194,6 +194,8 @@ pub struct SessionPrivacyController {
     finished: bool,
     #[cfg(windows)]
     curtain_runtime: Option<imp::CurtainRuntime>,
+    #[cfg(target_os = "macos")]
+    curtain_runtime: Option<crate::macos_privacy::imp::CurtainRuntime>,
 }
 
 impl SessionPrivacyController {
@@ -203,7 +205,7 @@ impl SessionPrivacyController {
         local_abort_flag: Arc<AtomicBool>,
     ) -> Self {
         let supports_privacy_curtain = platform_supports_privacy_curtain();
-        let supports_auto_lock = cfg!(windows);
+        let supports_auto_lock = platform_supports_auto_lock();
 
         let mut ctrl = Self {
             supports_privacy_curtain,
@@ -216,6 +218,8 @@ impl SessionPrivacyController {
             finished: false,
             #[cfg(windows)]
             curtain_runtime: None,
+            #[cfg(target_os = "macos")]
+            curtain_runtime: None,
         };
 
         if initial_privacy_curtain {
@@ -225,13 +229,56 @@ impl SessionPrivacyController {
     }
 
     fn set_curtain_internal(&mut self, want: bool) {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             self.privacy_curtain_enabled = false;
             if want {
-                self.last_notice = Some("当前仅 Windows 10 2004+ 被控端支持隐私屏保".to_string());
+                self.last_notice =
+                    Some("当前仅 Windows 10 2004+ 与 macOS 12.3+ 被控端支持隐私屏保".to_string());
             } else {
                 self.last_notice = None;
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if !want {
+                if let Some(rt) = self.curtain_runtime.take() {
+                    rt.shutdown();
+                }
+                self.privacy_curtain_enabled = false;
+                self.last_notice = Some("已关闭隐私屏保，被控端物理屏幕已恢复显示".to_string());
+                return;
+            }
+
+            if self.curtain_runtime.is_some() {
+                self.privacy_curtain_enabled = true;
+                return;
+            }
+
+            // 实时重探测一次（以防用户在会话刚连接时现场勾选了屏幕录制权限）
+            self.supports_privacy_curtain = platform_supports_privacy_curtain();
+            if !self.supports_privacy_curtain {
+                self.privacy_curtain_enabled = false;
+                self.last_notice = Some(
+                    "被控端需 macOS 12.3+ 桌面界面运行且已授予「屏幕录制」权限才能开启无黑屏隐私屏保"
+                        .to_string(),
+                );
+                return;
+            }
+
+            match crate::macos_privacy::imp::CurtainRuntime::start(self.local_abort_flag.clone()) {
+                Ok((rt, mon_count)) => {
+                    self.privacy_curtain_enabled = true;
+                    self.last_notice = Some(format!(
+                        "已在 {mon_count} 块物理屏幕开启隐私遮挡（现场按 Ctrl+Option+Esc 可立即结束并锁屏）"
+                    ));
+                    self.curtain_runtime = Some(rt);
+                }
+                Err(e) => {
+                    self.privacy_curtain_enabled = false;
+                    self.last_notice = Some(format!("开启隐私屏保失败: {e:#}"));
+                }
             }
         }
 
@@ -287,7 +334,8 @@ impl SessionPrivacyController {
         if let Some(want_lock) = auto_lock_on_disconnect {
             if !self.supports_auto_lock && want_lock {
                 self.auto_lock_on_disconnect = false;
-                self.last_notice = Some("当前仅 Windows 被控端支持断开自动锁屏".to_string());
+                self.last_notice =
+                    Some("当前仅 Windows 与 macOS 被控端支持断开自动锁屏".to_string());
             } else {
                 self.auto_lock_on_disconnect = want_lock;
                 if privacy_curtain.is_none() {
@@ -317,7 +365,21 @@ impl SessionPrivacyController {
             (false, None)
         };
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        let (active, dynamic_notice) = if let Some(rt) = &self.curtain_runtime {
+            if rt.is_covering_unlocked_desktop() {
+                (true, None)
+            } else {
+                (
+                    false,
+                    Some("当前处于 macOS 锁屏界面，解锁返回桌面后自动维持遮罩".to_string()),
+                )
+            }
+        } else {
+            (false, None)
+        };
+
+        #[cfg(not(any(windows, target_os = "macos")))]
         let (active, dynamic_notice): (bool, Option<String>) = (false, None);
 
         RemotePrivacyState {
@@ -330,7 +392,7 @@ impl SessionPrivacyController {
         }
     }
 
-    /// 标记本次会话退出时必须立即锁屏（供主控端「锁屏并断开」或被控端现场 `Ctrl+Alt+End` 调用）
+    /// 标记本次会话退出时必须立即锁屏（供主控端「锁屏并断开」或被控端现场紧急退出热键调用）
     pub fn arm_immediate_lock_on_exit(&mut self) {
         if self.supports_auto_lock {
             self.force_lock_now = true;
@@ -373,7 +435,32 @@ impl SessionPrivacyController {
             }
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            if should_lock {
+                if let Some(rt) = &self.curtain_runtime {
+                    rt.prepare_for_system_lock();
+                }
+                match crate::macos_privacy::imp::lock_screen_and_confirm(
+                    std::time::Duration::from_millis(1800),
+                ) {
+                    Ok(confirmed) => {
+                        tracing::info!(
+                            "macOS 远控会话结束自动锁屏执行完毕 (confirmed_lock_state={})",
+                            confirmed
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("macOS 远控会话结束自动锁屏异常: {e:#}");
+                    }
+                }
+            }
+            if let Some(rt) = self.curtain_runtime.take() {
+                rt.shutdown();
+            }
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = should_lock;
     }
 }
@@ -389,7 +476,26 @@ fn platform_supports_privacy_curtain() -> bool {
     {
         imp::supports_privacy_curtain()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_privacy::imp::supports_privacy_curtain()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
+}
+
+fn platform_supports_auto_lock() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_privacy::imp::supports_auto_lock()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }

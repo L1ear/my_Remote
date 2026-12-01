@@ -309,8 +309,15 @@ pub fn render_remote_hud(
                     }
                     widgets::tip(r_rel, "释放远端所有可能卡住的按键与修饰键", None);
 
-                    // 6. 发送 Windows 原生 Ctrl+Alt+Del（匹配 `[🔑 CAD]`）及远端隐私屏保与自动锁屏（`[👁 隐私]`）
-                    if info.host_os == PlatformOs::Windows && !info.view_only && !info.assisted {
+                    // 6. 远端隐私屏保与自动锁屏（`[👁 隐私]`，支持 Windows 与 macOS 被控端）及 Windows 原生 `[🔑 CAD]`
+                    let host_supports_privacy = matches!(
+                        info.host_os,
+                        PlatformOs::Windows | PlatformOs::MacOs
+                    ) || info
+                        .privacy_state
+                        .as_ref()
+                        .is_some_and(|p| p.supports_privacy_curtain || p.supports_auto_lock);
+                    if host_supports_privacy && !info.view_only && !info.assisted {
                         let priv_curtain_on = info
                             .privacy_state
                             .as_ref()
@@ -341,7 +348,9 @@ pub fn render_remote_hud(
                             "远端隐私屏保（隐藏被控物理屏幕）与断开自动锁屏",
                             None,
                         );
+                    }
 
+                    if info.host_os == PlatformOs::Windows && !info.view_only && !info.assisted {
                         let r_cad = hud_chip_btn(ui, Icon::Key, Some("CAD"), false, None);
                         if r_cad.clicked() {
                             engine.send(EngineCommand::SendSecureAttentionSequence);
@@ -1691,8 +1700,15 @@ fn render_privacy_popover(
 
                 if let Some(ps) = &info.privacy_state {
                     let mut curtain_flag = ps.privacy_curtain_enabled;
+                    let is_mac_host = info.host_os == PlatformOs::MacOs;
                     let curtain_sub = if ps.supports_privacy_curtain {
-                        "隐藏被控端所有显示器并拦截现场误触（现场 Ctrl+Alt+End 可退）"
+                        if is_mac_host {
+                            "遮挡被控端所有显示器并拦截现场键鼠（现场 Ctrl+Option+Esc 可退）"
+                        } else {
+                            "隐藏被控端所有显示器并拦截现场误触（现场 Ctrl+Alt+End 可退）"
+                        }
+                    } else if is_mac_host {
+                        "被控端需 macOS 12.3+ 且已授予「屏幕录制」权限才能开启无黑屏遮罩"
                     } else {
                         "被控端需 Windows 10 2004+ 且开启 DWM 才能使用无黑屏遮罩"
                     };
@@ -1712,11 +1728,16 @@ fn render_privacy_popover(
                     }
 
                     let mut lock_flag = ps.auto_lock_on_disconnect;
+                    let lock_sub = if is_mac_host {
+                        "主动断开、关闭窗口或异常掉线时自动进入 macOS 锁屏"
+                    } else {
+                        "主动断开、关闭窗口或异常掉线时自动进入 Windows 锁屏"
+                    };
                     if widgets::toggle_row(
                         ui,
                         Icon::Lock,
                         "断开连接后自动锁定远端屏幕",
-                        Some("主动断开、关闭窗口或异常掉线时自动进入 Windows 锁屏"),
+                        Some(lock_sub),
                         &mut lock_flag,
                     )
                     .changed()
@@ -1753,7 +1774,7 @@ fn render_privacy_popover(
                                     .height(30.0)
                                     .size(12.0)
                                     .show(ui)
-                                    .on_hover_text("立即锁定远端 Windows 屏幕并结束本次远控")
+                                    .on_hover_text("立即锁定远端系统屏幕并结束本次远控")
                                     .clicked()
                                 {
                                     ui_state.hud.show_privacy = false;

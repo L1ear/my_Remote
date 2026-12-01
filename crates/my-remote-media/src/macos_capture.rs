@@ -12,7 +12,7 @@ use my_remote_proto::{DirtyRect, DisplayInputArea, MAX_ADDITIONAL_DISPLAYS};
 use std::ffi::{c_char, c_void};
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -460,7 +460,254 @@ fn ensure_sck_runtime() -> Option<&'static SckRuntimeInfo> {
         .as_ref()
 }
 
+#[derive(Clone, Copy)]
+struct RegisteredSckStream {
+    reg_id: u64,
+    display_id: CGDirectDisplayID,
+    stream_ptr: usize,
+}
+
+static NEXT_SCK_REG_ID: AtomicU64 = AtomicU64::new(1);
+static EXCLUDED_CURTAIN_WINDOWS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+static REGISTERED_SCK_STREAMS: OnceLock<Mutex<Vec<RegisteredSckStream>>> = OnceLock::new();
+
+fn excluded_curtain_store() -> &'static Mutex<Vec<u32>> {
+    EXCLUDED_CURTAIN_WINDOWS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn registered_streams_store() -> &'static Mutex<Vec<RegisteredSckStream>> {
+    REGISTERED_SCK_STREAMS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 检查当前 macOS 环境是否支持基于 `ScreenCaptureKit` 内容过滤器的隐私屏保遮罩
+pub fn is_privacy_curtain_capture_supported() -> bool {
+    ensure_sck_runtime().is_some() && has_screen_capture_access()
+}
+
+unsafe fn create_sck_filter_for_display(
+    display_id: CGDirectDisplayID,
+    excluded_ids: &[u32],
+) -> Option<(*mut c_void, usize)> {
+    let wait = Arc::new(ShareableWait {
+        done: Mutex::new(None),
+        cv: Condvar::new(),
+    });
+    let wait_raw = Arc::into_raw(wait.clone());
+    let mut blk = ShareableBlock {
+        isa: ptr::addr_of!(_NSConcreteStackBlock).cast(),
+        flags: BLOCK_HAS_COPY_DISPOSE,
+        reserved: 0,
+        invoke: shareable_block_invoke,
+        descriptor: &SHAREABLE_BLOCK_DESC,
+        wait_ptr: wait_raw,
+    };
+    let sc_cls = objc_getClass(b"SCShareableContent\0".as_ptr().cast());
+    let get_fn: unsafe extern "C" fn(*mut c_void, *const c_void, u8, u8, *mut ShareableBlock) =
+        std::mem::transmute(objc_msgSend as *const ());
+    get_fn(
+        sc_cls,
+        sel(b"getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:\0"),
+        0,
+        0,
+        &mut blk,
+    );
+    drop(Arc::from_raw(wait_raw));
+
+    let content_ptr = {
+        let mut g = wait.done.lock().unwrap();
+        if g.is_none() {
+            let (ng, _) = wait.cv.wait_timeout(g, Duration::from_millis(1500)).unwrap();
+            g = ng;
+        }
+        match g.take() {
+            Some(Ok(p)) if p != 0 => p as *mut c_void,
+            _ => return None,
+        }
+    };
+
+    let count_fn: unsafe extern "C" fn(*mut c_void, *const c_void) -> usize =
+        std::mem::transmute(objc_msgSend as *const ());
+    let obj_at_fn: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void =
+        std::mem::transmute(objc_msgSend as *const ());
+    let u32_prop_fn: unsafe extern "C" fn(*mut c_void, *const c_void) -> u32 =
+        std::mem::transmute(objc_msgSend as *const ());
+
+    let displays = msg_id(content_ptr, b"displays\0");
+    let n_disp = if !displays.is_null() {
+        count_fn(displays, sel(b"count\0"))
+    } else {
+        0
+    };
+    if n_disp == 0 {
+        msg_void(content_ptr, b"release\0");
+        return None;
+    }
+    let mut chosen_disp: *mut c_void = ptr::null_mut();
+    for i in 0..n_disp {
+        let d = obj_at_fn(displays, sel(b"objectAtIndex:\0"), i);
+        if !d.is_null() && u32_prop_fn(d, sel(b"displayID\0")) == display_id {
+            chosen_disp = d;
+            break;
+        }
+    }
+    if chosen_disp.is_null() && display_id == CGMainDisplayID() {
+        chosen_disp = obj_at_fn(displays, sel(b"objectAtIndex:\0"), 0);
+    }
+    if chosen_disp.is_null() {
+        msg_void(content_ptr, b"release\0");
+        return None;
+    }
+
+    let mut matched_windows = 0usize;
+    let excl_arr = if excluded_ids.is_empty() {
+        msg_id(objc_getClass(b"NSArray\0".as_ptr().cast()), b"array\0")
+    } else {
+        let mut_arr = msg_id(objc_getClass(b"NSMutableArray\0".as_ptr().cast()), b"array\0");
+        let add_fn: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let windows = msg_id(content_ptr, b"windows\0");
+        let n_win = if !windows.is_null() {
+            count_fn(windows, sel(b"count\0"))
+        } else {
+            0
+        };
+        for i in 0..n_win {
+            let w = obj_at_fn(windows, sel(b"objectAtIndex:\0"), i);
+            if !w.is_null() {
+                let wid = u32_prop_fn(w, sel(b"windowID\0"));
+                if excluded_ids.contains(&wid) {
+                    add_fn(mut_arr, sel(b"addObject:\0"), w);
+                    matched_windows += 1;
+                }
+            }
+        }
+        mut_arr
+    };
+
+    let filter_cls = objc_getClass(b"SCContentFilter\0".as_ptr().cast());
+    let init_filter_fn: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+    let filter = init_filter_fn(
+        msg_id(filter_cls, b"alloc\0"),
+        sel(b"initWithDisplay:excludingWindows:\0"),
+        chosen_disp,
+        excl_arr,
+    );
+    msg_void(content_ptr, b"release\0");
+    if filter.is_null() {
+        None
+    } else {
+        Some((filter, matched_windows))
+    }
+}
+
+unsafe fn apply_filter_to_stream(
+    stream: *mut c_void,
+    display_id: CGDirectDisplayID,
+    excluded_ids: &[u32],
+) -> bool {
+    let _pool = AutoreleasePool::new();
+    let mut filter_pair = create_sck_filter_for_display(display_id, excluded_ids);
+    if !excluded_ids.is_empty() && filter_pair.as_ref().is_none_or(|(_, m)| *m == 0) {
+        if let Some((f, _)) = filter_pair.take() {
+            msg_void(f, b"release\0");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        filter_pair = create_sck_filter_for_display(display_id, excluded_ids);
+    }
+    let Some((filter, matched)) = filter_pair else {
+        return false;
+    };
+    if !excluded_ids.is_empty() && matched == 0 {
+        msg_void(filter, b"release\0");
+        return false;
+    }
+
+    let upd_wait = Arc::new(ErrorWait {
+        done: Mutex::new(None),
+        cv: Condvar::new(),
+    });
+    let uw_raw = Arc::into_raw(upd_wait.clone());
+    let mut upd_blk = ErrorBlock {
+        isa: ptr::addr_of!(_NSConcreteStackBlock).cast(),
+        flags: BLOCK_HAS_COPY_DISPOSE,
+        reserved: 0,
+        invoke: error_block_invoke,
+        descriptor: &ERROR_BLOCK_DESC,
+        wait_ptr: uw_raw,
+    };
+    let upd_fn: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut ErrorBlock) =
+        std::mem::transmute(objc_msgSend as *const ());
+    upd_fn(
+        stream,
+        sel(b"updateContentFilter:completionHandler:\0"),
+        filter,
+        &mut upd_blk,
+    );
+    drop(Arc::from_raw(uw_raw));
+    msg_void(filter, b"release\0");
+
+    let mut g = upd_wait.done.lock().unwrap();
+    if g.is_none() {
+        let (ng, _) = upd_wait
+            .cv
+            .wait_timeout(g, Duration::from_millis(1200))
+            .unwrap();
+        g = ng;
+    }
+    g.unwrap_or(false)
+}
+
+/// 更新本进程隐私屏保窗口 ID 列表，并同步刷新所有运行中的 `SCStream` 过滤规则
+pub fn set_excluded_curtain_windows(window_ids: &[u32]) -> Result<usize> {
+    *excluded_curtain_store().lock().unwrap() = window_ids.to_vec();
+    let active_snapshot: Vec<(CGDirectDisplayID, usize)> = unsafe {
+        let guard = registered_streams_store().lock().unwrap();
+        guard
+            .iter()
+            .filter_map(|entry| {
+                let ptr = entry.stream_ptr as *mut c_void;
+                if ptr.is_null() {
+                    None
+                } else {
+                    let retained = msg_id(ptr, b"retain\0");
+                    Some((entry.display_id, retained as usize))
+                }
+            })
+            .collect()
+    };
+
+    let mut ok_all = true;
+    for &(disp_id, raw_ptr) in &active_snapshot {
+        let stream_ptr = raw_ptr as *mut c_void;
+        let ok = unsafe { apply_filter_to_stream(stream_ptr, disp_id, window_ids) };
+        unsafe {
+            msg_void(stream_ptr, b"release\0");
+        }
+        if !ok {
+            ok_all = false;
+        }
+    }
+    if !window_ids.is_empty() {
+        ensure!(
+            !active_snapshot.is_empty() && ok_all,
+            "ScreenCaptureKit 采集流尚未就绪或过滤规则同步未完成"
+        );
+    }
+    Ok(active_snapshot.len())
+}
+
+/// 清空隐私屏保窗口过滤列表并恢复默认全屏采集
+pub fn clear_excluded_curtain_windows() {
+    let _ = set_excluded_curtain_windows(&[]);
+}
+
 struct SckStreamHandle {
+    reg_id: u64,
     stream: *mut c_void,
     delegate: *mut c_void,
     queue: *mut c_void,
@@ -479,105 +726,8 @@ impl SckStreamHandle {
 
         unsafe {
             let _pool = AutoreleasePool::new();
-
-            // 1. 异步获取 SCShareableContent（在 GCD 线程回调，避免阻塞主运行循环）
-            let wait = Arc::new(ShareableWait {
-                done: Mutex::new(None),
-                cv: Condvar::new(),
-            });
-            let wait_raw = Arc::into_raw(wait.clone());
-            let mut blk = ShareableBlock {
-                isa: ptr::addr_of!(_NSConcreteStackBlock).cast(),
-                flags: BLOCK_HAS_COPY_DISPOSE,
-                reserved: 0,
-                invoke: shareable_block_invoke,
-                descriptor: &SHAREABLE_BLOCK_DESC,
-                wait_ptr: wait_raw,
-            };
-            let sc_cls = objc_getClass(b"SCShareableContent\0".as_ptr().cast());
-            let get_fn: unsafe extern "C" fn(
-                *mut c_void,
-                *const c_void,
-                u8,
-                u8,
-                *mut ShareableBlock,
-            ) = std::mem::transmute(objc_msgSend as *const ());
-            get_fn(
-                sc_cls,
-                sel(b"getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:\0"),
-                0,
-                1,
-                &mut blk,
-            );
-            drop(Arc::from_raw(wait_raw));
-
-            let content_ptr = {
-                let mut g = wait.done.lock().unwrap();
-                if g.is_none() {
-                    let (ng, _) = wait.cv.wait_timeout(g, Duration::from_millis(1500)).unwrap();
-                    g = ng;
-                }
-                match g.take() {
-                    Some(Ok(p)) if p != 0 => p as *mut c_void,
-                    _ => return None,
-                }
-            };
-
-            // 2. 在 [content displays] 中定位主屏 SCDisplay
-            let displays = msg_id(content_ptr, b"displays\0");
-            let count_fn: unsafe extern "C" fn(*mut c_void, *const c_void) -> usize =
-                std::mem::transmute(objc_msgSend as *const ());
-            let obj_at_fn: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let disp_id_fn: unsafe extern "C" fn(*mut c_void, *const c_void) -> u32 =
-                std::mem::transmute(objc_msgSend as *const ());
-
-            let n_disp = if !displays.is_null() {
-                count_fn(displays, sel(b"count\0"))
-            } else {
-                0
-            };
-            if n_disp == 0 {
-                msg_void(content_ptr, b"release\0");
-                return None;
-            }
-            let mut chosen_disp: *mut c_void = ptr::null_mut();
-            for i in 0..n_disp {
-                let d = obj_at_fn(displays, sel(b"objectAtIndex:\0"), i);
-                if !d.is_null() && disp_id_fn(d, sel(b"displayID\0")) == display_id {
-                    chosen_disp = d;
-                    break;
-                }
-            }
-            if chosen_disp.is_null() && display_id == CGMainDisplayID() {
-                chosen_disp = obj_at_fn(displays, sel(b"objectAtIndex:\0"), 0);
-            }
-            if chosen_disp.is_null() {
-                msg_void(content_ptr, b"release\0");
-                return None;
-            }
-
-            // 3. 构造 SCContentFilter 与 SCStreamConfiguration（60 FPS + BGRA + 硬件 sRGB + 隐藏本地鼠标）
-            let ns_array_cls = objc_getClass(b"NSArray\0".as_ptr().cast());
-            let empty_arr = msg_id(ns_array_cls, b"array\0");
-            let filter_cls = objc_getClass(b"SCContentFilter\0".as_ptr().cast());
-            let filter_alloc = msg_id(filter_cls, b"alloc\0");
-            let init_filter_fn: unsafe extern "C" fn(
-                *mut c_void,
-                *const c_void,
-                *mut c_void,
-                *mut c_void,
-            ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-            let filter = init_filter_fn(
-                filter_alloc,
-                sel(b"initWithDisplay:excludingWindows:\0"),
-                chosen_disp,
-                empty_arr,
-            );
-            msg_void(content_ptr, b"release\0");
-            if filter.is_null() {
-                return None;
-            }
+            let excluded_ids = excluded_curtain_store().lock().unwrap().clone();
+            let (filter, _) = create_sck_filter_for_display(display_id, &excluded_ids)?;
 
             let cfg_cls = objc_getClass(b"SCStreamConfiguration\0".as_ptr().cast());
             let cfg_obj = msg_id(msg_id(cfg_cls, b"alloc\0"), b"init\0");
@@ -741,12 +891,23 @@ impl SckStreamHandle {
                 return None;
             }
 
+            let reg_id = NEXT_SCK_REG_ID.fetch_add(1, Ordering::Relaxed);
+            registered_streams_store()
+                .lock()
+                .unwrap()
+                .push(RegisteredSckStream {
+                    reg_id,
+                    display_id,
+                    stream_ptr: stream as usize,
+                });
+
             tracing::info!(
                 "已启用 macOS ScreenCaptureKit 原生 60 FPS GPU 桌面流 ({}×{}, sRGB 色彩校准 + 硬件脏区追踪)",
                 phys_w,
                 phys_h
             );
             Some(Self {
+                reg_id,
                 stream,
                 delegate,
                 queue,
@@ -758,6 +919,10 @@ impl SckStreamHandle {
 
 impl Drop for SckStreamHandle {
     fn drop(&mut self) {
+        registered_streams_store()
+            .lock()
+            .unwrap()
+            .retain(|s| s.reg_id != self.reg_id);
         self.shared.stopped.store(true, Ordering::Release);
         unsafe {
             let _pool = AutoreleasePool::new();

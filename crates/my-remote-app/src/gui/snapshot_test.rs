@@ -406,7 +406,7 @@ fn headless_session_privacy_popover_smoke_test() {
         time: Some(1.0),
         ..Default::default()
     };
-    let out = ctx.run(raw, |c| {
+    let out = ctx.run(raw.clone(), |c| {
         render_session_overlay(
             c,
             &info,
@@ -418,6 +418,22 @@ fn headless_session_privacy_popover_smoke_test() {
         );
     });
     assert!(!out.shapes.is_empty());
+
+    // 同时覆盖 macOS 被控端下的隐私屏保浮层与顶栏入口渲染
+    info.host_os = PlatformOs::MacOs;
+    ui_state.hud.show_privacy = true;
+    let out_mac = ctx.run(raw, |c| {
+        render_session_overlay(
+            c,
+            &info,
+            &mut ui_state,
+            &engine,
+            false,
+            Some((3420, 2214)),
+            PhysicalSize::new(1180, 740),
+        );
+    });
+    assert!(!out_mac.shapes.is_empty());
 }
 
 #[test]

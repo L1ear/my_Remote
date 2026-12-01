@@ -919,7 +919,7 @@ body.t-light .os-linux { color:#CA8A04; }
                 <span data-ic="eyeOff" style="display:inline-flex"></span>
                 <div>
                   <div class="tt">被控时默认开启隐私屏保</div>
-                  <div class="ts">远控建立时自动遮挡本机所有物理屏幕并防现场误触（现场按 Ctrl+Alt+End 可立即退出并锁屏；需 Windows 10 2004+）</div>
+                  <div class="ts" id="txtPrivacyDefaultSub">远控建立时自动遮挡本机所有物理屏幕并防现场误触（现场按紧急热键可立即退出并锁屏）</div>
                 </div>
               </div>
               <span class="tog" id="togPrivacyDefault"></span>
@@ -929,7 +929,7 @@ body.t-light .os-linux { color:#CA8A04; }
                 <span data-ic="lock" style="display:inline-flex"></span>
                 <div>
                   <div class="tt">远控断开后自动锁定系统屏幕</div>
-                  <div class="ts">无论主动结束、主控异常退出还是网络超时，均自动进入 Windows 锁屏，确认锁定后再撤下遮罩防桌面闪现</div>
+                  <div class="ts" id="txtAutoLockSub">无论主动结束、主控异常退出还是网络超时，均自动进入系统锁屏，确认锁定后再撤下遮罩防桌面闪现</div>
                 </div>
               </div>
               <span class="tog" id="togAutoLockDisconnect"></span>
@@ -1485,7 +1485,16 @@ body.t-light .os-linux { color:#CA8A04; }
     $("togPrivacyDefault").classList.toggle("on", !!ui.draft.privacy_mode_default);
     $("togAutoLockDisconnect").classList.toggle("on", !!ui.draft.auto_lock_on_disconnect);
     if (ui.snap) {
-      $("secWinPrivacyWrap").classList.toggle("hidden", ui.snap.platform !== "win");
+      const p = ui.snap.platform;
+      const supportsPriv = p === "win" || p === "mac";
+      $("secWinPrivacyWrap").classList.toggle("hidden", !supportsPriv);
+      if (p === "mac") {
+        $("txtPrivacyDefaultSub").textContent = "远控建立时自动遮挡本机所有物理屏幕并防现场误触（现场按 Ctrl+Option+Esc 可立即退出并锁屏；需 macOS 12.3+）";
+        $("txtAutoLockSub").textContent = "无论主动结束、主控异常退出还是网络超时，均自动进入 macOS 锁屏，确认锁定后再撤下遮罩防桌面闪现";
+      } else {
+        $("txtPrivacyDefaultSub").textContent = "远控建立时自动遮挡本机所有物理屏幕并防现场误触（现场按 Ctrl+Alt+End 可立即退出并锁屏；需 Windows 10 2004+）";
+        $("txtAutoLockSub").textContent = "无论主动结束、主控异常退出还是网络超时，均自动进入 Windows 锁屏，确认锁定后再撤下遮罩防桌面闪现";
+      }
     }
     renderSettingsDirtyState();
   }

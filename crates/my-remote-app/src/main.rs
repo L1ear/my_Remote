@@ -24,6 +24,7 @@ mod desktop;
 mod engine;
 mod gui;
 mod keyboard;
+mod macos_privacy;
 mod tray;
 mod updater;
 mod viewer;

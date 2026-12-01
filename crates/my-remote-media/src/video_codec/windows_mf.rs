@@ -311,10 +311,15 @@ impl MfH264Encoder {
                     );
                     "LowDelayVBR"
                 };
-                // 锁死最差帧量化参数上限（MaxQP=30），防止 Win+Tab / 深浅色大窗口切换瞬时退化出 16×16 马赛克
+                // 锁死最差帧量化参数上限（常规/高码率 MaxQP=30 防 16×16 马赛克；窄带宽档 <=8 Mbps 放宽至 36 兼顾流量控制）
+                let effective_max_qp = if cfg.use_target_bitrate && bitrate_bps <= 8_000_000 {
+                    36u32
+                } else {
+                    MAX_ALLOWED_FRAME_QP
+                };
                 let _ = api.SetValue(
                     &CODECAPI_AVEncVideoMaxQP,
-                    &VARIANT::from(MAX_ALLOWED_FRAME_QP),
+                    &VARIANT::from(effective_max_qp),
                 );
                 rc_mode
             };

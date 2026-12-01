@@ -74,6 +74,10 @@ const K_CG_MOUSE_EVENT_CLICK_STATE: CGEventField = 1;
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: CGEventField = 3;
 const K_CG_MOUSE_EVENT_DELTA_X: CGEventField = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: CGEventField = 5;
+const K_CG_EVENT_SOURCE_USER_DATA: CGEventField = 42;
+
+/// 写入远控合成 `CGEvent` (`kCGEventSourceUserData`) 的专属 64 位签名，供 macOS 隐私屏保 `CGEventTap` 识别并零延迟放行。
+pub const LUCIDESK_MACOS_INJECTED_USER_DATA: i64 = 0x4C55_4349_4453_4B31;
 
 // CGScrollEventUnit
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: CGScrollEventUnit = 0;
@@ -97,6 +101,7 @@ extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
     fn CGRequestPostEventAccess() -> bool;
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    fn CGEventSourceSetUserData(source: CGEventSourceRef, user_data: i64);
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: CGEventType,
@@ -168,6 +173,13 @@ extern "C" {
         user_active: u32,
         assertion_id: *mut u32,
     ) -> i32;
+    fn IOPMAssertionCreateWithName(
+        assertion_type: CFStringRef,
+        assertion_level: u32,
+        assertion_name: CFStringRef,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
 }
 
 pub const MACOS_BUNDLE_ID: &str = "io.github.l1ear.my-remote";
@@ -273,6 +285,55 @@ pub fn wake_display() {
     }
 }
 
+/// 会话期间阻止 macOS 空闲息屏休眠的 RAII 电源断言守卫（尤其在开启隐私屏保拦截现场物理输入时防止系统误判无人操作息屏）
+pub struct DisplayAwakeGuard {
+    assertion_id: Option<u32>,
+}
+
+impl DisplayAwakeGuard {
+    pub fn acquire() -> Self {
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
+        unsafe {
+            let kind = CFStringCreateWithCString(
+                ptr::null(),
+                b"PreventUserIdleDisplaySleep\0".as_ptr().cast(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let name = CFStringCreateWithCString(
+                ptr::null(),
+                b"Lucidesk Active Remote Session\0".as_ptr().cast(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let mut id: u32 = 0;
+            let ok = if !kind.is_null() && !name.is_null() {
+                IOPMAssertionCreateWithName(kind, K_IOPM_ASSERTION_LEVEL_ON, name, &mut id) == 0
+            } else {
+                false
+            };
+            if !kind.is_null() {
+                CFRelease(kind);
+            }
+            if !name.is_null() {
+                CFRelease(name);
+            }
+            Self {
+                assertion_id: ok.then_some(id),
+            }
+        }
+    }
+}
+
+impl Drop for DisplayAwakeGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.assertion_id.take() {
+            unsafe {
+                let _ = IOPMAssertionRelease(id);
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct ModifierTrack {
     shift_l: bool,
@@ -343,7 +404,13 @@ impl MacOsInjector {
                 "macOS 辅助功能权限尚未就绪：请在「系统设置 → 隐私与安全性 → 辅助功能」中开启 Lucidesk 澄屏（开启后当前会话立即生效，无需重启应用）"
             );
         }
-        let event_source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+        let event_source = unsafe {
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+            if !src.is_null() {
+                CGEventSourceSetUserData(src, LUCIDESK_MACOS_INJECTED_USER_DATA);
+            }
+            src
+        };
         let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
         let center = CGPoint {
             x: bounds.origin.x + bounds.size.width * 0.5,
@@ -398,6 +465,11 @@ impl MacOsInjector {
         unsafe {
             let preserved = CGEventGetFlags(ev) & !ALL_MODIFIER_MASKS;
             CGEventSetFlags(ev, preserved | self.modifiers.flags());
+            CGEventSetIntegerValueField(
+                ev,
+                K_CG_EVENT_SOURCE_USER_DATA,
+                LUCIDESK_MACOS_INJECTED_USER_DATA,
+            );
             CGEventPost(tap, ev);
             CFRelease(ev.cast());
         }
