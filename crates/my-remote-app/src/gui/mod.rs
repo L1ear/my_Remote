@@ -10,6 +10,8 @@ mod chrome;
 mod hud;
 mod icons;
 pub(crate) mod ipc;
+#[cfg(windows)]
+mod remote_drag;
 mod state;
 mod theme;
 mod webview_hub;
@@ -349,6 +351,8 @@ struct HybridGuiController {
     appearance: AppearanceState,
     session_windows: Vec<ActiveSessionWindow>,
     focused_session: Option<WindowId>,
+    #[cfg(windows)]
+    remote_drag_origin: Option<WindowId>,
     engine: EngineHandle,
     rt: tokio::runtime::Handle,
     tray_handle: Option<SystemTrayHandle>,
@@ -414,6 +418,10 @@ impl HybridGuiController {
 
     fn release_session_focus(&mut self) {
         self.focused_session = None;
+        #[cfg(windows)]
+        {
+            self.remote_drag_origin = None;
+        }
         if let Some(hook) = &self.kbd_hook {
             hook.set_active(false);
             hook.set_target_hwnd(0);
@@ -757,7 +765,93 @@ impl HybridGuiController {
         self.reconcile_session_lifecycle(target, &snap);
     }
 
+    #[cfg(windows)]
+    fn finish_remote_drag(&mut self) {
+        if self.remote_drag_origin.take().is_some() {
+            self.engine.send_input(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    fn reconcile_remote_drag_capture(&mut self) {
+        if let Some(origin) = self.remote_drag_origin {
+            let captured = self.session_windows.iter().any(|session| {
+                session.window.id() == origin && remote_drag::has_mouse_capture(&session.window)
+            });
+            if !captured || !is_primary_mouse_down() {
+                self.finish_remote_drag();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn route_remote_drag_motion(&mut self, window_id: WindowId, position: PhysicalPosition<f64>) {
+        let Some(origin) = self.session_windows.iter().find(|s| s.window.id() == window_id)
+        else {
+            self.finish_remote_drag();
+            return;
+        };
+        let snap = self.engine.snapshot();
+        if origin.ui_state.pan_mode
+            || !matches!(snap.session_status, SessionStatus::Connected(info) if !info.view_only)
+        {
+            self.finish_remote_drag();
+            return;
+        }
+        let hit = remote_drag::target_window(&origin.window, position);
+
+        for session in &mut self.session_windows {
+            let pointer = hit
+                .filter(|(hwnd, _)| *hwnd == window_native_hwnd(&session.window))
+                .filter(|_| !session.ui_state.pan_mode)
+                .and_then(|(_, screen)| {
+                    let client = remote_drag::client_position(
+                        screen,
+                        session.window.inner_position().ok()?,
+                    );
+                    let (x, y) = map_window_cursor_to_remote(
+                        client,
+                        &session.window,
+                        session.desktop_size(),
+                        session.ui_state.scale_mode,
+                        session.ui_state.pan_origin,
+                    )?;
+                    Some((client, session.move_event(x, y)))
+                });
+
+            let pointer_px = pointer.as_ref().map(|(client, _)| *client);
+            if session.ui_state.pointer_px != pointer_px {
+                session.ui_state.pointer_px = pointer_px;
+                if session.ui_state.custom_cursor_tex.is_some() {
+                    session.window.request_redraw();
+                }
+            }
+            if let Some((_, movement)) = pointer {
+                self.engine.send_input(movement);
+            }
+        }
+    }
+
     fn handle_session_window_event(&mut self, window_id: WindowId, event: WindowEvent) {
+        #[cfg(windows)]
+        let multiple_viewers = self.session_windows.len() > 1;
+        #[cfg(windows)]
+        if self.remote_drag_origin == Some(window_id) {
+            match &event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.route_remote_drag_motion(window_id, *position);
+                    return;
+                }
+                WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
+                    self.finish_remote_drag();
+                }
+                _ => {}
+            }
+        }
+
         let mut request_close_session = false;
         let mut closing_display = None;
 
@@ -1308,6 +1402,15 @@ impl HybridGuiController {
                     }
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
+                    #[cfg(windows)]
+                    if state == ElementState::Released
+                        && button == winit::event::MouseButton::Left
+                        && self.remote_drag_origin.is_some()
+                    {
+                        // Release after egui sees the event, even over an overlay or outside a viewer.
+                        self.finish_remote_drag();
+                        return;
+                    }
                     let snap = self.engine.snapshot();
                     if let SessionStatus::Connected(info) = &snap.session_status {
                         let pressed = state == ElementState::Pressed;
@@ -1362,6 +1465,14 @@ impl HybridGuiController {
                             button: btn,
                             pressed,
                         });
+                        #[cfg(windows)]
+                        if pressed
+                            && btn == MouseButton::Left
+                            && multiple_viewers
+                            && remote_drag::has_mouse_capture(&sess.window)
+                        {
+                            self.remote_drag_origin = Some(window_id);
+                        }
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
@@ -1584,6 +1695,8 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         appearance,
         session_windows: Vec::new(),
         focused_session: None,
+        #[cfg(windows)]
+        remote_drag_origin: None,
         engine,
         rt,
         tray_handle,
@@ -1775,6 +1888,8 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
             }
             Event::AboutToWait => {
                 app.process_web_ipc(target);
+                #[cfg(windows)]
+                app.reconcile_remote_drag_capture();
 
                 #[cfg(target_os = "linux")]
                 while gtk::events_pending() {
