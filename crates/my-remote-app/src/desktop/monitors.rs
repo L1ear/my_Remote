@@ -177,7 +177,12 @@ async fn stream(
     write_framed_msg(&mut send, &welcome).await?;
     let (display, capture, _) = setup?;
     tokio::select! {
-        result = video(&mut send, capture, settings, VideoOutput::Secondary(display.area.clone())) => result,
+        result = video(
+            &mut send,
+            capture,
+            settings,
+            VideoOutput::Secondary { display_id, area: display.area.clone() },
+        ) => result,
         _ = recv.read(&mut unexpected) => Ok(()),
     }
 }
@@ -187,7 +192,32 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
     use my_remote_net::quic_transport::{QuicHostServer, QuicViewerClient};
-    use my_remote_proto::{read_framed_msg, ColorMode, VideoFramePacket};
+    use my_remote_proto::{read_framed_msg, ColorMode, StreamQuality, VideoFramePacket};
+
+    #[test]
+    fn stream_quality_sets_the_encoder_target_and_preserves_legacy_defaults() {
+        let defaults =
+            super::super::video_encoder_config(3840, 2160, Some(StreamQuality::default()));
+        assert_eq!((defaults.bitrate_bps, defaults.max_fps), (8_000_000, 60));
+        assert!(defaults.use_target_bitrate);
+
+        let quality = StreamQuality {
+            bitrate_mbps: 4,
+            max_fps: 15,
+        };
+        assert!(quality.is_supported());
+        assert!(!StreamQuality {
+            max_fps: 0,
+            ..quality
+        }
+        .is_supported());
+        let slower = super::super::video_encoder_config(3840, 2160, Some(quality));
+        assert_eq!((slower.bitrate_bps, slower.max_fps), (4_000_000, 15));
+
+        let legacy = super::super::video_encoder_config(3840, 2160, None);
+        assert_eq!((legacy.bitrate_bps, legacy.max_fps), (36_000_000, 60));
+        assert!(!legacy.use_target_bitrate);
+    }
 
     #[tokio::test]
     async fn secondary_stream_closes_without_closing_primary_connection() -> Result<()> {
@@ -220,6 +250,13 @@ mod tests {
                     ))),
                     last_input_us: Arc::new(AtomicU64::new(crate::now_us())),
                     left_button_down: Arc::new(AtomicBool::new(false)),
+                    quality_by_display: Arc::from([
+                        tokio::sync::watch::channel(StreamQuality::default()).0,
+                        tokio::sync::watch::channel(StreamQuality {
+                            bitrate_mbps: 4,
+                            max_fps: 15,
+                        }).0,
+                    ]),
                 };
                 tokio::select! {
                     res = primary => res,
@@ -240,6 +277,11 @@ mod tests {
                 assert_eq!(reply, Ok((320, 180)));
                 let frame: VideoFramePacket = read_framed_msg(&mut display_rx).await?;
                 assert_eq!((frame.screen_width, frame.screen_height), (320, 180));
+                let next_frame: VideoFramePacket = read_framed_msg(&mut display_rx).await?;
+                assert!(
+                    next_frame.timestamp_us.saturating_sub(frame.timestamp_us) >= 60_000,
+                    "the secondary stream should honor its own 15 FPS limit"
+                );
                 display_tx.finish()?;
                 drop(display_rx);
                 while inputs.lock().unwrap().contains_key(&2) {

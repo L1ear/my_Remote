@@ -5,8 +5,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Legacy desktop protocol version accepted for single-monitor backward compatibility.
 pub const LEGACY_DESKTOP_PROTOCOL_VERSION: u16 = 10;
-/// Current desktop protocol version (v11: multi-monitor streams + Windows privacy curtain & auto-lock on disconnect).
-pub const DESKTOP_PROTOCOL_VERSION: u16 = 11;
+/// v11 introduced multi-monitor streams and Windows privacy controls.
+pub const MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION: u16 = 11;
+/// v12 adds per-display video bitrate and capture rate controls.
+pub const DESKTOP_PROTOCOL_VERSION: u16 = 12;
 /// Two bidirectional streams are reserved for session control and clipboard traffic.
 pub const MAX_ADDITIONAL_DISPLAYS: usize = 14;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
@@ -320,6 +322,32 @@ pub enum CursorShapeUpdate {
     CachedCustom(u64),
 }
 
+/// Settings for one display in a desktop session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamQuality {
+    pub bitrate_mbps: u8,
+    pub max_fps: u8,
+}
+
+impl StreamQuality {
+    pub const BITRATES_MBPS: [u8; 4] = [4, 8, 14, 30];
+    pub const FRAME_RATES: [u8; 3] = [15, 30, 60];
+
+    pub fn is_supported(self) -> bool {
+        Self::BITRATES_MBPS.contains(&self.bitrate_mbps)
+            && Self::FRAME_RATES.contains(&self.max_fps)
+    }
+}
+
+impl Default for StreamQuality {
+    fn default() -> Self {
+        Self {
+            bitrate_mbps: 8,
+            max_fps: 60,
+        }
+    }
+}
+
 /// 双向控制流消息（Stream 0）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMsg {
@@ -362,6 +390,11 @@ pub enum ControlMsg {
     },
     /// 主控端请求立即锁定远端计算机屏幕并结束本次远控会话
     EndSessionAndLockNow,
+    /// v12 only. Display 1 is the primary stream.
+    SetStreamQuality {
+        display_id: u32,
+        quality: StreamQuality,
+    },
 }
 
 /// 文件剪贴板清单条目（相对路径统一使用 `/` 分隔，严禁 `..`、盘符或绝对路径）

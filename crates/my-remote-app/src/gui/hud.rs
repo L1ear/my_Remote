@@ -20,7 +20,7 @@ use egui::{
     Response, Rounding, Sense, Shape, Stroke, Ui, Vec2,
 };
 use my_remote_media::cursor_capture::ResolvedCursor;
-use my_remote_proto::{ColorMode, InputEvent, LinkMode, PlatformOs, StandardCursor};
+use my_remote_proto::{ColorMode, InputEvent, LinkMode, PlatformOs, StandardCursor, StreamQuality};
 use std::time::Duration;
 
 pub fn render_remote_hud(
@@ -1298,6 +1298,50 @@ fn render_display_popover(
                 });
 
                 widgets::divider(ui, 1.0);
+
+                if let Some(qualities) = &info.stream_qualities {
+                    let display_id = ui_state.remote_monitor_id.unwrap_or(1);
+                    let current = qualities.get(&display_id).copied().unwrap_or_default();
+                    ui.horizontal_wrapped(|ui| {
+                        widgets::text(ui, "H.264 目标码率", bold(12.0), TEXT());
+                        for bitrate_mbps in StreamQuality::BITRATES_MBPS {
+                            if compact_pill_btn(
+                                ui,
+                                &format!("{bitrate_mbps} Mbps"),
+                                current.bitrate_mbps == bitrate_mbps,
+                                ACCENT_TEXT(),
+                            )
+                            .clicked()
+                            {
+                                engine.send(EngineCommand::SetStreamQuality {
+                                    display_id,
+                                    bitrate_mbps: Some(bitrate_mbps),
+                                    max_fps: None,
+                                });
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        widgets::text(ui, "帧率上限", bold(12.0), TEXT());
+                        for max_fps in StreamQuality::FRAME_RATES {
+                            if compact_pill_btn(
+                                ui,
+                                &format!("{max_fps} FPS"),
+                                current.max_fps == max_fps,
+                                ACCENT_TEXT(),
+                            )
+                            .clicked()
+                            {
+                                engine.send(EngineCommand::SetStreamQuality {
+                                    display_id,
+                                    bitrate_mbps: None,
+                                    max_fps: Some(max_fps),
+                                });
+                            }
+                        }
+                    });
+                    widgets::divider(ui, 1.0);
+                }
 
                 if !info.monitors.is_empty() && !info.assisted {
                     widgets::text(ui, "远端屏幕", bold(12.0), TEXT());

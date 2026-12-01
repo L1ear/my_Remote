@@ -35,8 +35,10 @@ pub struct VideoEncoderConfig {
     pub src_width: u32,
     pub src_height: u32,
     pub max_fps: u32,
-    /// VBR 峰值码率上限 (bps)
+    /// 配置给 H.264 编码器的目标码率 (bps)，各后端保留突发窗口。
     pub bitrate_bps: u32,
+    /// 优先使用按目标码率调节的 VBR，供显式选择码率的会话使用。
+    pub use_target_bitrate: bool,
     /// 质量优先目标 (0..=100)
     pub quality: u32,
     /// 长 GOP 关键帧间隔（帧数）
@@ -51,6 +53,7 @@ impl VideoEncoderConfig {
             src_height,
             max_fps: 60,
             bitrate_bps: compute_target_bitrate_bps(enc_w, enc_h),
+            use_target_bitrate: false,
             quality: DEFAULT_VIDEO_QUALITY,
             gop_frames: DEFAULT_GOP_FRAMES,
         }
