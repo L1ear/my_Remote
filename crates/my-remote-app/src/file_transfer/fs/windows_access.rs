@@ -5,11 +5,11 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, LUID};
 use windows::Win32::Security::{
     GetTokenInformation, ImpersonateLoggedOnUser, IsWellKnownSid, RevertToSelf, TokenElevationType,
-    TokenElevationTypeFull, TokenLinkedToken, TokenUser, WinLocalSystemSid, TOKEN_ELEVATION_TYPE,
-    TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_USER,
+    TokenElevationTypeFull, TokenLinkedToken, TokenStatistics, TokenUser, WinLocalSystemSid,
+    TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSQueryUserToken};
@@ -21,6 +21,7 @@ use windows::Win32::UI::Shell::GetUserProfileDirectoryW;
 pub(super) struct SessionUser {
     token: OwnedHandle,
     pub(super) home: PathBuf,
+    logon: Option<(u32, LUID)>,
 }
 
 impl SessionUser {
@@ -28,24 +29,22 @@ impl SessionUser {
         let mut token = HANDLE::default();
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)? };
         let process = unsafe { OwnedHandle::from_raw_handle(token.0) };
-        let token = if is_system(&process)? {
+        if is_system(&process)? {
             let mut session = 0;
             unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session)? };
-            let mut token = HANDLE::default();
-            unsafe { WTSQueryUserToken(session, &mut token) }
-                .context("当前桌面会话没有可用于文件传输的登录用户")?;
-            unsafe { OwnedHandle::from_raw_handle(token.0) }
+            let token = session_token(session)?;
+            ensure!(!is_system(&token)?, "无法使用系统账号访问文件");
+            let logon = Some((session, authentication_id(&token)?));
+            let token = filtered_token(&token)?.unwrap_or(token);
+            Self::new(token, logon).map(Some)
         } else if let Some(filtered) = filtered_token(&process)? {
-            return Self::new(filtered).map(Some);
+            Self::new(filtered, None).map(Some)
         } else {
-            return Ok(None);
-        };
-        ensure!(!is_system(&token)?, "无法使用系统账号访问文件");
-        let token = filtered_token(&token)?.unwrap_or(token);
-        Self::new(token).map(Some)
+            Ok(None)
+        }
     }
 
-    fn new(token: OwnedHandle) -> Result<Self> {
+    fn new(token: OwnedHandle, logon: Option<(u32, LUID)>) -> Result<Self> {
         let handle = HANDLE(token.as_raw_handle());
         let mut len = 0;
         let _ = unsafe { GetUserProfileDirectoryW(handle, None, &mut len) };
@@ -57,15 +56,31 @@ impl SessionUser {
             .position(|&unit| unit == 0)
             .unwrap_or(profile.len());
         let home = PathBuf::from(OsString::from_wide(&profile[..end]));
-        let user = Self { token, home };
+        let user = Self { token, home, logon };
         let _identity = user.enter().context("无法启用桌面用户文件访问")?;
         Ok(user)
     }
 
     pub(super) fn enter(&self) -> Result<Impersonation> {
+        self.verify_logon()?;
         unsafe { ImpersonateLoggedOnUser(HANDLE(self.token.as_raw_handle())) }
             .context("无法切换到 Windows 桌面用户权限")?;
         Ok(Impersonation)
+    }
+
+    pub(super) fn tracks_logon(&self) -> bool {
+        self.logon.is_some()
+    }
+
+    pub(super) fn verify_logon(&self) -> Result<()> {
+        if let Some((session, expected)) = self.logon {
+            let current = session_token(session)?;
+            ensure!(
+                authentication_id(&current)? == expected,
+                "被控端登录用户已变更"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -99,6 +114,28 @@ fn is_system(token: &OwnedHandle) -> Result<bool> {
         )?;
         let user = &*data.as_ptr().cast::<TOKEN_USER>();
         Ok(IsWellKnownSid(user.User.Sid, WinLocalSystemSid).as_bool())
+    }
+}
+
+fn session_token(session: u32) -> Result<OwnedHandle> {
+    let mut token = HANDLE::default();
+    unsafe { WTSQueryUserToken(session, &mut token) }
+        .context("当前桌面会话没有可用于文件传输的登录用户")?;
+    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
+}
+
+fn authentication_id(token: &OwnedHandle) -> Result<LUID> {
+    let mut stats = MaybeUninit::<TOKEN_STATISTICS>::uninit();
+    let mut len = 0;
+    unsafe {
+        GetTokenInformation(
+            HANDLE(token.as_raw_handle()),
+            TokenStatistics,
+            Some(stats.as_mut_ptr().cast()),
+            size_of::<TOKEN_STATISTICS>() as u32,
+            &mut len,
+        )?;
+        Ok(stats.assume_init().AuthenticationId)
     }
 }
 

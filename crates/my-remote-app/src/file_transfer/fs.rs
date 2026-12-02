@@ -32,6 +32,29 @@ impl FileAccess {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) async fn watch_logon(&self, stop: tokio_util::sync::CancellationToken) {
+        let Some(user) = self.user.as_ref().filter(|user| user.tracks_logon()) else {
+            return;
+        };
+        // The Windows worker may remain on the same session ID across logons.
+        // Check from an unimpersonated thread so an active transfer loses access too.
+        while !stop.is_cancelled() {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+            let user = user.clone();
+            if !matches!(
+                tokio::task::spawn_blocking(move || user.verify_logon()).await,
+                Ok(Ok(()))
+            ) {
+                stop.cancel();
+                break;
+            }
+        }
+    }
+
     pub(super) async fn run<T, F, Fut>(self, work: F) -> Result<T>
     where
         T: Send + 'static,

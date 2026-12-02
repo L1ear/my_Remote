@@ -31,6 +31,11 @@ pub(super) struct Server {
 impl Server {
     pub(super) async fn new(stop: CancellationToken) -> Result<Self> {
         let access = tokio::task::spawn_blocking(FileAccess::for_host).await??;
+        #[cfg(windows)]
+        {
+            let (identity, lifetime) = (access.clone(), stop.clone());
+            tokio::spawn(async move { identity.watch_logon(lifetime).await });
+        }
         Ok(Self {
             access,
             slots: Arc::new(Semaphore::new(2)),
@@ -53,6 +58,11 @@ impl Server {
             read_framed_msg_limited(&mut recv, REQUEST_MAX_BYTES),
         )
         .await??;
+        if self.stop.is_cancelled() {
+            write_reply(&mut send, Err(anyhow!("文件传输会话已结束，请重新连接"))).await?;
+            send.finish()?;
+            return Ok(());
+        }
         let Ok(permit) = self.slots.clone().try_acquire_owned() else {
             write_reply(&mut send, Err(anyhow!("文件传输忙，请稍后重试"))).await?;
             send.finish()?;
