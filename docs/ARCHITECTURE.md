@@ -89,7 +89,7 @@ d:\my_Remote\
 
 ### 3.3 全平台支持策略（优先聚焦 Win / macOS / Linux 三端双向互控）
 - **当前主攻（Phase 1 ~ 4）**：**Windows / macOS / Linux 三端双向互控**。90% 逻辑下沉 Rust 核心层，系统差异隔离在 `#[cfg(target_os = "...")]` 条件编译中，后续通过 GitHub Actions 免费构建机自动产出三端安装包（`.msi` / `.dmg` / `.AppImage` / `.deb`）。
-- **远期预留（Phase 5，暂缓实现）**：**Android 仅主控端**。当前仅在核心层保持“UI 与协议解耦、预留 EasyTier `no_tun` 无虚拟网卡直连能力”的架构边界，待桌面三端打磨稳定后，再基于 `UniFFI` + Kotlin Compose + `MediaCodec`/`SurfaceView` 接入。
+- **Android 主控端（Phase 5）**：使用 Android 原生视图和 Rust/JNI 接入。首版通过局域网配对或临时协助建立 QUIC 会话，接收主屏 4:4:4 瓦片并转发手机触控和键盘输入。构建与使用见 [Android 主控端](ANDROID_VIEWER.md)。
 
 ---
 

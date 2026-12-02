@@ -1,0 +1,21 @@
+[package]
+name = "my-remote-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+my-remote-media = { path = "../my-remote-media" }
+my-remote-net = { path = "../my-remote-net" }
+my-remote-proto = { path = "../my-remote-proto" }
+tokio.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[dev-dependencies]
+jni = "0.21"

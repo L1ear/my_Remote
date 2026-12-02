@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use my_remote_proto::assistance::{
-    ClientSignal, ServerSignal, ASSISTANCE_PATH, MAX_DATAGRAM_SIZE, MAX_MESSAGE_SIZE,
+    ClientSignal, ServerSignal, ASSISTANCE_PATH, CODE_LIFETIME_SECONDS, MAX_DATAGRAM_SIZE, MAX_MESSAGE_SIZE,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -121,6 +121,29 @@ impl AssistanceSocket {
             result = receive => result,
         }
     }
+}
+
+/// Request a session using the one-time code. The host must approve the viewer
+/// before the relay supplies the TLS pin and the QUIC session token.
+pub async fn request(
+    endpoint: &str,
+    code: String,
+    name: &str,
+) -> Result<(AssistanceSocket, String, String)> {
+    let mut relay = AssistanceSocket::connect(endpoint).await?;
+    relay
+        .send(ClientSignal::Join {
+            code,
+            name: name.to_owned(),
+        })
+        .await?;
+    let response = timeout(Duration::from_secs(CODE_LIFETIME_SECONDS), relay.receive())
+        .await
+        .context("等待被控端确认超时")??;
+    let ServerSignal::Approved { fingerprint, token } = response else {
+        bail!("协助申请未获同意");
+    };
+    Ok((relay, fingerprint, token))
 }
 
 pub async fn bind_bridge(peer: SocketAddr) -> Result<UdpSocket> {

@@ -187,7 +187,13 @@ impl WindowsInjector {
                 Ok(())
             }
             InputEvent::Key { key, pressed } => {
-                let mut ki = keyboard(key)?;
+                let mut ki = match (keyboard(key), key) {
+                    (Ok(ki), _) => ki,
+                    (Err(_), LogicalKey::Char(ch)) if !ch.is_ascii() && !ch.is_control() => {
+                        return if pressed { send_unicode(ch) } else { Ok(()) };
+                    }
+                    (Err(error), _) => return Err(error),
+                };
                 if !pressed {
                     ki.dwFlags |= KEYEVENTF_KEYUP;
                 }
@@ -321,6 +327,25 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> Result<()> {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi },
     })
+}
+
+fn send_unicode(ch: char) -> Result<()> {
+    let mut utf16 = [0; 2];
+    for &unit in ch.encode_utf16(&mut utf16).iter() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            let ki = KEYBDINPUT {
+                wScan: unit,
+                dwFlags: flags,
+                dwExtraInfo: LUCIDESK_INJECTED_EXTRA_INFO,
+                ..Default::default()
+            };
+            send(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki },
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn keyboard(key: LogicalKey) -> Result<KEYBDINPUT> {

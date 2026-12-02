@@ -1,5 +1,4 @@
 use crate::{
-    config::local_hostname,
     desktop::{serve_assistance, HostStatusEvent},
 };
 use anyhow::{bail, Context, Result};
@@ -108,21 +107,4 @@ pub async fn share(
     };
     server.close();
     result
-}
-
-pub async fn request(endpoint: &str, code: String) -> Result<(AssistanceSocket, String, String)> {
-    let mut relay = AssistanceSocket::connect(endpoint).await?;
-    relay
-        .send(ClientSignal::Join {
-            code,
-            name: local_hostname(),
-        })
-        .await?;
-    let response = timeout(Duration::from_secs(CODE_LIFETIME_SECONDS), relay.receive())
-        .await
-        .context("等待被控端确认超时")??;
-    let ServerSignal::Approved { fingerprint, token } = response else {
-        bail!("协助申请未获同意");
-    };
-    Ok((relay, fingerprint, token))
 }
