@@ -7,7 +7,7 @@ use crate::engine::{
 use crate::updater::UpdateStatus;
 use crate::win_service::WindowsServiceState;
 use my_remote_media::cursor_capture::ResolvedCursor;
-use my_remote_proto::{ColorMode, LinkMode, PlatformOs, StandardCursor};
+use my_remote_proto::{ColorMode, LinkMode, PlatformOs, RemoteMonitor, StandardCursor};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -194,11 +194,21 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         display_state: None,
         privacy_state: None,
         monitors: Vec::new(),
-        display_frames: Default::default(),
+        display_streams: Default::default(),
         stream_qualities: Some(Default::default()),
         remote_cursor: ResolvedCursor::Standard(StandardCursor::Default),
         clipboard_transfer: None,
     }
+}
+
+fn mock_multi_monitor_info() -> ConnectedSessionInfo {
+    let mut info = mock_connected_info();
+    info.monitors.push(RemoteMonitor {
+        id: 2,
+        width: 2560,
+        height: 1440,
+    });
+    info
 }
 
 #[test]
@@ -524,6 +534,90 @@ fn headless_session_hud_layout_and_mip_atlas_smoke_test() {
     }
 }
 
+#[test]
+fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
+    let snap = mock_populated_snapshot();
+    let info = mock_multi_monitor_info();
+    let engine = dummy_engine(snap.clone());
+    for fullscreen in [false, true] {
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx);
+        theme::configure_theme(&ctx);
+        let mut state = state::UiLocalState::new_session(
+            &snap.config,
+            None,
+            state::AppearanceState {
+                theme_mode: state::ThemeMode::Dark,
+                accent: theme::AccentPreset::Blue,
+                system_dark: true,
+            },
+        );
+        let mut run = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 420.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    render_session_overlay(
+                        ctx,
+                        &info,
+                        &mut state,
+                        &engine,
+                        fullscreen,
+                        Some((2560, 1440)),
+                        PhysicalSize::new(640, 420),
+                    );
+                },
+            )
+        };
+        for _ in 0..3 {
+            run(Vec::new());
+        }
+        let output = run(Vec::new());
+        let tab_center = |name: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+        };
+        let main = tab_center("屏幕 1").expect("primary display tab");
+        let secondary = tab_center("屏幕 2").expect("secondary display tab");
+        assert!(secondary.x > main.x);
+        assert!(
+            secondary.y
+                < if fullscreen {
+                    80.0
+                } else {
+                    chrome::SESSION_BAR_H
+                }
+        );
+        for pressed in [true, false] {
+            run(vec![
+                egui::Event::PointerMoved(secondary),
+                egui::Event::PointerButton {
+                    pos: secondary,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_eq!(
+            state.display_tab_action,
+            Some(DisplayTabAction::Select(Some(2)))
+        );
+        assert!(state.window_cmd.is_none());
+        assert!(!state.hud.show_display);
+    }
+}
+
 fn render_offscreen_session_png(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -734,7 +828,7 @@ fn ui_snapshot_render() {
             .expect("gpu device");
 
     let snap = mock_populated_snapshot();
-    let info = mock_connected_info();
+    let info = mock_multi_monitor_info();
     let fmt = wgpu::TextureFormat::Bgra8Unorm;
 
     render_offscreen_session_png(
@@ -755,6 +849,8 @@ fn ui_snapshot_render() {
         &out_dir.join("after_session_dark.png"),
     );
 
+    let mut info = info;
+    info.desktop_size = (info.monitors[0].width, info.monitors[0].height);
     render_offscreen_session_png(
         &device,
         &queue,
@@ -766,6 +862,11 @@ fn ui_snapshot_render() {
         &info,
         |s| {
             s.theme_mode = state::ThemeMode::Light;
+            s.remote_monitor_id = Some(2);
+            s.display_tabs
+                .as_mut()
+                .unwrap()
+                .select(Some(2), &dummy_engine(snap.clone()));
             s.hud.show_display = true;
         },
         &out_dir.join("after_session_light.png"),

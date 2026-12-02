@@ -180,6 +180,8 @@ impl HudState {
 /// 独立远控桌面窗口的局部交互与叠加层状态
 pub struct UiLocalState {
     pub remote_monitor_id: Option<u32>,
+    pub(super) display_tabs: Option<super::display_tabs::DisplayTabs>,
+    pub(super) display_tab_action: Option<super::display_tabs::DisplayTabAction>,
     pub hud: HudState,
     pub scale_mode: ScaleMode,
     /// 远控聚焦时是否接管全局快捷键（F1~F12 / Win / Alt+Tab 直达远端；本地全屏/缩放改用 Ctrl+Alt+F11/F10）
@@ -192,7 +194,6 @@ pub struct UiLocalState {
     pub last_drag_pos: Option<(f64, f64)>,
     pub pointer_px: Option<(f64, f64)>,
     pub focused: bool,
-    pub synced_generation: u64,
     /// 当前缓存的远端自定义光标 GPU 纹理（按 64-bit 内容哈希复用，断开会话时释放）
     pub custom_cursor_tex: Option<(u64, egui::TextureHandle)>,
     pub request_toggle_fullscreen: bool,
@@ -239,7 +240,6 @@ impl UiLocalState {
             last_drag_pos: None,
             pointer_px: None,
             focused: true,
-            synced_generation: 0,
             custom_cursor_tex: None,
             request_toggle_fullscreen: false,
             request_exit_fullscreen: false,
@@ -248,6 +248,8 @@ impl UiLocalState {
             system_dark: appearance.system_dark,
             window_cmd: None,
             remote_monitor_id: None,
+            display_tabs: Some(super::display_tabs::DisplayTabs::default()),
+            display_tab_action: None,
             window_maximized: false,
         }
     }

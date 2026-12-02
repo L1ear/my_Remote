@@ -4,6 +4,7 @@
 //! - Linux（GNOME 风格）：右上角 20px 圆形按钮
 //! - macOS：保留系统原生红黄绿按钮（透明标题栏 + 全尺寸内容视图），左侧留出 78px 安全区
 
+use super::display_tabs::TAB_HEIGHT;
 use super::icons;
 use super::state::{UiLocalState, WindowCmd};
 use super::theme::*;
@@ -166,6 +167,16 @@ pub fn render_session_bar(
             let logo_r = Rect::from_center_size(pos2(x + 8.0, cy), Vec2::splat(16.0));
             icons::paint_logo(&cp, logo_r);
             x = snap(x + 16.0 + 10.0, ppp);
+
+            if let Some(tabs) = ui_state.display_tabs.as_ref().filter(|t| t.visible(info)) {
+                let tab_width = tabs.strip_width(info, (max_x - x - 170.0).max(0.0));
+                let rect = Rect::from_min_size(
+                    pos2(x, bar_rect.bottom() - TAB_HEIGHT),
+                    vec2(tab_width, TAB_HEIGHT),
+                );
+                tabs.render(ui, rect, info, &mut ui_state.display_tab_action);
+                x = snap(rect.right() + 10.0, ppp);
+            }
 
             let draw_seg =
                 |cp: &egui::Painter, x: &mut f32, text: &str, f: egui::FontId, col: Color32| {

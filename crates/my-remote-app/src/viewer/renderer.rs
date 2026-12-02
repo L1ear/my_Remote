@@ -154,6 +154,23 @@ pub fn map_window_px_to_remote(
     Some((rx, ry))
 }
 
+#[derive(Default)]
+pub(crate) struct DesktopLayer {
+    generation: Option<u64>,
+    texture: Option<wgpu::Texture>,
+    size: (u32, u32),
+    video_y_texture: Option<wgpu::Texture>,
+    video_uv_texture: Option<wgpu::Texture>,
+    video_size: (u32, u32),
+    has_video: bool,
+    has_frame_content: bool,
+    tile_mask_texture: Option<wgpu::Texture>,
+    tile_mask_dims: (u32, u32),
+    tile_mask_cpu: Vec<u8>,
+    tile_mask_dirty: bool,
+    bind_group: Option<wgpu::BindGroup>,
+}
+
 /// 跨平台原生 wgpu 混合渲染器（Win DX12 / macOS Metal / Linux Vulkan）
 /// 同时承载：
 /// 1. 硬件 H.264 NV12 动态视频层（Y + UV 直传 GPU，BT.709 + sRGB 精确着色器解码）
@@ -168,18 +185,7 @@ pub struct Renderer {
     uniform_buf: wgpu::Buffer,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    desktop_texture: Option<wgpu::Texture>,
-    desktop_size: (u32, u32),
-    video_y_texture: Option<wgpu::Texture>,
-    video_uv_texture: Option<wgpu::Texture>,
-    video_size: (u32, u32),
-    has_video: bool,
-    has_frame_content: bool,
-    tile_mask_texture: Option<wgpu::Texture>,
-    tile_mask_dims: (u32, u32),
-    tile_mask_cpu: Vec<u8>,
-    tile_mask_dirty: bool,
-    desktop_group: Option<wgpu::BindGroup>,
+    desktop: DesktopLayer,
     scale_mode: ScaleMode,
     pan_origin: [u32; 2],
     top_inset_px: u32,
@@ -283,18 +289,7 @@ impl Renderer {
             uniform_buf,
             pipeline,
             bind_group_layout,
-            desktop_texture: None,
-            desktop_size: (0, 0),
-            video_y_texture: None,
-            video_uv_texture: None,
-            video_size: (0, 0),
-            has_video: false,
-            has_frame_content: false,
-            tile_mask_texture: None,
-            tile_mask_dims: (0, 0),
-            tile_mask_cpu: Vec::new(),
-            tile_mask_dirty: false,
-            desktop_group: None,
+            desktop: DesktopLayer::default(),
             scale_mode: ScaleMode::Fit,
             pan_origin: [0, 0],
             top_inset_px: 0,
@@ -382,12 +377,12 @@ impl Renderer {
 
     fn rebuild_bind_group(&mut self) {
         let (Some(desk), Some(vy), Some(vuv), Some(mask)) = (
-            &self.desktop_texture,
-            &self.video_y_texture,
-            &self.video_uv_texture,
-            &self.tile_mask_texture,
+            &self.desktop.texture,
+            &self.desktop.video_y_texture,
+            &self.desktop.video_uv_texture,
+            &self.desktop.tile_mask_texture,
         ) else {
-            self.desktop_group = None;
+            self.desktop.bind_group = None;
             return;
         };
         let desk_view = desk.create_view(&Default::default());
@@ -395,7 +390,7 @@ impl Renderer {
         let vuv_view = vuv.create_view(&Default::default());
         let mask_view = mask.create_view(&Default::default());
 
-        self.desktop_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.desktop.bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Desktop hybrid bind group"),
             layout: &self.bind_group_layout,
             entries: &[
@@ -433,7 +428,7 @@ impl Renderer {
             self.clear_desktop();
             return Ok(());
         }
-        if self.desktop_size == desktop && self.desktop_texture.is_some() {
+        if self.desktop.size == desktop && self.desktop.texture.is_some() {
             return Ok(());
         }
         anyhow::ensure!(
@@ -465,18 +460,18 @@ impl Renderer {
         let mask_tex = self.create_r8_texture("4:4:4 tile mask", cols, rows);
 
         // 分辨率切换时重置 NV12 占位纹理，彻底消除新旧分辨率切换瞬间的一帧拉伸残影
-        self.video_y_texture = Some(self.create_r8_texture("NV12 Y placeholder", 2, 2));
-        self.video_uv_texture = Some(self.create_rg8_texture("NV12 UV placeholder", 1, 1));
-        self.video_size = (0, 0);
-        self.has_video = false;
-        self.has_frame_content = false;
+        self.desktop.video_y_texture = Some(self.create_r8_texture("NV12 Y placeholder", 2, 2));
+        self.desktop.video_uv_texture = Some(self.create_rg8_texture("NV12 UV placeholder", 1, 1));
+        self.desktop.video_size = (0, 0);
+        self.desktop.has_video = false;
+        self.desktop.has_frame_content = false;
 
-        self.desktop_texture = Some(texture);
-        self.desktop_size = desktop;
-        self.tile_mask_texture = Some(mask_tex);
-        self.tile_mask_dims = (cols, rows);
-        self.tile_mask_cpu = vec![0u8; (cols as usize) * (rows as usize)];
-        self.tile_mask_dirty = true;
+        self.desktop.texture = Some(texture);
+        self.desktop.size = desktop;
+        self.desktop.tile_mask_texture = Some(mask_tex);
+        self.desktop.tile_mask_dims = (cols, rows);
+        self.desktop.tile_mask_cpu = vec![0u8; (cols as usize) * (rows as usize)];
+        self.desktop.tile_mask_dirty = true;
         self.rebuild_bind_group();
         self.flush_tile_mask();
         self.sync_uniform();
@@ -484,17 +479,25 @@ impl Renderer {
     }
 
     pub fn clear_desktop(&mut self) {
-        self.desktop_texture = None;
-        self.video_y_texture = None;
-        self.video_uv_texture = None;
-        self.tile_mask_texture = None;
-        self.desktop_group = None;
-        self.desktop_size = (0, 0);
-        self.video_size = (0, 0);
-        self.tile_mask_dims = (0, 0);
-        self.tile_mask_cpu.clear();
-        self.has_video = false;
-        self.has_frame_content = false;
+        self.desktop = DesktopLayer::default();
+    }
+
+    pub(crate) fn swap_desktop(&mut self, desktop: &mut DesktopLayer) {
+        std::mem::swap(&mut self.desktop, desktop);
+        self.sync_uniform();
+    }
+
+    pub(crate) fn sync_desktop_size(&mut self, size: (u32, u32), generation: u64) -> Result<bool> {
+        if self.desktop.generation == Some(generation) {
+            return Ok(false);
+        }
+        self.set_desktop_size(size)?;
+        self.desktop.generation = Some(generation);
+        Ok(true)
+    }
+
+    pub(crate) fn has_frame_content(&self) -> bool {
+        self.desktop.has_frame_content
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -528,8 +531,8 @@ impl Renderer {
 
     fn sync_uniform(&self) {
         let avail_h = self.config.height.saturating_sub(self.top_inset_px).max(1);
-        let desk = if self.desktop_size.0 > 0 {
-            self.desktop_size
+        let desk = if self.desktop.size.0 > 0 {
+            self.desktop.size
         } else {
             (self.config.width.max(1), avail_h)
         };
@@ -547,7 +550,7 @@ impl Renderer {
             } else {
                 0
             },
-            has_video: if self.has_video { 1 } else { 0 },
+            has_video: if self.desktop.has_video { 1 } else { 0 },
             surface_is_srgb: if self.config.format.is_srgb() { 1 } else { 0 },
             tile_size: DEFAULT_TILE_SIZE,
         };
@@ -555,18 +558,24 @@ impl Renderer {
     }
 
     fn set_mask_rects(&mut self, rects: &[DirtyRect], val: u8) {
-        let (cols, rows) = self.tile_mask_dims;
-        if cols == 0 || rows == 0 || self.desktop_size.0 == 0 {
+        let (cols, rows) = self.desktop.tile_mask_dims;
+        if cols == 0 || rows == 0 || self.desktop.size.0 == 0 {
             return;
         }
         if rects.is_empty() {
-            self.tile_mask_cpu.fill(val);
-            self.tile_mask_dirty = true;
+            self.desktop.tile_mask_cpu.fill(val);
+            self.desktop.tile_mask_dirty = true;
             return;
         }
         for rect in rects {
-            let right = rect.x.saturating_add(rect.width).min(self.desktop_size.0);
-            let bottom = rect.y.saturating_add(rect.height).min(self.desktop_size.1);
+            let right = rect
+                .x
+                .saturating_add(rect.width)
+                .min(self.desktop.size.0);
+            let bottom = rect
+                .y
+                .saturating_add(rect.height)
+                .min(self.desktop.size.1);
             if right <= rect.x || bottom <= rect.y {
                 continue;
             }
@@ -576,21 +585,21 @@ impl Renderer {
             let c1 = right.div_ceil(DEFAULT_TILE_SIZE).min(cols);
             for row in r0..r1 {
                 let base = (row * cols) as usize;
-                self.tile_mask_cpu[base + c0 as usize..base + c1 as usize].fill(val);
+                self.desktop.tile_mask_cpu[base + c0 as usize..base + c1 as usize].fill(val);
             }
         }
-        self.tile_mask_dirty = true;
+        self.desktop.tile_mask_dirty = true;
     }
 
     pub fn flush_tile_mask(&mut self) {
-        if !self.tile_mask_dirty {
+        if !self.desktop.tile_mask_dirty {
             return;
         }
-        let Some(tex) = &self.tile_mask_texture else {
+        let Some(tex) = &self.desktop.tile_mask_texture else {
             return;
         };
-        let (cols, rows) = self.tile_mask_dims;
-        if cols == 0 || rows == 0 || self.tile_mask_cpu.len() != (cols * rows) as usize {
+        let (cols, rows) = self.desktop.tile_mask_dims;
+        if cols == 0 || rows == 0 || self.desktop.tile_mask_cpu.len() != (cols * rows) as usize {
             return;
         }
         self.queue.write_texture(
@@ -600,7 +609,7 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &self.tile_mask_cpu,
+            &self.desktop.tile_mask_cpu,
             wgpu::ImageDataLayout {
                 offset: 0,
                 bytes_per_row: Some(cols),
@@ -612,12 +621,12 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.tile_mask_dirty = false;
+        self.desktop.tile_mask_dirty = false;
     }
 
     /// 上传 4:4:4 无损脏矩形到 GPU，并将对应瓦片蒙版置为 255（100% 锐利层生效）
     pub fn upload(&mut self, frame: &[u8], rect: DirtyRect) {
-        let Some(texture) = &self.desktop_texture else {
+        let Some(texture) = &self.desktop.texture else {
             return;
         };
         let pitch = texture.width() * 4;
@@ -649,7 +658,7 @@ impl Renderer {
             },
         );
         self.set_mask_rects(&[rect], 255);
-        self.has_frame_content = true;
+        self.desktop.has_frame_content = true;
     }
 
     /// 批量上传多个独立 4:4:4 脏瓦片（先做无损相邻合并减少 GPU write_texture 次数，同时绝不合并非相邻区避免误传！）
@@ -671,13 +680,17 @@ impl Renderer {
         if vw < 2 || vh < 2 {
             return;
         }
-        if self.video_size != (vw, vh) || self.video_y_texture.is_none() {
-            self.video_y_texture = Some(self.create_r8_texture("NV12 Y plane", vw, vh));
-            self.video_uv_texture = Some(self.create_rg8_texture("NV12 UV plane", vw / 2, vh / 2));
-            self.video_size = (vw, vh);
+        if self.desktop.video_size != (vw, vh) || self.desktop.video_y_texture.is_none() {
+            self.desktop.video_y_texture = Some(self.create_r8_texture("NV12 Y plane", vw, vh));
+            self.desktop.video_uv_texture =
+                Some(self.create_rg8_texture("NV12 UV plane", vw / 2, vh / 2));
+            self.desktop.video_size = (vw, vh);
             self.rebuild_bind_group();
         }
-        if let (Some(vy), Some(vuv)) = (&self.video_y_texture, &self.video_uv_texture) {
+        if let (Some(vy), Some(vuv)) = (
+            &self.desktop.video_y_texture,
+            &self.desktop.video_uv_texture,
+        ) {
             self.queue.write_texture(
                 wgpu::ImageCopyTexture {
                     texture: vy,
@@ -717,11 +730,11 @@ impl Renderer {
                 },
             );
         }
-        if !self.has_video {
-            self.has_video = true;
+        if !self.desktop.has_video {
+            self.desktop.has_video = true;
             self.sync_uniform();
         }
-        self.has_frame_content = true;
+        self.desktop.has_frame_content = true;
         // 仅在运动涉及的脏区切回 60fps NV12 层；若无脏区提示（全屏滚动/视频），则整屏显示 NV12 层
         self.set_mask_rects(dirty_rects, 0);
         self.flush_tile_mask();
@@ -783,8 +796,8 @@ impl Renderer {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-            if draw_desktop && self.has_frame_content {
-                if let Some(group) = &self.desktop_group {
+            if draw_desktop && self.desktop.has_frame_content {
+                if let Some(group) = &self.desktop.bind_group {
                     let inset = self.top_inset_px.min(self.config.height.saturating_sub(1));
                     if inset > 0 {
                         pass.set_scissor_rect(
@@ -844,8 +857,8 @@ impl Renderer {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-            if self.has_frame_content {
-                if let Some(group) = &self.desktop_group {
+            if self.desktop.has_frame_content {
+                if let Some(group) = &self.desktop.bind_group {
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(0, group, &[]);
                     pass.draw(0..3, 0..1);
