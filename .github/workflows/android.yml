@@ -34,10 +34,11 @@ jobs:
         with:
           gradle-version: "8.13"
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
-      - name: Install Android build dependencies
-        run: |
-          sdkmanager "platforms;android-36" "build-tools;35.0.0" "ndk;28.2.13676358"
-          cargo install cargo-ndk --locked --version 4.1.2
+        with:
+          packages: "platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358"
+          log-accepted-android-sdk-licenses: false
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked --version 4.1.2
       - name: Assemble and lint Android client
         run: gradle --project-dir android :app:assembleDebug :app:lintDebug
       - name: Verify APK native libraries
