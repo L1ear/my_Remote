@@ -7,15 +7,18 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[dependencies]
+[target.'cfg(target_os = "android")'.dependencies]
 anyhow.workspace = true
+jni = "0.21"
 my-remote-media = { path = "../my-remote-media" }
 my-remote-net = { path = "../my-remote-net" }
 my-remote-proto = { path = "../my-remote-proto" }
 tokio.workspace = true
 
-[target.'cfg(target_os = "android")'.dependencies]
-jni = "0.21"
-
 [dev-dependencies]
+anyhow.workspace = true
 jni = "0.21"
+my-remote-media = { path = "../my-remote-media" }
+my-remote-net = { path = "../my-remote-net" }
+my-remote-proto = { path = "../my-remote-proto" }
+tokio.workspace = true

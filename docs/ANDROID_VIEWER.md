@@ -27,7 +27,7 @@ Lucidesk Android 可打开电脑主屏并发送鼠标、滚轮、文字和快捷
 
 ## 构建
 
-准备 JDK 17、Gradle 8.13、Android SDK 36、Build Tools 35.0.0 和 NDK 28.2.13676358。让 Gradle 通过 `ANDROID_HOME` 或 Android Studio 生成的 `android/local.properties` 找到 SDK，然后从仓库根目录运行：
+准备 JDK 17、Gradle 8.13、Android SDK 36、Build Tools 35.0.0 和 NDK 28.2.13676358。让 Gradle 通过 `ANDROID_HOME` 或 Android Studio 生成的 `android/local.properties` 找到 SDK。随后在仓库根目录执行下面的命令。
 
 ```text
 rustup target add aarch64-linux-android x86_64-linux-android

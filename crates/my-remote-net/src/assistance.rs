@@ -128,13 +128,13 @@ impl AssistanceSocket {
 pub async fn request(
     endpoint: &str,
     code: String,
-    name: &str,
+    name: String,
 ) -> Result<(AssistanceSocket, String, String)> {
     let mut relay = AssistanceSocket::connect(endpoint).await?;
     relay
         .send(ClientSignal::Join {
             code,
-            name: name.to_owned(),
+            name,
         })
         .await?;
     let response = timeout(Duration::from_secs(CODE_LIFETIME_SECONDS), relay.receive())

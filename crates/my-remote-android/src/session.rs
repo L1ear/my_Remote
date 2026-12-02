@@ -74,7 +74,7 @@ pub(crate) async fn run(
         }
         Target::Assistance { server, code } => {
             listener.waiting_for_approval()?;
-            let (relay, fingerprint, token) = request(&server, code, CLIENT_NAME).await?;
+            let (relay, fingerprint, token) = request(&server, code, CLIENT_NAME.into()).await?;
             let client = QuicViewerClient::new_pinned(&fingerprint)?;
             let bridge = bind_bridge(SocketAddr::from((
                 Ipv4Addr::LOCALHOST,
@@ -127,7 +127,7 @@ async fn run_viewer(
     .context("等待电脑响应超时")??;
     ensure!(
         welcome.accepted,
-        "电脑拒绝连接: {}",
+        "电脑拒绝了本次连接（{}）",
         welcome.reason.as_deref().unwrap_or("未知原因")
     );
     screen_pixels(welcome.display_width, welcome.display_height)?;

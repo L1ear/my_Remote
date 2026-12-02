@@ -1,4 +1,4 @@
-use my_remote_proto::{InputEvent, LogicalKey, MouseButton};
+use my_remote_proto::{InputEvent, LogicalKey};
 
 const CTRL: i32 = 1;
 const ALT: i32 = 2;
@@ -6,8 +6,8 @@ const SHIFT: i32 = 4;
 const META: i32 = 8;
 
 pub(crate) fn pointer(x: i32, y: i32, action: i32, wheel: i32) -> Vec<InputEvent> {
+    use my_remote_proto::MouseButton::{Left, Right};
     use InputEvent::*;
-    use MouseButton::{Left, Right};
 
     let mut events = vec![MouseMoveAbs { x, y }];
     match action {

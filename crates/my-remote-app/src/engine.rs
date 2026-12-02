@@ -1149,7 +1149,7 @@ impl EngineRuntime {
                             let (relay, fingerprint, token) = tokio::select! {
                                 biased;
                                 _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
-                                result = my_remote_net::assistance::request(&endpoint, code, &local_hostname()) => result?,
+                                result = my_remote_net::assistance::request(&endpoint, code, local_hostname()) => result?,
                             };
                             let client = Arc::new(QuicViewerClient::new_pinned(&fingerprint)?);
                             let client_addr =
