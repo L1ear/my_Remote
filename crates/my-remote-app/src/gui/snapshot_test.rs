@@ -204,6 +204,7 @@ fn mock_connected_info() -> ConnectedSessionInfo {
 #[test]
 fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     let mut snap = mock_populated_snapshot();
+    snap.config.assistance_server = "https://assist.example.test".into();
     snap.toast = Some(("已保存网络配置并同步守护服务 </script>".to_string(), false));
     snap.session_status = SessionStatus::Connecting {
         target_name: "STUDIO-4K".to_string(),
@@ -224,6 +225,7 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert_eq!(payload.effective_theme, "light");
     assert_eq!(payload.accent, "cyan");
     assert_eq!(payload.peers.len(), 3);
+    assert_eq!(payload.config.assistance_endpoint, "https://assist.example.test");
     assert!(matches!(payload.share, crate::assistance::ShareStatus::Idle));
     assert!(matches!(
         payload.session,
@@ -235,7 +237,8 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert!(!html.contains("{{INIT_ACCENT_CLASS}}"));
     assert!(!html.contains("{{INIT_PLAT_CLASS}}"));
     assert!(!html.contains("{{BRAND_ICON_URI}}"));
-    assert!(!html.contains("{{INITIAL_STATE_JSON}}"));
+    assert!(!html.contains("{{INITIAL_SCRIPT}}"));
+    assert!(html.contains("window.__ANDROID_DOWNLOAD__ = {"));
     // 确保内联 JSON 中的 `</script>` 被安全转义为 `<\/script>`，绝不截断脚本块
     assert!(html.contains("<\\/script>"));
     assert!(html.contains("data:image/svg+xml;base64,"));

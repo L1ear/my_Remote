@@ -332,6 +332,8 @@ body.t-light .kbd-hint { background:var(--surface); }
 .view { flex:1; min-width:0; min-height:0; padding:4px 28px 20px; display:flex; flex-direction:column; gap:14px; overflow:hidden; }
 
 /* Summary Chips */
+.device-summary { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.device-summary .chips { flex:1; min-width:0; }
 .chips { display:flex; gap:8px; flex-wrap:wrap; flex:none; }
 .chip {
   height:30px; display:inline-flex; align-items:center; gap:7px; padding:0 11px; border-radius:8px;
@@ -599,6 +601,17 @@ body.t-light .os-linux { color:#CA8A04; }
 @keyframes spinRing { to { transform:rotate(360deg); } }
 
 .modal .t { font-weight:700; font-size:17px; word-break:break-all; }
+.phone-download {
+  width:416px; max-height:calc(100vh - 32px); margin:auto; overflow:auto; color:var(--text);
+}
+.phone-download:not([open]) { display:none; }
+.phone-download::backdrop { background:var(--scrim); }
+.phone-download h2 { margin:0; font-size:17px; }
+.phone-download p { margin:0; color:var(--text2); font-size:13px; line-height:1.5; }
+.phone-qr { display:block; width:200px; max-width:100%; height:auto; background:white; image-rendering:pixelated; }
+.phone-connect { width:100%; border-top:1px solid var(--border); padding-top:12px; }
+.phone-server { display:block; overflow-wrap:anywhere; margin-top:6px; color:var(--text); font-size:12px; }
+.phone-actions { display:flex; justify-content:center; flex-wrap:wrap; gap:8px; }
 .pill {
   font-size:12px; color:var(--text2); background:var(--inset); border:1px solid var(--border);
   border-radius:99px; padding:2px 11px;
@@ -780,7 +793,10 @@ body.t-light .os-linux { color:#CA8A04; }
 
     <!-- ================= 视图 1：我的设备 ================= -->
     <main class="view" id="viewDevices">
-      <div class="chips" id="summaryChips"></div>
+      <div class="device-summary">
+        <div class="chips" id="summaryChips"></div>
+        <button class="btn sec sm" id="btnPhoneRemote" type="button" aria-haspopup="dialog">手机远控</button>
+      </div>
       <div class="banners" id="bannersArea"></div>
 
       <form class="qc" id="assistForm">
@@ -1121,6 +1137,23 @@ body.t-light .os-linux { color:#CA8A04; }
   </div>
 </div>
 
+<dialog class="modal phone-download" id="phoneRemoteDialog" aria-labelledby="phoneRemoteTitle">
+  <h2 id="phoneRemoteTitle">手机远控</h2>
+  <canvas class="phone-qr" id="androidDownloadQr" role="img" aria-label="Android 下载二维码"></canvas>
+  <p id="androidDownloadHint"></p>
+  <button class="btn sec sm" id="copyAndroidDownload" type="button">
+    <span class="cp-ic" data-ic="copy" style="display:inline-flex" aria-hidden="true"></span>复制下载链接
+  </button>
+  <div class="phone-connect">
+    <p id="phoneConnectHint"></p>
+    <code class="phone-server selectable mono hidden" id="phoneAssistanceServer"></code>
+  </div>
+  <div class="phone-actions">
+    <button class="btn pri" id="phoneRemoteAction" type="button">生成远控码</button>
+    <button class="btn sec" id="closePhoneRemote" type="button">关闭</button>
+  </div>
+</dialog>
+
 <!-- ================= 弹窗 1：3 阶段 P2P 连接管线 ================= -->
 <div class="scrim hidden" id="modalConnecting">
   <div class="modal">
@@ -1181,7 +1214,7 @@ body.t-light .os-linux { color:#CA8A04; }
   </div>
 </div>
 
-<script>window.__INITIAL_STATE__ = {{INITIAL_STATE_JSON}};</script>
+<script>{{INITIAL_SCRIPT}}</script>
 <script>
 (() => {
   "use strict";
@@ -1309,6 +1342,7 @@ body.t-light .os-linux { color:#CA8A04; }
       e.preventDefault();
       return;
     }
+    if ($("phoneRemoteDialog").open) return;
     if (mod && (e.key === "k" || e.key === "K")) {
       e.preventDefault();
       if (ui.tab !== "devices") switchTab("devices");
@@ -1855,8 +1889,76 @@ body.t-light .os-linux { color:#CA8A04; }
     $("cfgAssistance").focus();
   });
 
+  const phoneDialog = $("phoneRemoteDialog");
+  const androidDownload = window.__ANDROID_DOWNLOAD__;
+
+  function drawAndroidDownloadQr() {
+    const canvas = $("androidDownloadQr");
+    const { size, modules } = androidDownload;
+    const quietZone = 4;
+    const pixelsPerModule = 6;
+    canvas.width = canvas.height = (size + quietZone * 2) * pixelsPerModule;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#000";
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (modules[y * size + x] === "1") {
+          ctx.fillRect((x + quietZone) * pixelsPerModule, (y + quietZone) * pixelsPerModule,
+                       pixelsPerModule, pixelsPerModule);
+        }
+      }
+    }
+  }
+
+  function renderPhoneConnect(snap) {
+    const canShare = snap.platform !== "linux";
+    const server = canShare ? snap.config.assistance_endpoint : "";
+    const shareState = snap.share?.state || "idle";
+    const serverLabel = $("phoneAssistanceServer");
+    serverLabel.classList.toggle("hidden", !server);
+    if (serverLabel.textContent !== server) serverLabel.textContent = server;
+    $("phoneConnectHint").textContent = canShare
+      ? "安装后，在手机端选择「临时协助」，填协助服务器和远控码。收到申请后，在电脑端点击「允许控制」。"
+      : "安装后，可在 Windows 或 macOS 被控端发起临时协助。";
+    const action = $("phoneRemoteAction");
+    action.classList.toggle("hidden", !canShare);
+    action.textContent = !server ? "配置协助服务器" :
+      shareState === "idle" ? "生成远控码" : "查看协助状态";
+  }
+
+  $("btnPhoneRemote").addEventListener("click", () => {
+    if (!ui.snap || phoneDialog.open) return;
+    $("androidDownloadHint").textContent = androidDownload.releases_page
+      ? "扫码打开官方发布页。Android APK 发布后可在该页面下载。"
+      : "用手机扫码打开 Android 下载地址。";
+    drawAndroidDownloadQr();
+    renderPhoneConnect(ui.snap);
+    phoneDialog.showModal();
+  });
+  $("closePhoneRemote").addEventListener("click", () => phoneDialog.close());
+  $("copyAndroidDownload").addEventListener("click", () =>
+    copyWithFeedback("android_download", $("copyAndroidDownload"), androidDownload.url));
+  $("phoneRemoteAction").addEventListener("click", () => {
+    const snap = ui.snap;
+    if (!snap || snap.platform === "linux") return;
+    phoneDialog.close();
+    if (!snap.config.assistance_endpoint) {
+      $("assistConfigure").click();
+    } else if (!snap.share || snap.share.state === "idle") {
+      $("assistGenerate").click();
+    } else if (snap.share.state === "waiting") {
+      $("assistCopy").focus();
+    } else if (snap.share.state === "request") {
+      $("assistAllow").focus();
+    } else {
+      $("assistStop").focus();
+    }
+  });
+
   function renderAssistance(snap) {
-    const configured = snap.config.assistance_configured;
+    const configured = Boolean(snap.config.assistance_endpoint);
     const share = snap.share || { state: "idle" };
     const idle = share.state === "idle";
     $("assistCode").disabled = !configured;
@@ -1893,6 +1995,14 @@ body.t-light .os-linux { color:#CA8A04; }
     }
     if ($("assistTitle").textContent !== title) $("assistTitle").textContent = title;
     if ($("assistDetail").textContent !== detail) $("assistDetail").textContent = detail;
+    if (phoneDialog.open) {
+      if (share.state === "request") {
+        phoneDialog.close();
+        $("assistAllow").focus();
+      } else {
+        renderPhoneConnect(snap);
+      }
+    }
   }
 
   $("summaryChips").addEventListener("click", e => {

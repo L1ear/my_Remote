@@ -20,6 +20,7 @@ my-remote-input = { path = "../my-remote-input" }
 my-remote-media = { path = "../my-remote-media" }
 my-remote-net = { path = "../my-remote-net" }
 my-remote-proto = { path = "../my-remote-proto" }
+qrcode = { version = "0.14", default-features = false }
 rand.workspace = true
 reqwest.workspace = true
 ring = "0.17"
