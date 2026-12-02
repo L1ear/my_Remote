@@ -41,6 +41,8 @@ pub enum WebIpcCommand {
     CopyText { text: String },
     /// 唤起并聚焦当前独立远控窗口
     FocusSessionWindow,
+    OpenFileTransfer,
+    FileTransfer { request: super::file_transfer::Command },
     /// 开关「允许被控」
     ToggleAllowIncoming { enabled: bool },
     /// 开关「后台常驻组网」
@@ -100,6 +102,8 @@ pub struct WebConfigDraft {
     pub virtual_ipv4: String,
     pub bootstrap_peers_text: String,
     pub require_access_password: bool,
+    #[serde(default)]
+    pub allow_file_transfer: bool,
     pub access_password: String,
     pub desktop_port: u16,
     pub default_scale_mode: String,
@@ -131,6 +135,7 @@ impl WebConfigDraft {
                 .push("tcp://dreamlife.indevs.in:11010".to_string());
         }
         out.require_access_password = self.require_access_password;
+        out.allow_file_transfer = self.allow_file_transfer;
         out.access_password = self.access_password.trim().to_string();
         out.assistance_server = self.assistance_server.trim().to_string();
         if self.desktop_port > 0 {
@@ -298,6 +303,7 @@ pub struct ConfigDto {
     pub virtual_ipv4: String,
     pub bootstrap_peers_text: String,
     pub require_access_password: bool,
+    pub allow_file_transfer: bool,
     pub access_password: String,
     pub desktop_port: u16,
     pub default_scale_mode: String,
@@ -379,6 +385,7 @@ pub enum SessionDto {
         rtt_ms: f64,
         fps: f64,
         view_only: bool,
+        file_transfer_available: bool,
     },
 }
 
@@ -808,6 +815,7 @@ pub fn build_hub_payload(
             rtt_ms: info.rtt_ms,
             fps: info.fps,
             view_only: info.view_only,
+            file_transfer_available: !info.view_only && info.file_transfer.is_some(),
         },
     };
 
@@ -863,6 +871,7 @@ pub fn build_hub_payload(
             virtual_ipv4: snap.config.virtual_ipv4.clone(),
             bootstrap_peers_text: snap.config.bootstrap_peers.join("\n"),
             require_access_password: snap.config.require_access_password,
+            allow_file_transfer: snap.config.allow_file_transfer,
             access_password: snap.config.access_password.clone(),
             desktop_port: snap.config.desktop_port,
             default_scale_mode: scale_mode_key(snap.config.default_scale_mode),

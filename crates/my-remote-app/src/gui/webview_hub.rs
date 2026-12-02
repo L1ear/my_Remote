@@ -77,10 +77,28 @@ impl WebViewHub {
         initial_payload: &HubUiPayload,
         wake_fn: Arc<dyn Fn(GuiWake) + Send + Sync>,
     ) -> Result<Self> {
+        let mut hub = Self::with_html(
+            window,
+            render_initial_hub_html(initial_payload),
+            initial_payload.effective_theme == "light",
+            "webview2_data",
+            wake_fn,
+        )?;
+        hub.last_pushed_json = serde_json::to_string(initial_payload).unwrap_or_default();
+        Ok(hub)
+    }
+
+    pub(super) fn with_html(
+        window: &Window,
+        html: String,
+        is_light: bool,
+        data_dir_name: &str,
+        wake_fn: Arc<dyn Fn(GuiWake) + Send + Sync>,
+    ) -> Result<Self> {
         #[cfg(target_os = "macos")]
         macos_webview_support::ensure_edit_menu();
 
-        let data_dir = AppConfig::config_path().with_file_name("webview2_data");
+        let data_dir = AppConfig::config_path().with_file_name(data_dir_name);
         if let Some(parent) = data_dir.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -89,10 +107,6 @@ impl WebViewHub {
         let ipc_queue: Arc<Mutex<VecDeque<WebIpcCommand>>> = Arc::new(Mutex::new(VecDeque::new()));
         let ipc_queue_cb = ipc_queue.clone();
         let ipc_wake_fn = Arc::clone(&wake_fn);
-
-        let initial_html = render_initial_hub_html(initial_payload);
-        let initial_json = serde_json::to_string(initial_payload).unwrap_or_default();
-        let is_light = initial_payload.effective_theme == "light";
 
         let sz = window.inner_size();
         let bounds = wry::Rect {
@@ -105,7 +119,7 @@ impl WebViewHub {
             .with_accept_first_mouse(true)
             .with_background_color(canvas_rgba(is_light))
             .with_devtools(cfg!(debug_assertions))
-            .with_html(initial_html)
+            .with_html(html)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 match serde_json::from_str::<WebIpcCommand>(req.body()) {
                     Ok(cmd) => {
@@ -150,8 +164,12 @@ impl WebViewHub {
             webview,
             _web_context: web_context,
             ipc_queue,
-            last_pushed_json: initial_json,
+            last_pushed_json: String::new(),
         })
+    }
+
+    pub(super) fn evaluate_script(&self, script: &str) {
+        let _ = self.webview.evaluate_script(script);
     }
 
     /// 取出全部待处理的前端 IPC 命令

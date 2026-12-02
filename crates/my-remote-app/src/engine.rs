@@ -35,6 +35,7 @@ pub enum GuiWake {
     StateChanged,
     VideoFrame(Option<u32>),
     WebIpc,
+    FileTransferUpdated,
     #[cfg(windows)]
     SyncHubDpi,
     ToggleFullscreen,
@@ -165,6 +166,7 @@ pub struct ConnectedSessionInfo {
     pub remote_cursor: ResolvedCursor,
     /// 独立 QUIC Stream 3 上的图片/文件剪贴板分块传输实时进度（用于 HUD 轻量进度条）
     pub clipboard_transfer: Option<crate::clipboard::ClipboardTransferProgress>,
+    pub file_transfer: Option<crate::file_transfer::Client>,
 }
 
 #[derive(Debug, Clone)]
@@ -500,12 +502,13 @@ impl EngineRuntime {
 
     fn auth_fingerprint(cfg: &AppConfig) -> String {
         format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}",
             cfg.network_name.trim(),
             cfg.network_secret.trim(),
             cfg.require_access_password,
             cfg.access_password.trim(),
-            cfg.desktop_port
+            cfg.desktop_port,
+            cfg.allow_file_transfer
         )
     }
 
@@ -1687,10 +1690,11 @@ async fn run_viewer_session_task(
             privacy_state: None,
             monitors: Vec::new(),
             display_frames: HashMap::new(),
-            stream_qualities: (hello.protocol_version == DESKTOP_PROTOCOL_VERSION)
+            stream_qualities: (hello.protocol_version >= STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION)
                 .then(HashMap::new),
             remote_cursor: ResolvedCursor::default(),
             clipboard_transfer: None,
+            file_transfer: None,
         });
     }
     (wake)(GuiWake::StateChanged);
@@ -1707,6 +1711,7 @@ async fn run_viewer_session_task(
     let ctrl_rx_state = state.clone();
     let ctrl_rx_wake = wake.clone();
     let clip_for_recv = clipboard_sync.clone();
+    let file_connection = conn.clone();
     let ctrl_tx_for_recv = ctrl_cmd_tx.clone();
     let remembered_for_recv = remembered_peer;
     let ctrl_recv_task = tokio::spawn(async move {
@@ -1813,6 +1818,18 @@ async fn run_viewer_session_task(
                     if let Some(sync) = &clip_for_recv {
                         sync.apply_remote_text(text);
                     }
+                }
+                Ok(ControlMsg::FileTransferAvailable)
+                    if !assisted && hello.protocol_version >= DESKTOP_PROTOCOL_VERSION =>
+                {
+                    if let SessionStatus::Connected(info) =
+                        &mut ctrl_rx_state.lock().unwrap().session_status
+                    {
+                        info.file_transfer = Some(crate::file_transfer::Client::new(
+                            file_connection.clone(),
+                        ));
+                    }
+                    (ctrl_rx_wake)(GuiWake::StateChanged);
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -2005,7 +2022,7 @@ fn legacy_host_version(welcome: &HostWelcome) -> Option<u16> {
     let (version, _) = host_info.split_once('，')?;
     let version = version.parse().ok()?;
     match version {
-        LEGACY_DESKTOP_PROTOCOL_VERSION | MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION => Some(version),
+        LEGACY_DESKTOP_PROTOCOL_VERSION..DESKTOP_PROTOCOL_VERSION => Some(version),
         _ => None,
     }
 }
@@ -3020,7 +3037,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_version_retry_keeps_v11_multi_monitor_connections() {
+    fn legacy_version_retry_preserves_older_desktop_protocols() {
         let mut welcome = HostWelcome {
             accepted: false,
             reason: None,
@@ -3030,9 +3047,9 @@ mod tests {
             display_height: 0,
             active_color_mode: ColorMode::BuildToLossless444,
         };
-        for version in [10, 11, 12] {
+        for version in [10, 11, 12, 13] {
             welcome.reason = Some(format!(
-                "桌面协议版本不匹配 (主控端=v12, 被控端=v{version}，请同步升级两端程序)"
+                "桌面协议版本不匹配 (主控端=v13, 被控端=v{version}，请同步升级两端程序)"
             ));
             let expected = (version < DESKTOP_PROTOCOL_VERSION).then_some(version);
             assert_eq!(legacy_host_version(&welcome), expected);
@@ -3120,6 +3137,7 @@ mod tests {
             stream_qualities: None,
             remote_cursor: ResolvedCursor::Standard(my_remote_proto::StandardCursor::Default),
             clipboard_transfer: None,
+            file_transfer: None,
         });
         assert!(rt.has_live_connected_session());
 

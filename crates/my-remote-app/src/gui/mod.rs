@@ -7,6 +7,7 @@
 //!   Windows 低级键盘钩子动态跟随），与主工作台窗口互不抢占层级、零性能折损。
 
 mod chrome;
+mod file_transfer;
 mod hud;
 mod icons;
 pub(crate) mod ipc;
@@ -349,6 +350,8 @@ struct HybridGuiController {
     hub_focused: bool,
     hub_maximized: bool,
     appearance: AppearanceState,
+    file_window: Option<file_transfer::FileTransferWindow>,
+    wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     session_windows: Vec<ActiveSessionWindow>,
     focused_session: Option<WindowId>,
     #[cfg(windows)]
@@ -386,6 +389,9 @@ impl HybridGuiController {
         theme::sync_global_appearance(kind, self.appearance.accent);
         sync_window_theme(&self.hub_window, self.appearance.theme_mode, light);
         self.webview_hub.set_background_light(light);
+        if let Some(transfer) = &self.file_window {
+            transfer.apply_theme(self.appearance);
+        }
         for sess in &mut self.session_windows {
             sess.ui_state.theme_mode = self.appearance.theme_mode;
             sess.ui_state.accent = self.appearance.accent;
@@ -444,6 +450,7 @@ impl HybridGuiController {
     }
 
     fn shutdown_all(&mut self) {
+        self.file_window = None;
         self.drop_session_windows(false);
         self.engine.send(EngineCommand::Shutdown);
         self.should_exit = true;
@@ -474,6 +481,15 @@ impl HybridGuiController {
         target: &EventLoopWindowTarget<GuiWake>,
         snap: &EngineUiSnapshot,
     ) {
+        let file_client = match &snap.session_status {
+            SessionStatus::Connected(info) if !info.view_only => info.file_transfer.as_ref(),
+            _ => None,
+        };
+        if self.file_window.as_ref().is_some_and(|window| {
+            file_client.is_none_or(|client| !window.client.same_session(client))
+        }) {
+            self.file_window = None;
+        }
         let SessionStatus::Connected(info) = &snap.session_status else {
             if !self.session_windows.is_empty() {
                 self.drop_session_windows(false);
@@ -559,7 +575,42 @@ impl HybridGuiController {
         }
     }
 
+    fn open_file_transfer(&mut self, target: &EventLoopWindowTarget<GuiWake>) {
+        let snap = self.engine.snapshot();
+        let SessionStatus::Connected(info) = snap.session_status else {
+            return;
+        };
+        let Some(client) = info.file_transfer.filter(|_| !info.view_only) else {
+            return;
+        };
+        if let Some(transfer) = self
+            .file_window
+            .as_ref()
+            .filter(|transfer| transfer.client.same_session(&client))
+        {
+            transfer.show();
+            return;
+        }
+        match file_transfer::FileTransferWindow::new(
+            target,
+            client,
+            &info.host_name,
+            self.appearance,
+            self.wake.clone(),
+        ) {
+            Ok(window) => self.file_window = Some(window),
+            Err(error) => {
+                self.engine.state.lock().unwrap().toast =
+                    Some((format!("无法打开文件传输窗口: {error:#}"), true));
+                (self.wake)(GuiWake::StateChanged);
+            }
+        }
+    }
+
     fn process_web_ipc(&mut self, target: &EventLoopWindowTarget<GuiWake>) {
+        if let Some(transfer) = &mut self.file_window {
+            transfer.process_commands(&self.rt);
+        }
         let cmds = self.webview_hub.drain_commands();
         if cmds.is_empty() {
             return;
@@ -630,6 +681,10 @@ impl HybridGuiController {
                         sess.window.focus_window();
                     }
                 }
+                WebIpcCommand::OpenFileTransfer => {
+                    self.open_file_transfer(target);
+                }
+                WebIpcCommand::FileTransfer { .. } => {}
                 WebIpcCommand::ToggleAllowIncoming { enabled } => {
                     if let Some(tray) = &self.tray_handle {
                         tray.set_allow_incoming(enabled);
@@ -1686,6 +1741,8 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         hub_visible,
         hub_maximized,
         appearance,
+        file_window: None,
+        wake: wake_fn.clone(),
         session_windows: Vec::new(),
         focused_session: None,
         #[cfg(windows)]
@@ -1727,9 +1784,17 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
             Event::UserEvent(GuiWake::WebIpc) => {
                 app.process_web_ipc(target);
             }
+            Event::UserEvent(GuiWake::FileTransferUpdated) => {
+                if let Some(transfer) = &mut app.file_window {
+                    transfer.push_updates();
+                }
+            }
             #[cfg(windows)]
             Event::UserEvent(GuiWake::SyncHubDpi) => {
                 app.webview_hub.sync_window_metrics(&app.hub_window);
+                if let Some(transfer) = &app.file_window {
+                    transfer.webview.sync_window_metrics(&transfer.window);
+                }
             }
             Event::UserEvent(GuiWake::StateChanged) => {
                 let snap = app.engine.snapshot();
@@ -1872,6 +1937,26 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                 let snap = app.engine.snapshot();
                                 app.sync_hub_state(&snap, true);
                             }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(transfer) = app
+                    .file_window
+                    .as_ref()
+                    .filter(|transfer| transfer.window.id() == window_id)
+                {
+                    match event {
+                        WindowEvent::CloseRequested => transfer.hide(),
+                        WindowEvent::Resized(_) => {
+                            transfer.webview.sync_window_metrics(&transfer.window);
+                        }
+                        WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                            transfer.webview.sync_scale_hint(scale_factor);
+                            transfer.webview.sync_bounds(&transfer.window);
+                        }
+                        #[cfg(windows)]
+                        WindowEvent::Moved(_) => {
+                            transfer.webview.sync_scale_hint(transfer.window.scale_factor());
                         }
                         _ => {}
                     }

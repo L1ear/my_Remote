@@ -5,6 +5,7 @@
 //! - Stream 1 (Uni, prio +10): 客户端 -> 宿主机高优先级键鼠输入流（永不被 2K/4K 视频帧阻塞）
 //! - Stream 2 (Uni, prio  0) : 宿主机 -> 客户端 2K/4K 4:4:4 视频帧与脏矩形无损瓦片流
 //! - Stream 3 (Bi, prio -10) : 双向大容量图片/文件剪贴板分块传输流（低优先级后台让路，零阻塞键鼠与视频）
+//! - 后续 Bi：按需打开副屏视频、文件浏览和低优先级文件传输
 
 use anyhow::{anyhow, Result};
 pub use quinn::{Connection as QuicConnection, RecvStream, SendStream};
@@ -26,7 +27,8 @@ fn build_transport_config() -> Result<Arc<TransportConfig>> {
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_idle_timeout(Some(IdleTimeout::try_from(Duration::from_secs(30))?));
-    transport.max_concurrent_bidi_streams(16u32.into());
+    // Control, clipboard, up to 14 secondary displays and two file requests.
+    transport.max_concurrent_bidi_streams(18u32.into());
     transport.max_concurrent_uni_streams(32u32.into());
     // 显著扩大流控与发送窗口，避免 2K/4K/5K 高帧率或 4:4:4 锐化突发帧撞流控限速
     transport.stream_receive_window((16 * 1024 * 1024u32).into());

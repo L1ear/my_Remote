@@ -265,12 +265,8 @@ async fn serve_with_server(
 
 fn verify_auth(policy: &HostAuthPolicy, hello: &ClientHello) -> Result<()> {
     ensure!(
-        matches!(
-            hello.protocol_version,
-            LEGACY_DESKTOP_PROTOCOL_VERSION
-                | MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION
-                | DESKTOP_PROTOCOL_VERSION
-        ),
+        (LEGACY_DESKTOP_PROTOCOL_VERSION..=DESKTOP_PROTOCOL_VERSION)
+            .contains(&hello.protocol_version),
         "桌面协议版本不匹配 (主控端=v{}, 被控端=v{}，请同步升级两端程序)",
         hello.protocol_version,
         DESKTOP_PROTOCOL_VERSION
@@ -483,6 +479,25 @@ async fn session(
         ))
     });
     let clip_for_ctrl = clipboard_sync.clone();
+    let file_stop = tokio_util::sync::CancellationToken::new();
+    let _file_scope = file_stop.clone().drop_guard();
+    let file_server = if matches!(auth, HostAuthPolicy::MeshTrusted { .. })
+        && hello.protocol_version >= DESKTOP_PROTOCOL_VERSION
+        && host_cfg.allow_file_transfer
+    {
+        match crate::file_transfer::Server::new(file_stop.clone()).await {
+            Ok(server) => {
+                let _ = ctrl_out_tx.try_send(ControlMsg::FileTransferAvailable);
+                Some(server)
+            }
+            Err(error) => {
+                tracing::warn!("当前被控会话的文件传输不可用: {error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let client_supports_v11 =
         trusted_session && hello.protocol_version >= MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION;
     let display_catalog = if client_supports_v11 {
@@ -494,7 +509,9 @@ async fn session(
     };
     let inputs = monitors::DisplayInputs::default();
     let inputs_for_input = inputs.clone();
-    let quality_by_display: Arc<[_]> = if hello.protocol_version == DESKTOP_PROTOCOL_VERSION {
+    let quality_by_display: Arc<[_]> = if hello.protocol_version
+        >= STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION
+    {
         (0..=display_catalog.len())
             .map(|_| watch::channel(StreamQuality::default()).0)
             .collect()
@@ -522,12 +539,18 @@ async fn session(
             if let Ok((clip_tx, clip_rx)) = clip_stream_conn.accept_bi().await {
                 let _ = clip_tx.set_priority(-10);
                 let clipboard = sync.drive_bulk_io(clip_tx, clip_rx);
-                if display_catalog.is_empty() {
+                if display_catalog.is_empty() && file_server.is_none() {
                     let _ = clipboard.await;
                 } else {
                     let _ = tokio::join!(
                         clipboard,
-                        monitors::serve(&clip_stream_conn, &display_catalog, inputs, secondary_video),
+                        monitors::serve(
+                            &clip_stream_conn,
+                            &display_catalog,
+                            inputs,
+                            secondary_video,
+                            file_server,
+                        ),
                     );
                 }
             }
@@ -915,6 +938,7 @@ async fn session(
         _ = session_shutdown.changed() => Ok(()),
     };
     drop(session_stop);
+    file_stop.cancel();
     if let Some(task) = clip_stream_task {
         task.abort();
     }

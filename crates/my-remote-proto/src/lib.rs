@@ -2,13 +2,16 @@ use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod file_transfer;
+
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Legacy desktop protocol version accepted for single-monitor backward compatibility.
 pub const LEGACY_DESKTOP_PROTOCOL_VERSION: u16 = 10;
 /// v11 introduced multi-monitor streams and Windows privacy controls.
 pub const MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION: u16 = 11;
-/// v12 adds per-display video bitrate and capture rate controls.
-pub const DESKTOP_PROTOCOL_VERSION: u16 = 12;
+pub const STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION: u16 = 12;
+/// v13 adds optional file transfer over the authenticated desktop connection.
+pub const DESKTOP_PROTOCOL_VERSION: u16 = 13;
 /// Two bidirectional streams are reserved for session control and clipboard traffic.
 pub const MAX_ADDITIONAL_DISPLAYS: usize = 14;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
@@ -390,11 +393,13 @@ pub enum ControlMsg {
     },
     /// 主控端请求立即锁定远端计算机屏幕并结束本次远控会话
     EndSessionAndLockNow,
-    /// v12 only. Display 1 is the primary stream.
+    /// v12 and newer. Display 1 is the primary stream.
     SetStreamQuality {
         display_id: u32,
         quality: StreamQuality,
     },
+    /// Sent to v13 viewers when the host has enabled file transfer.
+    FileTransferAvailable,
 }
 
 /// 文件剪贴板清单条目（相对路径统一使用 `/` 分隔，严禁 `..`、盘符或绝对路径）

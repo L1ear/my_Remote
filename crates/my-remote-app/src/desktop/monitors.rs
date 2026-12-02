@@ -1,4 +1,5 @@
 use super::{video, ScreenCapturer, VideoOutput, VideoSettings};
+use crate::file_transfer;
 use anyhow::{ensure, Context, Result};
 use my_remote_net::quic_transport::{QuicConnection, RecvStream, SendStream};
 use my_remote_proto::{
@@ -115,18 +116,31 @@ pub(super) async fn serve(
     catalog: &[(RemoteMonitor, DisplaySource)],
     inputs: DisplayInputs,
     settings: VideoSettings,
+    files: Option<file_transfer::Server>,
 ) -> Result<()> {
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
             incoming = conn.accept_bi() => {
-                let (send, recv) = incoming?;
+                let (send, mut recv) = incoming?;
                 let catalog = catalog.to_vec();
                 let inputs = inputs.clone();
                 let settings = settings.clone();
+                let files = files.clone();
                 streams.spawn(async move {
-                    if let Err(err) = stream(send, recv, &catalog, inputs, settings).await {
-                        tracing::debug!("副屏串流结束: {err:#}");
+                    let result = async {
+                        let id: u32 = timeout(
+                            Duration::from_secs(5),
+                            read_framed_msg_limited(&mut recv, 16),
+                        ).await??;
+                        if id == my_remote_proto::file_transfer::STREAM_SELECTOR {
+                            files.context("当前会话未启用文件传输")?.serve(send, recv).await
+                        } else {
+                            stream(send, recv, id, &catalog, inputs, settings).await
+                        }
+                    }.await;
+                    if let Err(err) = result {
+                        tracing::debug!("桌面会话子通道结束: {err:#}");
                     }
                 });
             }
@@ -138,15 +152,11 @@ pub(super) async fn serve(
 async fn stream(
     mut send: SendStream,
     mut recv: RecvStream,
+    display_id: u32,
     catalog: &[(RemoteMonitor, DisplaySource)],
     inputs: DisplayInputs,
     settings: VideoSettings,
 ) -> Result<()> {
-    let display_id: u32 = timeout(
-        Duration::from_secs(5),
-        read_framed_msg_limited(&mut recv, 16),
-    )
-    .await??;
     let mut unexpected = [0u8; 1];
     let setup = async {
         let (_, source) = catalog
@@ -258,9 +268,12 @@ mod tests {
                         }).0,
                     ]),
                 };
+                let stop = tokio_util::sync::CancellationToken::new();
+                let files = file_transfer::Server::for_test(stop.clone());
+                let _file_scope = stop.drop_guard();
                 tokio::select! {
                     res = primary => res,
-                    res = serve(&conn, &catalog, host_inputs, settings) => res,
+                    res = serve(&conn, &catalog, host_inputs, settings, Some(files)) => res,
                     _ = conn.closed() => Ok(()),
                 }
             });
@@ -268,6 +281,13 @@ mod tests {
             let (mut primary_tx, mut primary_rx) = conn.open_bi().await?;
             write_framed_msg(&mut primary_tx, &1u32).await?;
             assert_eq!(read_framed_msg::<_, u32>(&mut primary_rx).await?, 1);
+            let files = file_transfer::Client::new(conn.clone());
+            let folder = tempfile::tempdir()?;
+            std::fs::write(folder.path().join("test.txt"), b"test")?;
+            #[cfg(unix)]
+            let path = folder.path().canonicalize()?;
+            #[cfg(windows)]
+            let path = folder.path().to_owned();
 
             for _ in 0..2 {
                 let (mut display_tx, mut display_rx) = conn.open_bi().await?;
@@ -277,6 +297,10 @@ mod tests {
                 assert_eq!(reply, Ok((320, 180)));
                 let frame: VideoFramePacket = read_framed_msg(&mut display_rx).await?;
                 assert_eq!((frame.screen_width, frame.screen_height), (320, 180));
+                let listing = files
+                    .list(true, Some(path.to_string_lossy().into_owned()), None)
+                    .await?;
+                assert_eq!(listing.entries[0].key.name, "test.txt");
                 let next_frame: VideoFramePacket = read_framed_msg(&mut display_rx).await?;
                 assert!(
                     next_frame.timestamp_us.saturating_sub(frame.timestamp_us) >= 60_000,

@@ -198,6 +198,7 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         stream_qualities: Some(Default::default()),
         remote_cursor: ResolvedCursor::Standard(StandardCursor::Default),
         clipboard_transfer: None,
+        file_transfer: None,
     }
 }
 

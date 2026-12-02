@@ -87,6 +87,9 @@ pub struct AppConfig {
     pub always_on_mesh: bool,
     /// 允许同网设备连入控制本机（开启后会保活 1 条轻量信令并监听 21180，空闲 0 打洞）
     pub allow_incoming: bool,
+    /// Allow authenticated desktop clients to browse and transfer local files.
+    #[serde(default)]
+    pub allow_file_transfer: bool,
     /// false = 同私人网络默认免密一键直连；true = 需额外输入 6~8 位固定访问密码
     pub require_access_password: bool,
     pub access_password: String,
@@ -130,6 +133,7 @@ impl Default for AppConfig {
             bootstrap_peers: vec!["tcp://dreamlife.indevs.in:11010".to_string()],
             always_on_mesh: false,
             allow_incoming: true,
+            allow_file_transfer: false,
             require_access_password: false,
             access_password: String::new(),
             desktop_port: my_remote_net::quic_transport::DEFAULT_QUIC_PORT,
