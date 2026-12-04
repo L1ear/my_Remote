@@ -17,9 +17,10 @@ use my_remote_proto::{
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod assistance;
+mod autostart;
 mod clipboard;
 mod config;
-mod assistance;
 mod desktop;
 mod engine;
 mod file_transfer;
@@ -28,6 +29,7 @@ mod keyboard;
 mod macos_privacy;
 mod tray;
 mod updater;
+mod vdd_installer;
 mod viewer;
 mod win_kbd_hook;
 mod win_privacy;

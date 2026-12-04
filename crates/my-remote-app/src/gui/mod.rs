@@ -1160,6 +1160,16 @@ impl HybridGuiController {
                 WebIpcCommand::UninstallService => {
                     self.engine.send(EngineCommand::UninstallWindowsService);
                 }
+                WebIpcCommand::SetAutostart { enabled } => {
+                    self.engine.send(EngineCommand::SetAutostart(enabled));
+                }
+                WebIpcCommand::InstallVirtualDisplayDriver => {
+                    self.engine.send(EngineCommand::InstallVirtualDisplayDriver);
+                }
+                WebIpcCommand::UninstallVirtualDisplayDriver => {
+                    self.engine
+                        .send(EngineCommand::UninstallVirtualDisplayDriver);
+                }
                 WebIpcCommand::CheckForUpdates { draft } => {
                     if let Some(d) = draft {
                         let base = self.engine.snapshot().config;

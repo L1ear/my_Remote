@@ -122,6 +122,9 @@ pub struct AppConfig {
     /// 主控端默认全局热键透传偏好（默认 true，在会话顶栏切换后自动记忆）
     #[serde(default = "default_true")]
     pub default_capture_hotkeys: bool,
+    /// Windows 被控端检测到物理显示器关闭/无显示器时自动挂载 Parsec 虚拟屏防止黑屏（默认 true）
+    #[serde(default = "default_true")]
+    pub auto_virtual_display: bool,
 }
 
 impl Default for AppConfig {
@@ -148,6 +151,7 @@ impl Default for AppConfig {
             auto_lock_on_disconnect: false,
             default_color_mode: None,
             default_capture_hotkeys: true,
+            auto_virtual_display: true,
         }
     }
 }

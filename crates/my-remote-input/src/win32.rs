@@ -68,13 +68,22 @@ pub fn sync_input_thread_desktop() -> bool {
     }
 }
 
-/// 唤醒可能已息屏/休眠的 Windows 显示器（连入锁屏主机时立即亮屏）
+/// 唤醒可能已息屏/休眠的 Windows 显示器（连入锁屏或 DPMS 息屏主机时立即亮屏）
 pub fn wake_display() {
     unsafe {
         let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        // 非阻塞广播显示器上电信号（SC_MONITORPOWER = -1），唤醒进入 DPMS 省电的显示器
+        let _ = SendNotifyMessageW(
+            HWND_BROADCAST,
+            WM_SYSCOMMAND,
+            windows::Win32::Foundation::WPARAM(SC_MONITORPOWER as usize),
+            windows::Win32::Foundation::LPARAM(-1),
+        );
     }
     let _ = sync_input_thread_desktop();
-    let _ = mouse(MOUSEEVENTF_MOVE, 0, 0, 0);
+    // 发送净位移为 0 的 ±1px 相对微位移，可靠重置 Windows 空闲息屏计时器（0 位移部分显卡驱动会忽略）
+    let _ = mouse(MOUSEEVENTF_MOVE, 1, 0, 0);
+    let _ = mouse(MOUSEEVENTF_MOVE, -1, 0, 0);
 }
 
 /// RAII 保持远控期间显示器不自动息屏，断开连接自动恢复系统默认电源策略

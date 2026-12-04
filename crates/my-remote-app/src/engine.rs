@@ -16,6 +16,7 @@ use my_remote_media::tile_codec::{
     decode_batch_packet_with_cache, decode_packet_tiles_parallel, Tile444Cache, Tile444Decoder,
 };
 use my_remote_media::video_codec::{create_video_decoder, Nv12Frame, VideoDecoder};
+use my_remote_media::win_vdd::{self, VirtualDisplayDriverStatus};
 use my_remote_net::nic_filter::enumerate_nics;
 use my_remote_net::quic_transport::{QuicConnection, QuicViewerClient, RecvStream, SendStream};
 use my_remote_net::run_network_doctor;
@@ -201,6 +202,9 @@ pub struct EngineUiSnapshot {
     pub is_elevated: bool,
     pub has_embedded_easytier: bool,
     pub win_service_state: WindowsServiceState,
+    pub autostart_enabled: bool,
+    pub vdd_status: VirtualDisplayDriverStatus,
+    pub vdd_busy: bool,
     pub mesh_status: MeshStatus,
     pub host_status: HostServiceStatus,
     pub share_status: ShareStatus,
@@ -233,6 +237,9 @@ impl EngineUiSnapshot {
             is_elevated: is_process_elevated(),
             has_embedded_easytier: cfg!(feature = "embedded-easytier"),
             win_service_state: win_service::query_service_state(),
+            autostart_enabled: crate::autostart::is_enabled(),
+            vdd_status: win_vdd::query_driver_status(),
+            vdd_busy: false,
             mesh_status: MeshStatus::Stopped,
             host_status: HostServiceStatus::Off,
             share_status: ShareStatus::Idle,
@@ -305,6 +312,12 @@ pub enum EngineCommand {
     InstallWindowsService,
     /// 停止并卸载跨平台系统守护服务
     UninstallWindowsService,
+    /// 开关桌面端开机自动启动（静默进系统托盘）
+    SetAutostart(bool),
+    /// 一键下载验签并安装 Windows Parsec 虚拟显示器驱动（关屏/无头不黑屏）
+    InstallVirtualDisplayDriver,
+    /// 卸载 Windows Parsec 虚拟显示器驱动
+    UninstallVirtualDisplayDriver,
     /// 从 GitHub Releases 检查是否存在新版本（manual=false 时后台静默不弹错）
     CheckForUpdates { manual: bool },
     /// 下载、验签并原子热替换安装当前检测到的新版本（含系统服务自动重启）
@@ -2857,6 +2870,105 @@ async fn engine_loop(
                             }
                         }
                         rt.reconcile_background_services().await;
+                    }
+                    EngineCommand::SetAutostart(enabled) => {
+                        match crate::autostart::set_enabled(enabled) {
+                            Ok(()) => {
+                                let actual = crate::autostart::is_enabled();
+                                rt.state.lock().unwrap().autostart_enabled = actual;
+                                rt.set_toast(
+                                    if actual {
+                                        "已开启开机自动启动（登录系统后静默驻留托盘）"
+                                    } else {
+                                        "已关闭开机自动启动"
+                                    },
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                rt.state.lock().unwrap().autostart_enabled =
+                                    crate::autostart::is_enabled();
+                                rt.set_toast(format!("设置开机自动启动失败: {e:#}"), true);
+                            }
+                        }
+                    }
+                    EngineCommand::InstallVirtualDisplayDriver => {
+                        let already_busy = rt.state.lock().unwrap().vdd_busy;
+                        if !already_busy {
+                            {
+                                let mut st = rt.state.lock().unwrap();
+                                st.vdd_busy = true;
+                                st.toast = Some((
+                                    "正在下载验签并安装 Parsec 虚拟显示器驱动（如弹出 UAC 请点「是」）...".to_string(),
+                                    false,
+                                ));
+                            }
+                            rt.notify(GuiWake::StateChanged);
+                            let st_c = rt.state.clone();
+                            let wake_c = rt.wake.clone();
+                            tokio::spawn(async move {
+                                let res = crate::vdd_installer::install_driver().await;
+                                let latest = win_vdd::query_driver_status();
+                                {
+                                    let mut st = st_c.lock().unwrap();
+                                    st.vdd_busy = false;
+                                    st.vdd_status = latest;
+                                    match res {
+                                        Ok(minor) => {
+                                            st.toast = Some((
+                                                format!(
+                                                    "Parsec 虚拟显示器驱动 (v0.{minor}) 已就绪！关显示器或无显示器时将自动启用虚拟屏"
+                                                ),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            st.toast = Some((
+                                                format!("安装虚拟显示器驱动失败: {e:#}"),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+                                (wake_c)(GuiWake::StateChanged);
+                            });
+                        }
+                    }
+                    EngineCommand::UninstallVirtualDisplayDriver => {
+                        let already_busy = rt.state.lock().unwrap().vdd_busy;
+                        if !already_busy {
+                            {
+                                let mut st = rt.state.lock().unwrap();
+                                st.vdd_busy = true;
+                            }
+                            rt.notify(GuiWake::StateChanged);
+                            let st_c = rt.state.clone();
+                            let wake_c = rt.wake.clone();
+                            tokio::spawn(async move {
+                                let res = crate::vdd_installer::uninstall_driver().await;
+                                let latest = win_vdd::query_driver_status();
+                                {
+                                    let mut st = st_c.lock().unwrap();
+                                    st.vdd_busy = false;
+                                    st.vdd_status = latest;
+                                    match res {
+                                        Ok(()) => {
+                                            st.toast = Some((
+                                                "已卸载 Parsec 虚拟显示器驱动".to_string(),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            st.toast = Some((
+                                                format!("卸载虚拟显示器驱动失败: {e:#}"),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                }
+                                (wake_c)(GuiWake::StateChanged);
+                            });
+                        }
                     }
                     EngineCommand::CheckForUpdates { manual } => {
                         let busy = matches!(

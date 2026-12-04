@@ -304,17 +304,21 @@ fn verify_auth(policy: &HostAuthPolicy, hello: &ClientHello) -> Result<()> {
     }
 }
 
-fn create_platform_capturer() -> Result<Box<dyn ScreenCapturer>> {
+fn create_platform_capturer(auto_virtual_display: bool) -> Result<Box<dyn ScreenCapturer>> {
     #[cfg(windows)]
     {
-        Ok(Box::new(DxgiCapturer::new()?))
+        Ok(Box::new(DxgiCapturer::new_with_virtual_display(
+            auto_virtual_display,
+        )?))
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = auto_virtual_display;
         Ok(Box::new(MacOsCapturer::new()?))
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = auto_virtual_display;
         match LinuxX11Capturer::new() {
             Ok(cap) => Ok(Box::new(cap)),
             Err(e) => {
@@ -325,6 +329,7 @@ fn create_platform_capturer() -> Result<Box<dyn ScreenCapturer>> {
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
+        let _ = auto_virtual_display;
         Ok(Box::new(SyntheticCodeCapturer::new(1920, 1080)))
     }
 }
@@ -355,6 +360,7 @@ async fn session(
         verify_auth(auth, &hello)?;
         let permit = slot.try_acquire_owned().context("已有主控端连接")?;
         let capture = tokio::task::spawn_blocking(|| {
+            let auto_vdd = crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
             #[cfg(windows)]
             my_remote_input::win32::wake_display();
             #[cfg(target_os = "macos")]
@@ -362,7 +368,7 @@ async fn session(
                 my_remote_input::macos::wake_display();
                 my_remote_media::macos_capture::has_screen_capture_access()
             };
-            let cap = create_platform_capturer()?;
+            let cap = create_platform_capturer(auto_vdd)?;
             #[cfg(target_os = "macos")]
             {
                 let _ = my_remote_input::macos::ensure_accessibility_or_open_settings(screen_ok);

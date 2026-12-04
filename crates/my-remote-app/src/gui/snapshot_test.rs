@@ -124,6 +124,11 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
         is_elevated: false,
         has_embedded_easytier: true,
         win_service_state: WindowsServiceState::Running,
+        autostart_enabled: true,
+        vdd_status: my_remote_media::win_vdd::VirtualDisplayDriverStatus::Ready {
+            minor_version: 45,
+        },
+        vdd_busy: false,
         mesh_status: MeshStatus::Running {
             virtual_ipv4: Some("10.126.126.1".to_string()),
             my_hostname: "MAYN-DESKTOP".to_string(),
@@ -252,6 +257,12 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert!(html.contains("window.__ANDROID_DOWNLOAD__ = {"));
     assert!(html.contains("data-banner-act=\"file-transfer\""));
     assert!(html.contains("c.file_transfer_available"));
+    assert!(html.contains("id=\"rowAutostart\""));
+    assert!(html.contains("id=\"scardVirtualDisplay\""));
+    assert!(payload.autostart_enabled);
+    assert!(payload.virtual_display.ready);
+    assert_eq!(payload.virtual_display.badge_text, "已就绪 (v0.45)");
+    assert!(payload.config.auto_virtual_display);
     // 确保内联 JSON 中的 `</script>` 被安全转义为 `<\/script>`，绝不截断脚本块
     assert!(html.contains("<\\/script>"));
     assert!(html.contains("data:image/svg+xml;base64,"));
@@ -285,6 +296,9 @@ fn web_ipc_commands_deserialize_all_variants() {
         r#"{"cmd":"remove_saved_peer","virtual_ipv4":"10.126.126.4"}"#,
         r#"{"cmd":"install_service","draft":null}"#,
         r#"{"cmd":"uninstall_service"}"#,
+        r#"{"cmd":"set_autostart","enabled":true}"#,
+        r#"{"cmd":"install_virtual_display_driver"}"#,
+        r#"{"cmd":"uninstall_virtual_display_driver"}"#,
         r#"{"cmd":"check_for_updates","draft":null}"#,
         r#"{"cmd":"install_available_update"}"#,
     ];

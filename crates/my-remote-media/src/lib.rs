@@ -4,6 +4,7 @@ pub mod cursor_capture;
 pub mod display_control;
 pub mod tile_codec;
 pub mod video_codec;
+pub mod win_vdd;
 
 #[cfg(windows)]
 pub mod dxgi;

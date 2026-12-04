@@ -1007,6 +1007,46 @@ body.t-light .os-linux { color:#CA8A04; }
               </div>
             </div>
           </div>
+          <div class="toggle-card-row" id="rowAutostart" role="switch" aria-checked="false" style="margin-top:12px">
+            <div class="tl">
+              <span data-ic="power" style="display:inline-flex"></span>
+              <div>
+                <div class="tt">开机自动启动（静默进托盘）</div>
+                <div class="ts">登录系统后自动在后台托盘运行，无需手动打开即可随时远控或接受连接</div>
+              </div>
+            </div>
+            <span class="tog" id="togAutostart"></span>
+          </div>
+        </section>
+
+        <!-- 子页 3 附卡：Windows 虚拟显示器驱动（关屏/无头不黑屏） -->
+        <section class="scard hidden" id="scardVirtualDisplay">
+          <div class="shd">
+            <span class="ic t-cyan"><span data-ic="monitor" style="display:inline-flex"></span></span>
+            <div class="shd-txt">
+              <div class="t">虚拟显示器驱动（关屏 / 无显示器不黑屏）</div>
+              <div class="s">类似 UU 远程原理：安装官方 WHQL 签名 Parsec 虚拟屏驱动后，物理关闭显示器、拔线或无头主机也可 60fps 正常远控。</div>
+            </div>
+            <span class="badge" id="vddStateBadge"></span>
+          </div>
+          <div class="toggle-card-row" id="rowAutoVdd" role="switch" aria-checked="true" style="margin-top:8px">
+            <div class="tl">
+              <span data-ic="zap" style="display:inline-flex"></span>
+              <div>
+                <div class="tt">物理关屏 / 无显示器时自动启用虚拟屏</div>
+                <div class="ts">检测到无活动物理显示输出时自动挂载虚拟屏，会话断开或程序退出自动卸载，绝不残留幽灵副屏</div>
+              </div>
+            </div>
+            <span class="tog on" id="togAutoVdd"></span>
+          </div>
+          <div class="callout" style="margin-top:10px">
+            <span style="color:var(--cyan);display:inline-flex"><span data-ic="shield" style="display:inline-flex"></span></span>
+            <div class="c-lines">
+              <div>• 一键下载官方 WHQL 签名 Parsec Virtual Display Driver（约 500 KB，强制校验 SHA-256，无需开启测试签名模式）；</div>
+              <div>• 若仅需防旁边人偷看屏幕，也可直接使用远控悬浮条的「隐私」屏保，无需物理关闭显示器。</div>
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px" id="vddActions"></div>
         </section>
 
         <!-- 子页 4：系统服务 -->
@@ -1443,7 +1483,8 @@ body.t-light .os-linux { color:#CA8A04; }
       update_mirror_prefix: cfg.update_mirror_prefix || "",
       close_to_tray: !!cfg.close_to_tray,
       privacy_mode_default: !!cfg.privacy_mode_default,
-      auto_lock_on_disconnect: !!cfg.auto_lock_on_disconnect
+      auto_lock_on_disconnect: !!cfg.auto_lock_on_disconnect,
+      auto_virtual_display: cfg.auto_virtual_display !== false
     };
     ui.dirty = false;
     syncFormInputsFromDraft(true);
@@ -1473,7 +1514,8 @@ body.t-light .os-linux { color:#CA8A04; }
       update_mirror_prefix: ui.draft.update_mirror_prefix,
       close_to_tray: ui.draft.close_to_tray,
       privacy_mode_default: !!ui.draft.privacy_mode_default,
-      auto_lock_on_disconnect: !!ui.draft.auto_lock_on_disconnect
+      auto_lock_on_disconnect: !!ui.draft.auto_lock_on_disconnect,
+      auto_virtual_display: !!ui.draft.auto_virtual_display
     };
   }
 
@@ -1531,6 +1573,8 @@ body.t-light .os-linux { color:#CA8A04; }
     $("togFileTransfer").classList.toggle("on", ui.draft.allow_file_transfer);
     $("rowFileTransfer").setAttribute("aria-checked", String(ui.draft.allow_file_transfer));
     $("togAutoLockDisconnect").classList.toggle("on", !!ui.draft.auto_lock_on_disconnect);
+    $("togAutoVdd").classList.toggle("on", !!ui.draft.auto_virtual_display);
+    $("rowAutoVdd").setAttribute("aria-checked", String(!!ui.draft.auto_virtual_display));
     if (ui.snap) {
       const p = ui.snap.platform;
       const supportsPriv = p === "win" || p === "mac";
@@ -1595,6 +1639,8 @@ body.t-light .os-linux { color:#CA8A04; }
     $("scardNetwork").classList.toggle("hidden", sub !== "network");
     $("scardSecurity").classList.toggle("hidden", sub !== "security");
     $("scardDisplay").classList.toggle("hidden", sub !== "display");
+    const showVdd = sub === "display" && !!(ui.snap && ui.snap.virtual_display && ui.snap.virtual_display.supported);
+    $("scardVirtualDisplay").classList.toggle("hidden", !showVdd);
     $("scardService").classList.toggle("hidden", sub !== "service");
     $("scardUpdates").classList.toggle("hidden", sub !== "updates");
     $("scardAppearance").classList.toggle("hidden", sub !== "appearance");
@@ -1712,6 +1758,26 @@ body.t-light .os-linux { color:#CA8A04; }
     ui.draft.auto_lock_on_disconnect = !ui.draft.auto_lock_on_disconnect;
     syncFormInputsFromDraft(false);
     autoSaveDiscreteIfValid();
+  });
+  $("rowAutostart").addEventListener("click", () => {
+    if (!ui.snap) return;
+    sendIpc({ cmd: "set_autostart", enabled: !ui.snap.autostart_enabled });
+  });
+  $("rowAutoVdd").addEventListener("click", () => {
+    if (!ui.draft) return;
+    ui.draft.auto_virtual_display = !ui.draft.auto_virtual_display;
+    syncFormInputsFromDraft(false);
+    autoSaveDiscreteIfValid();
+  });
+  $("vddActions").addEventListener("click", e => {
+    const b = e.target.closest("button[data-vdd-cmd]");
+    if (!b || b.disabled) return;
+    const cmd = b.getAttribute("data-vdd-cmd");
+    if (cmd === "install") {
+      sendIpc({ cmd: "install_virtual_display_driver" });
+    } else if (cmd === "uninstall") {
+      sendIpc({ cmd: "uninstall_virtual_display_driver" });
+    }
   });
 
   $("btnResetDraft").addEventListener("click", () => {
@@ -2479,6 +2545,22 @@ body.t-light .os-linux { color:#CA8A04; }
   function renderSettingsMeta(snap) {
     $("subtabBtnService").classList.toggle("hidden", !snap.service.supported);
     $("rowCloseToTray").classList.toggle("hidden", !snap.has_tray);
+    $("togAutostart").classList.toggle("on", !!snap.autostart_enabled);
+    $("rowAutostart").setAttribute("aria-checked", String(!!snap.autostart_enabled));
+    const vdd = snap.virtual_display || { supported: false, ready: false, busy: false, badge_text: "", badge_tone: "muted" };
+    $("scardVirtualDisplay").classList.toggle("hidden", !(ui.settingsSub === "display" && vdd.supported));
+    $("vddStateBadge").className = `badge t-${vdd.badge_tone}`;
+    $("vddStateBadge").innerHTML = `<span class="dot"></span>${esc(vdd.badge_text)}`;
+    if (vdd.supported) {
+      const dis = vdd.busy ? " disabled" : "";
+      if (vdd.ready) {
+        $("vddActions").innerHTML =
+          `<button class="btn danger" type="button" data-vdd-cmd="uninstall"${dis}>${iconSvg("power", 15)}${vdd.busy ? "正在处理..." : "卸载虚拟显示器驱动"}</button>`;
+      } else {
+        $("vddActions").innerHTML =
+          `<button class="btn pri" type="button" data-vdd-cmd="install"${dis}>${iconSvg("monitor", 15)}${vdd.busy ? "正在下载并安装..." : "一键安装虚拟显示器驱动"}</button>`;
+      }
+    }
     $("cfgPathText").textContent = snap.config.config_path;
     $("cfgUpdateRepo").placeholder = snap.config.default_repo_hint;
     $("netSvcQuickRow").classList.toggle("hidden", snap.service.active || !snap.config.has_credentials);
@@ -2640,6 +2722,9 @@ body.t-light .os-linux { color:#CA8A04; }
         ui.draft.update_repo = snap.config.update_repo || "";
         ui.draft.update_mirror_prefix = snap.config.update_mirror_prefix || "";
         ui.draft.close_to_tray = !!snap.config.close_to_tray;
+        ui.draft.privacy_mode_default = !!snap.config.privacy_mode_default;
+        ui.draft.auto_lock_on_disconnect = !!snap.config.auto_lock_on_disconnect;
+        ui.draft.auto_virtual_display = snap.config.auto_virtual_display !== false;
         syncFormInputsFromDraft(false);
       }
     }

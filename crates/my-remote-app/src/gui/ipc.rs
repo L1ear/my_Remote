@@ -13,6 +13,7 @@ use crate::engine::{
 };
 use crate::updater::{self, UpdateStatus};
 use crate::win_service::{self, WindowsServiceState};
+use my_remote_media::win_vdd::VirtualDisplayDriverStatus;
 use my_remote_proto::{LinkMode, DESKTOP_PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use winit::window::ResizeDirection;
@@ -82,6 +83,12 @@ pub enum WebIpcCommand {
     },
     /// 停止并卸载跨平台系统守护服务
     UninstallService,
+    /// 开关桌面端开机自动启动（静默进托盘）
+    SetAutostart { enabled: bool },
+    /// 一键下载验签并安装 Windows 虚拟显示器驱动
+    InstallVirtualDisplayDriver,
+    /// 卸载 Windows 虚拟显示器驱动
+    UninstallVirtualDisplayDriver,
     /// 手动检查 GitHub Releases 更新
     CheckForUpdates {
         #[serde(default)]
@@ -115,6 +122,12 @@ pub struct WebConfigDraft {
     pub privacy_mode_default: bool,
     #[serde(default)]
     pub auto_lock_on_disconnect: bool,
+    #[serde(default = "default_true_ipc")]
+    pub auto_virtual_display: bool,
+}
+
+fn default_true_ipc() -> bool {
+    true
 }
 
 impl WebConfigDraft {
@@ -148,6 +161,7 @@ impl WebConfigDraft {
         out.close_to_tray = self.close_to_tray;
         out.privacy_mode_default = self.privacy_mode_default;
         out.auto_lock_on_disconnect = self.auto_lock_on_disconnect;
+        out.auto_virtual_display = self.auto_virtual_display;
         out
     }
 }
@@ -241,6 +255,8 @@ pub struct HubUiPayload {
     pub effective_theme: &'static str,
     pub accent: &'static str,
     pub has_tray: bool,
+    pub autostart_enabled: bool,
+    pub virtual_display: VirtualDisplayInfoDto,
     pub local_node: LocalNodeDto,
     pub summary: NetworkSummaryDto,
     pub config: ConfigDto,
@@ -313,6 +329,7 @@ pub struct ConfigDto {
     pub close_to_tray: bool,
     pub privacy_mode_default: bool,
     pub auto_lock_on_disconnect: bool,
+    pub auto_virtual_display: bool,
     pub config_path: String,
     pub default_repo_hint: String,
 }
@@ -328,6 +345,15 @@ pub struct ServiceInfoDto {
     pub platform_label: &'static str,
     pub service_config_path: String,
     pub service_log_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirtualDisplayInfoDto {
+    pub supported: bool,
+    pub ready: bool,
+    pub busy: bool,
+    pub badge_text: String,
+    pub badge_tone: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -663,6 +689,40 @@ pub fn build_hub_payload(
         WindowsServiceState::Unsupported => ("unsupported", "不支持", "muted"),
     };
 
+    let virtual_display = if snap.vdd_busy {
+        VirtualDisplayInfoDto {
+            supported: snap.vdd_status != VirtualDisplayDriverStatus::Unsupported,
+            ready: snap.vdd_status.is_ready(),
+            busy: true,
+            badge_text: "处理中...".to_string(),
+            badge_tone: "accent",
+        }
+    } else {
+        match snap.vdd_status {
+            VirtualDisplayDriverStatus::Unsupported => VirtualDisplayInfoDto {
+                supported: false,
+                ready: false,
+                busy: false,
+                badge_text: "仅 Windows".to_string(),
+                badge_tone: "muted",
+            },
+            VirtualDisplayDriverStatus::NotInstalled => VirtualDisplayInfoDto {
+                supported: true,
+                ready: false,
+                busy: false,
+                badge_text: "未安装".to_string(),
+                badge_tone: "amber",
+            },
+            VirtualDisplayDriverStatus::Ready { minor_version } => VirtualDisplayInfoDto {
+                supported: true,
+                ready: true,
+                busy: false,
+                badge_text: format!("已就绪 (v0.{minor_version})"),
+                badge_tone: "green",
+            },
+        }
+    };
+
     let has_pubkey = updater::embedded_signing_pubkey().is_some();
     let update = match &snap.update_status {
         UpdateStatus::Idle => UpdateInfoDto {
@@ -834,6 +894,8 @@ pub fn build_hub_payload(
         effective_theme: if effective_light { "light" } else { "dark" },
         accent: accent_key(accent),
         has_tray,
+        autostart_enabled: snap.autostart_enabled,
+        virtual_display,
         share: snap.share_status.clone(),
         local_node: LocalNodeDto {
             hostname: host_name,
@@ -881,6 +943,7 @@ pub fn build_hub_payload(
             close_to_tray: snap.config.close_to_tray,
             privacy_mode_default: snap.config.privacy_mode_default,
             auto_lock_on_disconnect: snap.config.auto_lock_on_disconnect,
+            auto_virtual_display: snap.config.auto_virtual_display,
             config_path: AppConfig::config_path().display().to_string(),
             default_repo_hint,
         },

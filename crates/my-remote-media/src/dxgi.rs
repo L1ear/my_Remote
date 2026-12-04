@@ -1,4 +1,5 @@
 use crate::win_desktop::sync_thread_to_input_desktop;
+use crate::win_vdd::{self, VirtualDisplayGuard};
 use crate::{CapturedFrame, ScreenCapturer};
 use anyhow::{Context, Result};
 use my_remote_proto::{DirtyRect, DisplayInputArea};
@@ -6,7 +7,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::Interface;
-use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::{
     Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
     Direct3D11::*,
@@ -18,7 +19,13 @@ use windows::Win32::Graphics::{
         DESKTOPHORZRES, DESKTOPVERTRES, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
     },
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SendNotifyMessageW, HWND_BROADCAST, SC_MONITORPOWER, SM_CXSCREEN,
+    SM_CYSCREEN, WM_SYSCOMMAND,
+};
 
 struct DxgiCore {
     duplication: IDXGIOutputDuplication,
@@ -218,6 +225,22 @@ pub struct DxgiCapturer {
     bgra_cache: Vec<u8>,
     on_secure_desktop: bool,
     last_dxgi_retry: Instant,
+    auto_virtual_display: bool,
+    vdd_guard: Option<VirtualDisplayGuard>,
+    no_output_since: Option<Instant>,
+    last_wake_pulse: Instant,
+}
+
+fn pulse_monitor_wake() {
+    unsafe {
+        let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        let _ = SendNotifyMessageW(
+            HWND_BROADCAST,
+            WM_SYSCOMMAND,
+            WPARAM(SC_MONITORPOWER as usize),
+            LPARAM(-1),
+        );
+    }
 }
 
 enum UpdateOutcome {
@@ -279,6 +302,15 @@ fn attached_outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DES
         }
     }
     Ok(outputs)
+}
+
+pub fn has_attached_primary_output() -> bool {
+    attached_outputs()
+        .map(|list| {
+            list.iter()
+                .any(|(_, _, desc)| (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top) == (0, 0))
+        })
+        .unwrap_or(false)
 }
 
 pub fn additional_displays() -> Result<Vec<([u16; 32], u32, u32)>> {
@@ -570,31 +602,110 @@ impl DxgiCore {
 
 impl DxgiCapturer {
     pub fn new() -> Result<Self> {
+        Self::new_with_virtual_display(true)
+    }
+
+    pub fn new_with_virtual_display(auto_virtual_display: bool) -> Result<Self> {
         let desk = sync_thread_to_input_desktop();
         let on_secure = desk.as_ref().map(|d| d.is_secure).unwrap_or(false);
+        let mut vdd_guard: Option<VirtualDisplayGuard> = None;
 
         if !on_secure {
             if let Ok(core) = DxgiCore::new(None) {
-                let w = core.width;
-                let h = core.height;
-                return Ok(Self {
-                    output_name: None,
-                    dxgi: Some(core),
-                    gdi: None,
-                    width: w,
-                    height: h,
-                    has_valid_cache: false,
-                    bgra_cache: vec![0u8; (w as usize) * (h as usize) * 4],
-                    on_secure_desktop: false,
-                    last_dxgi_retry: Instant::now(),
-                });
+                return Ok(Self::from_dxgi_core(core, None, auto_virtual_display, None));
+            }
+            // 若物理显示器刚从 DPMS 息屏唤醒，先短暂等待 300ms 避免误挂载虚拟屏
+            if !has_attached_primary_output() {
+                for _ in 0..3 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if let Ok(core) = DxgiCore::new(None) {
+                        return Ok(Self::from_dxgi_core(core, None, auto_virtual_display, None));
+                    }
+                }
+            }
+            // 物理关屏 / DP 断开 / 无头主机：自动挂载 Parsec 虚拟显示器并等待 Windows 激活输出
+            if !has_attached_primary_output()
+                && auto_virtual_display
+                && win_vdd::query_driver_status().is_ready()
+            {
+                tracing::info!("未检测到活动物理显示器，正在自动挂载 Parsec 虚拟显示器以防止黑屏...");
+                match VirtualDisplayGuard::plug_in() {
+                    Ok(guard) => {
+                        vdd_guard = Some(guard);
+                        for _ in 0..25 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            if let Ok(core) = DxgiCore::new(None) {
+                                tracing::info!(
+                                    "Parsec 虚拟显示器已就绪 ({}×{})，已切入 60fps DXGI 采集",
+                                    core.width,
+                                    core.height
+                                );
+                                return Ok(Self::from_dxgi_core(
+                                    core,
+                                    None,
+                                    auto_virtual_display,
+                                    vdd_guard,
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("自动挂载 Parsec 虚拟显示器失败: {e:#}");
+                    }
+                }
             }
         }
 
-        // 当前处于 Winlogon 锁屏/登录页/UAC 或 DXGI 暂不可用：立即走 GDI BitBlt 兜底，支持锁屏直接连接！
-        let gdi = GdiFallbackCapturer::new().context(
-            "DXGI 与 GDI 桌面采集均不可用（若需在锁屏/登录页直接远控，请在设置页安装 Windows 系统服务）",
-        )?;
+        // 当前处于 Winlogon 锁屏/登录页/UAC 或 DXGI 暂不可用：走 GDI BitBlt 兜底，支持锁屏直接连接；
+        // 若锁屏无头且 GDI 也无有效屏幕，同样自动尝试挂载虚拟屏后重试！
+        let gdi = match GdiFallbackCapturer::new() {
+            Ok(g) => g,
+            Err(first_err) => {
+                if vdd_guard.is_none()
+                    && auto_virtual_display
+                    && win_vdd::query_driver_status().is_ready()
+                {
+                    if let Ok(guard) = VirtualDisplayGuard::plug_in() {
+                        vdd_guard = Some(guard);
+                        for _ in 0..25 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            if !on_secure {
+                                if let Ok(core) = DxgiCore::new(None) {
+                                    return Ok(Self::from_dxgi_core(
+                                        core,
+                                        None,
+                                        auto_virtual_display,
+                                        vdd_guard,
+                                    ));
+                                }
+                            }
+                            if let Ok(g) = GdiFallbackCapturer::new() {
+                                let w = g.width;
+                                let h = g.height;
+                                return Ok(Self {
+                                    output_name: None,
+                                    dxgi: None,
+                                    gdi: Some(g),
+                                    width: w,
+                                    height: h,
+                                    has_valid_cache: false,
+                                    bgra_cache: vec![0u8; (w as usize) * (h as usize) * 4],
+                                    on_secure_desktop: on_secure,
+                                    last_dxgi_retry: Instant::now(),
+                                    auto_virtual_display,
+                                    vdd_guard,
+                                    no_output_since: None,
+                                    last_wake_pulse: Instant::now(),
+                                });
+                            }
+                        }
+                    }
+                }
+                return Err(first_err).context(
+                    "DXGI 与 GDI 桌面采集均不可用（若远端已关闭显示器或无显示器，请在被控端设置页安装虚拟显示器驱动；若处于锁屏/登录页，请安装 Windows 系统服务）",
+                );
+            }
+        };
         let w = gdi.width;
         let h = gdi.height;
         tracing::info!(
@@ -613,7 +724,36 @@ impl DxgiCapturer {
             bgra_cache: vec![0u8; (w as usize) * (h as usize) * 4],
             on_secure_desktop: on_secure,
             last_dxgi_retry: Instant::now(),
+            auto_virtual_display,
+            vdd_guard,
+            no_output_since: None,
+            last_wake_pulse: Instant::now(),
         })
+    }
+
+    fn from_dxgi_core(
+        core: DxgiCore,
+        output_name: Option<[u16; 32]>,
+        auto_virtual_display: bool,
+        vdd_guard: Option<VirtualDisplayGuard>,
+    ) -> Self {
+        let w = core.width;
+        let h = core.height;
+        Self {
+            output_name,
+            dxgi: Some(core),
+            gdi: None,
+            width: w,
+            height: h,
+            has_valid_cache: false,
+            bgra_cache: vec![0u8; (w as usize) * (h as usize) * 4],
+            on_secure_desktop: false,
+            last_dxgi_retry: Instant::now(),
+            auto_virtual_display,
+            vdd_guard,
+            no_output_since: None,
+            last_wake_pulse: Instant::now(),
+        }
     }
 
     pub fn for_display(output_name: [u16; 32]) -> Result<Self> {
@@ -623,18 +763,7 @@ impl DxgiCapturer {
             "锁屏或安全桌面期间只能使用主屏"
         );
         let core = DxgiCore::new(Some(output_name))?;
-        let (width, height) = (core.width, core.height);
-        Ok(Self {
-            output_name: Some(output_name),
-            dxgi: Some(core),
-            gdi: None,
-            width,
-            height,
-            has_valid_cache: false,
-            bgra_cache: vec![0; (width as usize) * (height as usize) * 4],
-            on_secure_desktop: false,
-            last_dxgi_retry: Instant::now(),
-        })
+        Ok(Self::from_dxgi_core(core, Some(output_name), false, None))
     }
 
     fn sync_dimensions_with_cache(&mut self, new_w: u32, new_h: u32) {
@@ -684,16 +813,41 @@ impl DxgiCapturer {
                 self.sync_dimensions_with_cache(fw, fh);
                 self.dxgi = Some(fresh);
                 self.gdi = None;
+                self.no_output_since = None;
                 tracing::info!("DXGI 60fps 硬件桌面采集已自动恢复 ({}×{})", self.width, self.height);
                 true
             }
             Err(e) => {
                 tracing::debug!("DXGI 桌面暂不可用，启用 GDI 兜底并等待恢复: {e:#}");
-                if self.output_name.is_none() && self.gdi.is_none() {
-                    if let Ok(g) = GdiFallbackCapturer::new() {
-                        let (gw, gh) = (g.width, g.height);
-                        self.gdi = Some(g);
-                        self.sync_dimensions_with_cache(gw, gh);
+                if self.output_name.is_none() {
+                    if !has_attached_primary_output() {
+                        let since = *self.no_output_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(600)
+                            && self.auto_virtual_display
+                            && self.vdd_guard.is_none()
+                            && win_vdd::query_driver_status().is_ready()
+                        {
+                            tracing::info!(
+                                "会话期间检测到物理显示器断开或关闭，正在无缝挂载 Parsec 虚拟显示器..."
+                            );
+                            match VirtualDisplayGuard::plug_in() {
+                                Ok(guard) => {
+                                    self.vdd_guard = Some(guard);
+                                }
+                                Err(vdd_err) => {
+                                    tracing::warn!("会话中自动挂载虚拟显示器失败: {vdd_err:#}");
+                                }
+                            }
+                        }
+                    } else {
+                        self.no_output_since = None;
+                    }
+                    if self.gdi.is_none() {
+                        if let Ok(g) = GdiFallbackCapturer::new() {
+                            let (gw, gh) = (g.width, g.height);
+                            self.gdi = Some(g);
+                            self.sync_dimensions_with_cache(gw, gh);
+                        }
                     }
                 }
                 false
@@ -740,6 +894,10 @@ impl DxgiCapturer {
 
     /// 零克隆捕获：直接更新内部持久 BGRA 缓存并返回引用，供硬件编码器与 4:4:4 脏瓦片共享
     pub fn acquire_in_place(&mut self, timeout_ms: u32) -> Result<Option<(u64, Vec<DirtyRect>)>> {
+        if !self.has_valid_cache && self.last_wake_pulse.elapsed() >= Duration::from_secs(1) {
+            self.last_wake_pulse = Instant::now();
+            pulse_monitor_wake();
+        }
         if self.dxgi.is_none() {
             if self.output_name.is_none() {
                 return self.acquire_via_gdi(timeout_ms);
