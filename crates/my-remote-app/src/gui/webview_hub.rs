@@ -23,6 +23,47 @@ use winit::window::Window;
 
 const HUB_HTML_TEMPLATE: &str = include_str!("../../assets/hub.html");
 const BRAND_ICON_SVG: &[u8] = include_bytes!("../../assets/icon.svg");
+const ANDROID_RELEASES_URL: &str = "https://github.com/L1ear/my_Remote/releases";
+
+#[derive(serde::Serialize)]
+struct AndroidDownload {
+    url: String,
+    size: usize,
+    modules: String,
+    releases_page: bool,
+}
+
+fn android_download(configured_url: Option<&str>) -> AndroidDownload {
+    let configured = configured_url.and_then(|input| {
+        let url = reqwest::Url::parse(input.trim()).ok()?;
+        if url.scheme() != "https"
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        let qr = qrcode::QrCode::new(url.as_str()).ok()?;
+        Some((url.to_string(), qr, false))
+    });
+    let (url, qr, releases_page) = configured.unwrap_or_else(|| {
+        (
+            ANDROID_RELEASES_URL.to_owned(),
+            qrcode::QrCode::new(ANDROID_RELEASES_URL).expect("the release URL fits in a QR code"),
+            true,
+        )
+    });
+    AndroidDownload {
+        url,
+        size: qr.width(),
+        modules: qr
+            .to_colors()
+            .into_iter()
+            .map(|color| if color == qrcode::Color::Dark { '1' } else { '0' })
+            .collect(),
+        releases_page,
+    }
+}
 
 /// 转义嵌入 HTML `<script>` 或 JS 字符串字面量中的危险闭合序列与行分隔符
 pub fn escape_json_for_script(json: &str) -> String {
@@ -44,13 +85,40 @@ pub fn render_initial_hub_html(payload: &HubUiPayload) -> String {
     let icon_uri = format!("data:image/svg+xml;base64,{icon_b64}");
     let raw_json = serde_json::to_string(payload).unwrap_or_else(|_| "null".to_string());
     let safe_json = escape_json_for_script(&raw_json);
+    let download = android_download(option_env!("LUCIDESK_ANDROID_DOWNLOAD_URL"));
+    let download_json = serde_json::to_string(&download).expect("Android QR data is serializable");
+    let initial_script = format!(
+        "window.__INITIAL_STATE__ = {safe_json};\nwindow.__ANDROID_DOWNLOAD__ = {};",
+        escape_json_for_script(&download_json),
+    );
 
     HUB_HTML_TEMPLATE
         .replace("{{INIT_THEME_CLASS}}", theme_cls)
         .replace("{{INIT_ACCENT_CLASS}}", &accent_cls)
         .replace("{{INIT_PLAT_CLASS}}", &plat_cls)
         .replace("{{BRAND_ICON_URI}}", &icon_uri)
-        .replace("{{INITIAL_STATE_JSON}}", &safe_json)
+        .replace("{{INITIAL_SCRIPT}}", &initial_script)
+}
+
+#[cfg(test)]
+#[test]
+fn android_download_uses_releases_unless_an_https_url_is_provided() {
+    for invalid in [
+        None,
+        Some("http://example.com/app.apk"),
+        Some("https://user@example.com/app.apk"),
+    ] {
+        let download = android_download(invalid);
+        assert_eq!(download.url, ANDROID_RELEASES_URL);
+        assert!(download.releases_page);
+    }
+
+    let download = android_download(Some(" https://example.com/app.apk "));
+    assert_eq!(download.url, "https://example.com/app.apk");
+    assert!(!download.releases_page);
+    assert_eq!(download.modules.len(), download.size * download.size);
+    assert!(download.modules.contains('1'));
+    assert!(download.modules.contains('0'));
 }
 
 fn canvas_rgba(light: bool) -> (u8, u8, u8, u8) {

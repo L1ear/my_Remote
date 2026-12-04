@@ -291,7 +291,7 @@ pub struct NetworkSummaryDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigDto {
     pub assistance_server: String,
-    pub assistance_configured: bool,
+    pub assistance_endpoint: String,
     pub has_credentials: bool,
     pub network_name: String,
     pub network_secret: String,
@@ -856,7 +856,7 @@ pub fn build_hub_payload(
         },
         config: ConfigDto {
             assistance_server: snap.config.assistance_server.clone(),
-            assistance_configured: !snap.config.assistance_endpoint().is_empty(),
+            assistance_endpoint: snap.config.assistance_endpoint().to_owned(),
             has_credentials: snap.config.has_network_credentials(),
             network_name: snap.config.network_name.clone(),
             network_secret: snap.config.network_secret.clone(),
