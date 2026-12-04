@@ -27,6 +27,7 @@ ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+tempfile = "3"
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
@@ -44,6 +45,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
@@ -51,6 +53,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Services",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

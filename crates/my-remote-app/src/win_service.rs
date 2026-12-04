@@ -1449,12 +1449,13 @@ mod imp {
 
     fn auth_key(cfg: &AppConfig) -> String {
         format!(
-            "{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}",
             cfg.network_name.trim(),
             cfg.network_secret.trim(),
             cfg.require_access_password,
             cfg.access_password.trim(),
-            cfg.desktop_port
+            cfg.desktop_port,
+            cfg.allow_file_transfer
         )
     }
 

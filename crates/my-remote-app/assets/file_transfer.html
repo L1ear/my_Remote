@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="{{THEME}}" data-accent="{{ACCENT}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lucidesk · 文件传输</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #090c12; --panel: #131a26; --raised: #192232; --field: #0e131d;
+  --line: #26334a; --text: #ecf1f8; --muted: #a0aec4; --danger: #fda4af; --success: #86efac;
+  --accent: #2563eb; --accent-text: #a6c8ff; --selection: #172e51;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f7fa; --panel: #fff; --raised: #eef3f9; --field: #f8fafc;
+  --line: #d9e2ee; --text: #13213a; --muted: #52647f; --danger: #b91c1c; --success: #166534;
+  --accent: #2563eb; --accent-text: #1d4ed8; --selection: #e0ecff;
+}
+[data-accent="cyan"] { --accent: #0e7490; }
+[data-accent="purple"] { --accent: #7c3aed; }
+[data-accent="green"] { --accent: #15803d; }
+[data-accent="amber"] { --accent: #b45309; }
+* { box-sizing: border-box; }
+body {
+  margin: 0; height: 100vh; overflow: hidden; padding: 18px 20px;
+  display: grid; grid-template-rows: auto minmax(200px, 3fr) minmax(142px, 2fr); gap: 13px;
+  background: var(--bg); color: var(--text);
+  font: 13px/1.45 "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+}
+button, input, select { font: inherit; color: inherit; }
+button, input[type="text"], select {
+  border: 1px solid var(--line); border-radius: 6px; background: var(--field); min-height: 30px;
+}
+button { padding: 3px 9px; white-space: nowrap; cursor: pointer; }
+button:hover:enabled { background: var(--raised); }
+button:disabled { opacity: .48; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+[hidden] { display: none !important; }
+.top, .panel-head, .toolbar, .foot, .actions { display: flex; align-items: center; gap: 7px; }
+.top, .panel-head, .foot { justify-content: space-between; }
+h1, h2 { margin: 0; }
+h1 { font-size: 20px; font-weight: 650; }
+h2 { font-size: 14px; }
+.top h1 { border-inline-start: 3px solid var(--accent); padding-inline-start: 10px; }
+.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.primary:hover:enabled { background: var(--accent); filter: brightness(1.12); }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; min-height: 0; }
+.panel {
+  min-width: 0; min-height: 0; display: flex; flex-direction: column;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden;
+}
+.panel-head { min-height: 41px; padding: 7px 11px; border-bottom: 1px solid var(--line); }
+.device { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.toolbar { padding: 7px 9px; border-bottom: 1px solid var(--line); gap: 5px; }
+.toolbar input[type="text"] { flex: 1; padding: 3px 7px; min-width: 50px; }
+.toolbar select { width: 56px; flex: none; }
+.path { font-family: "Cascadia Mono", "SF Mono", Consolas, monospace; font-size: 12px; }
+.notice { margin: 0; color: var(--danger); padding: 4px 10px; overflow-wrap: anywhere; }
+.scroller { flex: 1; min-height: 0; overflow: auto; }
+table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-variant-numeric: tabular-nums; }
+th, td { padding: 5px 8px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; text-align: left; }
+th { position: sticky; top: 0; z-index: 1; background: var(--raised); color: var(--muted); font-weight: 550; }
+tbody tr:nth-child(even) { background: var(--field); }
+tbody tr:hover { background: var(--raised); }
+tbody tr.selected { background: var(--selection); }
+.check { width: 32px; text-align: center; padding-inline: 0; }
+input[type="checkbox"] { margin: 0; accent-color: var(--accent); vertical-align: middle; }
+.size { text-align: right; }
+.entry { border: 0; background: none; padding: 0; min-height: 0; text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.entry.folder { color: var(--accent-text); }
+.empty { color: var(--muted); text-align: center; padding-block: 16px; }
+.foot { border-top: 1px solid var(--line); padding: 5px 9px; color: var(--muted); min-height: 35px; font-size: 12px; }
+.foot button, .queue button { min-height: 24px; }
+.queue .panel-head { min-height: 40px; }
+.job-name, .job-status { vertical-align: middle; }
+.job-status[data-state="complete"] { color: var(--success); }
+.job-status[data-state="failed"] { color: var(--danger); }
+.job-status[data-state="canceled"] { color: var(--muted); }
+.job-status progress { display: block; height: 4px; width: 100%; accent-color: var(--accent); }
+.job-path { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>文件传输</h1>
+  <div class="actions">
+    <button id="download" type="button" disabled>← 下载到本机</button>
+    <button class="primary" id="upload" type="button" disabled>上传到远端 →</button>
+  </div>
+</header>
+<main class="split" id="panes" aria-label="文件浏览"></main>
+<section class="panel queue" aria-labelledby="queue-title">
+  <header class="panel-head">
+    <h2 id="queue-title">传输队列</h2>
+    <div class="actions">
+      <button id="pause" type="button" disabled>暂停全部</button>
+      <button id="cancel" type="button" disabled>取消全部</button>
+      <button id="clear" type="button" disabled>清理已结束</button>
+    </div>
+  </header>
+  <p class="notice" id="queue-notice" role="status" hidden></p>
+  <div class="scroller">
+    <table aria-label="传输任务">
+      <colgroup><col style="width:24%"><col style="width:20%"><col style="width:12%"><col><col><col style="width:65px"></colgroup>
+      <thead><tr><th scope="col">文件</th><th scope="col">状态</th><th scope="col" class="size">大小</th><th scope="col">来源</th><th scope="col">目标</th><th scope="col">操作</th></tr></thead>
+      <tbody id="jobs"><tr id="queue-empty"><td class="empty" colspan="6">暂无传输任务</td></tr></tbody>
+    </table>
+  </div>
+</section>
+<template id="pane">
+  <section class="panel">
+    <header class="panel-head"><h2></h2><span class="device"></span></header>
+    <form class="toolbar">
+      <button type="button" data-action="back" title="返回上个目录" aria-label="返回上个目录">←</button>
+      <button type="button" data-action="up" title="上一级" aria-label="上一级">↑</button>
+      <button type="button" data-action="home" title="用户目录" aria-label="用户目录">⌂</button>
+      <button type="button" data-action="reload" title="刷新" aria-label="刷新">↻</button>
+      <input class="path" type="text" maxlength="4096" spellcheck="false" autocomplete="off" placeholder="输入绝对路径">
+      <select aria-label="磁盘"></select>
+      <button type="button" data-action="mkdir" title="新建文件夹" aria-label="新建文件夹">＋</button>
+    </form>
+    <form class="toolbar mkdir" hidden>
+      <input type="text" aria-label="新文件夹名称" placeholder="新文件夹名称" maxlength="255" required>
+      <button type="submit">创建</button><button type="button">取消</button>
+    </form>
+    <p class="notice" role="status" hidden></p>
+    <div class="scroller">
+      <table>
+        <colgroup><col class="check"><col><col style="width:124px"><col style="width:78px"></colgroup>
+        <thead><tr><th scope="col" class="check"><input type="checkbox" aria-label="选择当前页的文件"></th><th scope="col">名称</th><th scope="col">修改时间</th><th scope="col" class="size">大小</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <footer class="foot">
+      <span class="selection"></span>
+      <div class="actions">
+        <button type="button" data-action="previous">上一页</button>
+        <button type="button" data-action="next">下一页</button>
+      </div>
+    </footer>
+  </section>
+</template>
+<script>
+(() => {
+  "use strict";
+  const deviceNames = {{DEVICE_NAMES}};
+  const $ = id => document.getElementById(id);
+  const pending = new Map();
+  const jobs = new Map();
+  const date = new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"
+  });
+  const limit = 400;
+  let sequence = 0, active = null, paused = false;
+
+  function send(request) {
+    window.ipc.postMessage(JSON.stringify({ cmd: "file_transfer", request }));
+  }
+
+  function ask(request, callback) {
+    const id = ++sequence;
+    pending.set(id, callback);
+    send({ ...request, id });
+  }
+
+  function sizeText(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    let value = bytes / 1024;
+    for (const unit of ["KB", "MB", "GB", "TB"]) {
+      if (value < 1024 || unit === "TB") return value.toFixed(value < 10 ? 2 : 1) + " " + unit;
+      value /= 1024;
+    }
+  }
+
+  function notice(element, message) {
+    element.textContent = message || "";
+    element.hidden = !message;
+  }
+
+  function cell(row, text, className) {
+    const td = row.insertCell();
+    td.textContent = text;
+    if (className) td.className = className;
+    return td;
+  }
+
+  function makePane(remote) {
+    const root = $("pane").content.firstElementChild.cloneNode(true);
+    const title = remote ? "远端" : "本机";
+    root.querySelector("h2").textContent = title;
+    root.querySelector(".device").textContent = deviceNames[Number(remote)];
+    const select = sel => root.querySelector(sel);
+    const pane = {
+      root, remote, form: select("form"), path: select(".path"), roots: select("select"),
+      note: select(".notice"), body: select("tbody"), all: select("thead input"),
+      summary: select(".selection"), mkdir: select(".mkdir"), folder: select(".mkdir input"),
+      selected: new Set(), history: [], pages: [null], listing: null, busy: false,
+      buttons: Object.fromEntries(Array.from(root.querySelectorAll("[data-action]"), b => [b.dataset.action, b]))
+    };
+    pane.path.setAttribute("aria-label", title + "目录");
+    select("table").setAttribute("aria-label", title + "文件");
+    $("panes").append(root);
+    const go = path => load(pane, path, [null], true);
+    const { back, up, home, reload, mkdir, previous, next } = pane.buttons;
+    pane.form.onsubmit = event => { event.preventDefault(); go(pane.path.value.trim() || null); };
+    back.onclick = () => load(pane, pane.history[pane.history.length - 1], [null], false, true);
+    up.onclick = () => go(pane.listing.parent);
+    home.onclick = () => go(null);
+    reload.onclick = () => load(pane, pane.listing?.path || null, pane.pages);
+    pane.roots.onchange = () => { if (pane.roots.value) go(pane.roots.value); };
+    previous.onclick = () => load(pane, pane.listing.path, pane.pages.slice(0, -1));
+    next.onclick = () => load(pane, pane.listing.path, [...pane.pages, pane.listing.next]);
+    mkdir.onclick = () => {
+      pane.mkdir.hidden = !pane.mkdir.hidden;
+      if (!pane.mkdir.hidden) pane.folder.focus();
+    };
+    pane.mkdir.querySelector('button[type="button"]').onclick = () => { pane.mkdir.hidden = true; };
+    pane.mkdir.onsubmit = event => {
+      event.preventDefault();
+      if (pane.busy || !pane.listing || !pane.folder.value.trim()) return;
+      pane.busy = true;
+      updateControls();
+      ask({
+        action: "create_directory", remote: pane.remote, directory: pane.listing.path,
+        name: pane.folder.value.trim()
+      }, result => {
+        pane.busy = false;
+        if (result.Err) {
+          notice(pane.note, result.Err);
+          updateControls();
+        } else {
+          pane.mkdir.hidden = true;
+          pane.folder.value = "";
+          load(pane, pane.listing.path);
+        }
+      });
+    };
+    pane.all.onchange = () => {
+      pane.selected.clear();
+      if (pane.all.checked) {
+        pane.listing.entries.forEach(entry => {
+          if (entry.key.is_file) pane.selected.add(entry.key.name);
+        });
+      }
+      pane.body.querySelectorAll("input").forEach(input => {
+        input.checked = pane.all.checked;
+        input.closest("tr").classList.toggle("selected", input.checked);
+      });
+      updateControls();
+    };
+    return pane;
+  }
+
+  function load(pane, path, pages = [null], remember = false, back = false) {
+    if (pane.busy) return;
+    pane.busy = true;
+    notice(pane.note, "");
+    updateControls();
+    ask({ action: "list", remote: pane.remote, path, after: pages[pages.length - 1] }, result => {
+      pane.busy = false;
+      if (result.Err) {
+        pane.path.value = pane.listing?.path || path || "";
+        pane.roots.selectedIndex = 0;
+        notice(pane.note, result.Err);
+        updateControls();
+        return;
+      }
+      const listing = result.Ok;
+      if (back) pane.history.pop();
+      if (remember && pane.listing && pane.listing.path !== listing.path) {
+        pane.history.push(pane.listing.path);
+      }
+      pane.listing = listing;
+      pane.pages = pages;
+      pane.selected.clear();
+      pane.path.value = listing.path;
+      pane.roots.replaceChildren(new Option("磁盘", ""));
+      listing.roots.forEach(root => pane.roots.add(new Option(root, root)));
+      renderEntries(pane);
+      updateControls();
+    });
+  }
+
+  function renderEntries(pane) {
+    pane.body.replaceChildren();
+    if (!pane.listing.entries.length) {
+      cell(pane.body.insertRow(), "此目录为空", "empty").colSpan = 4;
+    }
+    for (const entry of pane.listing.entries) {
+      const { is_file: isFile, name } = entry.key;
+      const row = pane.body.insertRow();
+      const check = cell(row, "", "check");
+      const label = cell(row, isFile ? name : "");
+      label.title = name;
+      if (isFile) {
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.setAttribute("aria-label", "选择 " + name);
+        check.append(input);
+        input.onchange = () => {
+          if (input.checked) pane.selected.add(name);
+          else pane.selected.delete(name);
+          row.classList.toggle("selected", input.checked);
+          updateControls();
+        };
+        row.onclick = event => { if (event.target !== input && !pane.busy) input.click(); };
+      } else {
+        const open = document.createElement("button");
+        open.type = "button";
+        open.className = "entry folder";
+        open.textContent = "▸ " + name;
+        open.onclick = () => {
+          const parent = pane.listing.path;
+          const sep = parent.indexOf("\\") !== -1 ? "\\" : "/";
+          load(pane, parent + (parent.endsWith(sep) ? "" : sep) + name, [null], true);
+        };
+        label.append(open);
+      }
+      cell(row, entry.modified_ms === null ? "—" : date.format(entry.modified_ms));
+      cell(row, isFile ? sizeText(entry.size) : "—", "size");
+    }
+  }
+
+  function updateControls() {
+    for (const pane of [local, remote]) {
+      const { busy, listing, buttons, pages, selected } = pane;
+      pane.summary.textContent = busy ? "正在读取…" : selected.size ? "已选 " + selected.size + " 个文件"
+        : listing ? "第 " + pages.length + " 页 · " + listing.entries.length + " 项" : "等待目录";
+      const fileCount = listing?.entries.filter(entry => entry.key.is_file).length || 0;
+      pane.all.disabled = busy || !fileCount;
+      pane.all.checked = fileCount > 0 && selected.size === fileCount;
+      pane.all.indeterminate = selected.size > 0 && selected.size < fileCount;
+      pane.path.disabled = busy;
+      pane.roots.disabled = busy || !listing;
+      pane.mkdir.querySelector('button[type="submit"]').disabled = busy;
+      buttons.home.disabled = busy;
+      buttons.reload.disabled = busy;
+      buttons.back.disabled = busy || !pane.history.length;
+      buttons.up.disabled = busy || !listing?.parent;
+      buttons.mkdir.disabled = busy || !listing;
+      buttons.next.disabled = busy || !listing?.next;
+      buttons.previous.disabled = busy || pages.length < 2;
+    }
+    const ready = local.listing && remote.listing && !local.busy && !remote.busy;
+    $("upload").disabled = !ready || !local.selected.size;
+    $("download").disabled = !ready || !remote.selected.size;
+    const statuses = [...jobs.values()];
+    $("pause").disabled = !statuses.some(job => ["queued", "running", "paused"].includes(job.state));
+    $("pause").textContent = paused ? "继续全部" : "暂停全部";
+    $("cancel").disabled = $("pause").disabled;
+    $("clear").disabled = !statuses.some(job => terminal(job.state));
+    $("queue-empty").hidden = jobs.size > 0;
+  }
+
+  const terminal = state => ["complete", "failed", "canceled"].includes(state);
+  const labels = {
+    queued: "排队中", running: "传输中", paused: "已暂停", canceling: "正在取消…",
+    saving: "正在保存…", complete: "已完成", failed: "失败", canceled: "已取消"
+  };
+
+  function renderJob(job) {
+    job.status.textContent = labels[job.state];
+    job.status.dataset.state = job.state;
+    job.status.title = job.message || labels[job.state];
+    if (job.message) job.status.append(" · " + job.message);
+    if (["running", "paused", "saving"].includes(job.state) && job.done !== null) {
+      job.status.append(" " + (job.size ? Math.floor(100 * job.done / job.size) : 100) + "%");
+      const meter = document.createElement("progress");
+      meter.setAttribute("aria-label", "文件传输进度");
+      meter.max = job.size || 1;
+      meter.value = job.size ? job.done : 1;
+      job.status.append(meter);
+    }
+    job.sizeCell.textContent = sizeText(job.size);
+    job.cancel.hidden = !["queued", "running", "paused"].includes(job.state);
+  }
+
+  function enqueue(upload) {
+    const source = upload ? local : remote;
+    const items = source.listing.entries.filter(entry => source.selected.has(entry.key.name));
+    if (jobs.size + items.length > limit) {
+      notice($("queue-notice"), "队列最多保留 " + limit + " 项，请先清理已结束的任务。");
+      return;
+    }
+    notice($("queue-notice"), "");
+    for (const entry of items) {
+      const id = ++sequence;
+      const job = {
+        id, upload, name: entry.key.name, size: entry.size, done: null, state: "queued",
+        local: local.listing.path, remote: remote.listing.path
+      };
+      job.row = $("jobs").insertRow();
+      cell(job.row, job.name, "job-name").title = job.name;
+      job.status = cell(job.row, "", "job-status");
+      job.sizeCell = cell(job.row, "", "size");
+      const from = (upload ? "本机 " + job.local : "远端 " + job.remote);
+      const to = (upload ? "远端 " + job.remote : "本机 " + job.local);
+      cell(job.row, from, "job-path").title = from;
+      cell(job.row, to, "job-path").title = to;
+      job.cancel = document.createElement("button");
+      job.cancel.type = "button";
+      job.cancel.textContent = "取消";
+      job.cancel.setAttribute("aria-label", "取消传输 " + job.name);
+      job.cancel.onclick = () => { cancelJob(job); updateControls(); };
+      cell(job.row, "").append(job.cancel);
+      jobs.set(id, job);
+      renderJob(job);
+    }
+    source.selected.clear();
+    source.body.querySelectorAll("input:checked").forEach(input => {
+      input.checked = false;
+      input.closest("tr").classList.remove("selected");
+    });
+    pump();
+  }
+
+  function pump() {
+    if (!active && !paused) {
+      const job = [...jobs.values()].find(item => item.state === "queued");
+      if (job) {
+        const { id, upload, local, remote, name } = job;
+        active = job;
+        job.state = "running";
+        renderJob(job);
+        send({ action: "start", id, upload, local, remote, name });
+      }
+    }
+    updateControls();
+  }
+
+  function cancelJob(job) {
+    if (job.state === "queued") {
+      job.state = "canceled";
+    } else if (["running", "paused"].includes(job.state)) {
+      job.state = "canceling";
+      send({ action: "cancel", id: job.id });
+    }
+    renderJob(job);
+  }
+
+  const local = makePane(false);
+  const remote = makePane(true);
+  $("upload").onclick = () => enqueue(true);
+  $("download").onclick = () => enqueue(false);
+  $("pause").onclick = () => {
+    paused = !paused;
+    if (active && ["running", "paused"].includes(active.state)) {
+      active.state = paused ? "paused" : "running";
+      renderJob(active);
+      send({ action: "set_paused", id: active.id, paused });
+    }
+    pump();
+  };
+  $("cancel").onclick = () => {
+    for (const job of jobs.values()) cancelJob(job);
+    paused = false;
+    updateControls();
+  };
+  $("clear").onclick = () => {
+    for (const job of jobs.values()) {
+      if (terminal(job.state)) {
+        job.row.remove();
+        jobs.delete(job.id);
+      }
+    }
+    notice($("queue-notice"), "");
+    updateControls();
+  };
+  window.__lucideskTransferReceive = update => {
+    if (pending.has(update.id)) {
+      const callback = pending.get(update.id);
+      pending.delete(update.id);
+      callback(update.result);
+      return;
+    }
+    const job = jobs.get(update.id);
+    if (!job) return;
+    if (update.event === "progress") {
+      job.done = update.done;
+      job.size = update.size;
+      if (update.done === update.size && job.state === "running") job.state = "saving";
+      renderJob(job);
+      updateControls();
+    } else if (update.event === "finished") {
+      job.state = update.outcome.state;
+      job.message = update.outcome.message;
+      renderJob(job);
+      if (active === job) active = null;
+      const destination = job.upload ? remote : local;
+      if (job.state === "complete" && !destination.selected.size &&
+          destination.listing?.path === (job.upload ? job.remote : job.local)) {
+        load(destination, destination.listing.path, destination.pages);
+      }
+      pump();
+    }
+  };
+  load(local, null);
+  load(remote, null);
+})();
+</script>
+</body>
+</html>

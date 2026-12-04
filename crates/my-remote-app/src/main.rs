@@ -22,6 +22,7 @@ mod config;
 mod assistance;
 mod desktop;
 mod engine;
+mod file_transfer;
 mod gui;
 mod keyboard;
 mod macos_privacy;

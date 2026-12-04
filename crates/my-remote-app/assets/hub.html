@@ -40,7 +40,6 @@ body.t-light {
   --on-accent:#FFFFFF;
   color-scheme:light;
 }
-
 /* 5 Accent Presets (Dark & Light) */
 body.t-dark.ac-blue   { --accent:#3B82F6; --accent-hi:#609DFA; --accent-text:#8AB8FF; --accent-rgb:59,130,246; }
 body.t-light.ac-blue  { --accent:#2563EB; --accent-hi:#3B82F6; --accent-text:#1D4ED8; --accent-rgb:37,99,235; }
@@ -929,6 +928,16 @@ body.t-light .os-linux { color:#CA8A04; }
               </div>
             </div>
           </div>
+          <button class="toggle-card-row" id="rowFileTransfer" style="margin-top:12px;width:100%;text-align:left" type="button" role="switch" aria-checked="false">
+            <span class="tl">
+              <span data-ic="copy" style="display:inline-flex"></span>
+              <span>
+                <span class="tt">允许文件传输</span>
+                <span class="ts" style="display:block">同私人网络中已通过远控鉴权的设备可浏览本机文件并双向传输</span>
+              </span>
+            </span>
+            <span class="tog" id="togFileTransfer"></span>
+          </button>
           <div id="secWinPrivacyWrap">
             <div class="toggle-card-row" id="rowPrivacyDefault" style="margin-top:12px">
               <div class="tl">
@@ -1425,6 +1434,7 @@ body.t-light .os-linux { color:#CA8A04; }
       bootstrap_peers_text: cfg.bootstrap_peers_text || "",
       assistance_server: cfg.assistance_server || "",
       require_access_password: !!cfg.require_access_password,
+      allow_file_transfer: !!cfg.allow_file_transfer,
       access_password: cfg.access_password || "",
       desktop_port_text: String(cfg.desktop_port || 21180),
       default_scale_mode: cfg.default_scale_mode || "fit",
@@ -1454,6 +1464,7 @@ body.t-light .os-linux { color:#CA8A04; }
       bootstrap_peers_text: ui.draft.bootstrap_peers_text,
       assistance_server: ui.draft.assistance_server,
       require_access_password: ui.draft.require_access_password,
+      allow_file_transfer: ui.draft.allow_file_transfer,
       access_password: ui.draft.access_password,
       desktop_port: (Number.isInteger(p) && p >= 1 && p <= 65535) ? p : 21180,
       default_scale_mode: ui.draft.default_scale_mode,
@@ -1517,6 +1528,8 @@ body.t-light .os-linux { color:#CA8A04; }
     });
     $("togAutoCheckUpd").classList.toggle("on", ui.draft.auto_check_updates);
     $("togPrivacyDefault").classList.toggle("on", !!ui.draft.privacy_mode_default);
+    $("togFileTransfer").classList.toggle("on", ui.draft.allow_file_transfer);
+    $("rowFileTransfer").setAttribute("aria-checked", String(ui.draft.allow_file_transfer));
     $("togAutoLockDisconnect").classList.toggle("on", !!ui.draft.auto_lock_on_disconnect);
     if (ui.snap) {
       const p = ui.snap.platform;
@@ -1681,6 +1694,12 @@ body.t-light .os-linux { color:#CA8A04; }
     ui.draft.auto_check_updates = !ui.draft.auto_check_updates;
     syncFormInputsFromDraft(false);
     autoSaveDiscreteIfValid();
+  });
+  $("rowFileTransfer").addEventListener("click", () => {
+    if (!ui.draft) return;
+    ui.draft.allow_file_transfer = !ui.draft.allow_file_transfer;
+    syncFormInputsFromDraft(false);
+    markDirty();
   });
   $("rowPrivacyDefault").addEventListener("click", () => {
     if (!ui.draft) return;
@@ -2026,6 +2045,8 @@ body.t-light .os-linux { color:#CA8A04; }
       switchTab("settings", "network");
     } else if (act === "focus-session") {
       sendIpc({ cmd: "focus_session_window" });
+    } else if (act === "file-transfer") {
+      sendIpc({ cmd: "open_file_transfer" });
     } else if (act === "disconnect-session") {
       sendIpc({ cmd: "cancel_or_disconnect" });
     } else if (act === "mac-perm-screen") {
