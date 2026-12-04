@@ -1,0 +1,56 @@
+plugins {
+    id "com.android.application" version "8.13.2"
+}
+
+def repository = rootProject.projectDir.parentFile
+def rustLibraries = layout.buildDirectory.dir("generated/lucideskJniLibs")
+def minAndroidApi = 26
+
+android {
+    namespace "io.github.l1ear.lucidesk"
+    compileSdk 36
+    buildToolsVersion "35.0.0"
+    ndkVersion "28.2.13676358"
+
+    defaultConfig {
+        applicationId "io.github.l1ear.lucidesk"
+        minSdk minAndroidApi
+        targetSdk 36
+        versionCode 1
+        versionName "0.1.0"
+        ndk {
+            abiFilters "arm64-v8a", "x86_64"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets.main.jniLibs.srcDir(rustLibraries)
+}
+
+def buildRust = tasks.register("buildRust", Exec) {
+    workingDir repository
+    commandLine "cargo", "ndk", "--platform", minAndroidApi.toString(),
+        "--target", "arm64-v8a", "--target", "x86_64",
+        "--output-dir", rustLibraries.get().asFile.absolutePath,
+        "build", "--release", "--locked", "--package", "my-remote-android"
+
+    doFirst {
+        environment "ANDROID_NDK_HOME", android.ndkDirectory.absolutePath
+    }
+
+    inputs.files(new File(repository, "Cargo.toml"), new File(repository, "Cargo.lock"))
+    for (crate in ["my-remote-android", "my-remote-proto", "my-remote-net", "my-remote-media"]) {
+        inputs.files(fileTree(new File(repository, "crates/${crate}")) {
+            include "Cargo.toml", "build.rs", "src/**"
+        })
+    }
+    outputs.dir(rustLibraries)
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(buildRust)
+}

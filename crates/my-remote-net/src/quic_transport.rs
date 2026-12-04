@@ -6,7 +6,7 @@
 //! - Stream 2 (Uni, prio  0) : 宿主机 -> 客户端 2K/4K 4:4:4 视频帧与脏矩形无损瓦片流
 //! - Stream 3 (Bi, prio -10) : 双向大容量图片/文件剪贴板分块传输流（低优先级后台让路，零阻塞键鼠与视频）
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 pub use quinn::{Connection as QuicConnection, RecvStream, SendStream};
 use quinn::{ClientConfig, Connection, Endpoint, IdleTimeout, ServerConfig, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -112,6 +112,12 @@ impl QuicViewerClient {
     pub fn new_pinned(fingerprint: &str) -> Result<Self> {
         anyhow::ensure!(fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()), "配对码中的证书指纹无效");
         Self::with_verifier(P2pSelfSignedVerifier(Some(fingerprint.to_ascii_lowercase())))
+    }
+
+    pub fn from_pairing_code(code: &str) -> Result<(Self, &str)> {
+        let (fingerprint, token) = code.trim().split_once('.').context("无效的桌面配对码")?;
+        anyhow::ensure!(!token.is_empty(), "无效的桌面配对码");
+        Ok((Self::new_pinned(fingerprint)?, token))
     }
 
     fn with_verifier(verifier: P2pSelfSignedVerifier) -> Result<Self> {

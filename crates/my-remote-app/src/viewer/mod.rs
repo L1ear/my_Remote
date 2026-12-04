@@ -1,7 +1,7 @@
 pub mod renderer;
 
 use crate::config::ScaleMode;
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Result};
 use my_remote_media::tile_codec::{
     decode_batch_packet_with_cache, decode_packet_tiles_parallel, Tile444Cache, Tile444Decoder,
 };
@@ -102,8 +102,7 @@ pub async fn connect(
             code
         }
     };
-    let (pin, token) = pair.trim().split_once('.').context("无效的配对码")?;
-    let client = QuicViewerClient::new_pinned(pin)?;
+    let (client, token) = QuicViewerClient::from_pairing_code(&pair)?;
     let conn = client.connect(addr).await?;
     let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
     let hello = ClientHello {
