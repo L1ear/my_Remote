@@ -195,6 +195,23 @@ fn window_native_hwnd(_window: &Window) -> isize {
 }
 
 #[cfg(windows)]
+fn foreground_native_hwnd() -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+#[cfg(windows)]
+fn is_window_foreground(window: &Window) -> bool {
+    let hwnd = window_native_hwnd(window);
+    hwnd != 0 && foreground_native_hwnd() == hwnd
+}
+
+#[cfg(not(windows))]
+fn is_window_foreground(window: &Window) -> bool {
+    window.has_focus()
+}
+
+#[cfg(windows)]
 fn is_primary_mouse_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
@@ -458,6 +475,8 @@ impl ActiveSessionWindow {
 
         let mut renderer = rt.block_on(renderer::Renderer::new_shell(window.clone()))?;
         let egui_ctx = egui::Context::default();
+        // 远控会话窗口不含任何文本输入框，禁用 egui 内置 Ctrl+加减号/0 缩放，防止拦截远端快捷键
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         theme::configure_fonts(&egui_ctx);
         theme::configure_theme(&egui_ctx);
         theme::apply_appearance(
@@ -544,7 +563,11 @@ struct HybridGuiController {
     engine: EngineHandle,
     rt: tokio::runtime::Handle,
     tray_handle: Option<SystemTrayHandle>,
+    hook_send_input: Arc<dyn Fn(InputEvent) + Send + Sync>,
+    hook_local_action: Arc<dyn Fn(HookLocalAction) + Send + Sync>,
     kbd_hook: Option<WinKeyboardHook>,
+    last_seen_hook_callbacks: u64,
+    last_hook_reinstall: Option<Instant>,
     should_exit: bool,
 }
 
@@ -607,6 +630,100 @@ impl HybridGuiController {
             .find(|sess| sess.window.id() == id)
     }
 
+    fn ensure_kbd_hook_started(&mut self, force_reinstall: bool) {
+        if !cfg!(windows) {
+            return;
+        }
+        if !force_reinstall && self.kbd_hook.is_some() {
+            return;
+        }
+        if let Some(last) = self.last_hook_reinstall {
+            if last.elapsed() < Duration::from_secs(2) {
+                return;
+            }
+        }
+        self.last_hook_reinstall = Some(Instant::now());
+        if force_reinstall {
+            self.kbd_hook = None;
+        }
+        self.kbd_hook = WinKeyboardHook::start(
+            0,
+            self.hook_send_input.clone(),
+            self.hook_local_action.clone(),
+        );
+        self.last_seen_hook_callbacks = self
+            .kbd_hook
+            .as_ref()
+            .map_or(0, |hook| hook.callback_count());
+    }
+
+    fn sync_session_focus_and_hook(
+        &mut self,
+        window_id: WindowId,
+        info: &ConnectedSessionInfo,
+        request_close_session: bool,
+    ) {
+        if !request_close_session {
+            self.ensure_kbd_hook_started(false);
+        }
+        let Some(idx) = self
+            .session_windows
+            .iter()
+            .position(|s| s.window.id() == window_id)
+        else {
+            return;
+        };
+
+        let os_focused = !request_close_session
+            && (is_window_foreground(&self.session_windows[idx].window)
+                || self.session_windows[idx].window.has_focus());
+
+        if os_focused {
+            if self.focused_session != Some(window_id) {
+                self.focused_session = Some(window_id);
+                for (i, sess) in self.session_windows.iter_mut().enumerate() {
+                    sess.ui_state.focused = i == idx;
+                }
+                self.engine.send_input(InputEvent::ReleaseAll);
+                self.engine.sync_clipboard_now();
+            } else {
+                self.session_windows[idx].ui_state.focused = true;
+            }
+        }
+
+        if self.focused_session == Some(window_id) {
+            let sess = &self.session_windows[idx];
+            let can_pan = renderer::can_pan_viewport(
+                remote_viewport_size(&sess.window),
+                sess.desktop_size(),
+                sess.ui_state.scale_mode,
+            );
+            let hook_active = !request_close_session
+                && sess.can_send_input()
+                && sess.ui_state.captures_system_hotkeys(info.view_only);
+            if let Some(hook) = &self.kbd_hook {
+                hook.set_target_hwnd(window_native_hwnd(&sess.window));
+                hook.set_can_pan(can_pan);
+                hook.set_active(hook_active);
+            }
+        }
+    }
+
+    fn sync_focused_session_hook(&mut self) {
+        let Some(window_id) = self.focused_session.or_else(|| {
+            self.session_windows
+                .iter()
+                .find(|s| is_window_foreground(&s.window) || s.window.has_focus())
+                .map(|s| s.window.id())
+        }) else {
+            return;
+        };
+        let snap = self.engine.snapshot();
+        if let SessionStatus::Connected(info) = &snap.session_status {
+            self.sync_session_focus_and_hook(window_id, info, false);
+        }
+    }
+
     fn release_session_focus(&mut self) {
         self.focused_session = None;
         #[cfg(windows)]
@@ -627,6 +744,10 @@ impl HybridGuiController {
                 sess.set_fullscreen(false);
             }
         }
+        // 无远控会话时卸载全局低级键盘钩子，避免托盘长期闲置期间触发 Windows LowLevelHooksTimeout 被静默摘除
+        self.kbd_hook = None;
+        self.last_seen_hook_callbacks = 0;
+        self.last_hook_reinstall = None;
         if notify_engine_disconnect {
             self.engine.send(EngineCommand::CancelOrDisconnect);
         }
@@ -732,8 +853,10 @@ impl HybridGuiController {
                 self.engine.frames.clone(),
             ) {
                 Ok(sess) => {
+                    let new_id = sess.window.id();
                     self.engine.sync_clipboard_now();
                     self.session_windows.push(sess);
+                    self.sync_session_focus_and_hook(new_id, info, false);
                 }
                 Err(err) => {
                     tracing::error!("创建独立远控渲染窗口失败: {err:#}");
@@ -760,7 +883,11 @@ impl HybridGuiController {
                 Some(id),
                 frames,
             ) {
-                Ok(sess) => self.session_windows.push(sess),
+                Ok(sess) => {
+                    let new_id = sess.window.id();
+                    self.session_windows.push(sess);
+                    self.sync_session_focus_and_hook(new_id, info, false);
+                }
                 Err(err) => {
                     tracing::error!("无法创建屏幕 {id} 的窗口: {err:#}");
                     if let Some(tabs) = self.session_windows[0].ui_state.display_tabs.as_mut() {
@@ -936,9 +1063,14 @@ impl HybridGuiController {
                 }
                 WebIpcCommand::FocusSessionWindow => {
                     if let Some(sess) = self.session_windows.first() {
+                        let id = sess.window.id();
                         sess.window.set_minimized(false);
                         sess.window.set_visible(true);
                         sess.window.focus_window();
+                        let snap = self.engine.snapshot();
+                        if let SessionStatus::Connected(info) = &snap.session_status {
+                            self.sync_session_focus_and_hook(id, info, false);
+                        }
                     }
                 }
                 WebIpcCommand::OpenFileTransfer => {
@@ -1170,6 +1302,8 @@ impl HybridGuiController {
         let mut request_close_session = false;
         let mut closing_display = None;
         let mut tab_action = None;
+        let mut need_sync_hook = false;
+        let mut need_reinstall_hook = false;
 
         if let Some(sess) = self
             .session_windows
@@ -1177,9 +1311,13 @@ impl HybridGuiController {
             .find(|s| s.window.id() == window_id)
         {
             let desktop_size = sess.desktop_size();
-            let egui_resp = sess.egui_state.on_window_event(&sess.window, &event);
-            if egui_resp.repaint {
-                sess.window.request_redraw();
+            // 远控叠加层无任何文本输入框：禁止向 egui 派发键盘/IME 事件，
+            // 防止 Tab 给 HUD 按钮上焦点或 Space/Enter 误触工具条按钮、Ctrl+± 误缩放叠加层。
+            if !matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)) {
+                let egui_resp = sess.egui_state.on_window_event(&sess.window, &event);
+                if egui_resp.repaint {
+                    sess.window.request_redraw();
+                }
             }
 
             match event {
@@ -1206,6 +1344,7 @@ impl HybridGuiController {
                             self.engine.send_input(InputEvent::ReleaseAll);
                         }
                         self.focused_session = Some(window_id);
+                        need_sync_hook = true;
                         let snap = self.engine.snapshot();
                         if let SessionStatus::Connected(info) = &snap.session_status {
                             self.engine.sync_clipboard_now();
@@ -1368,6 +1507,11 @@ impl HybridGuiController {
                         );
                     });
                     tab_action = sess.ui_state.display_tab_action.take();
+                    sess.egui_ctx.memory_mut(|memory| {
+                        if let Some(id) = memory.focused() {
+                            memory.surrender_focus(id);
+                        }
+                    });
                     sess.egui_state.handle_platform_output(
                         &sess.window,
                         full_output.platform_output.clone(),
@@ -1509,34 +1653,48 @@ impl HybridGuiController {
                         }
                     }
 
-                    if let Some(hook) = self
-                        .kbd_hook
-                        .as_ref()
-                        .filter(|_| self.focused_session == Some(window_id))
-                    {
-                        let can_pan = renderer::can_pan_viewport(
-                            remote_viewport_size(&sess.window),
-                            desktop_size,
-                            sess.ui_state.scale_mode,
-                        );
-                        let hook_active = !request_close_session
-                            && sess.can_send_input()
-                            && sess.ui_state.captures_system_hotkeys(info.view_only);
-                        hook.set_can_pan(can_pan);
-                        hook.set_active(hook_active);
-                    }
+                    need_sync_hook = true;
                 }
                 WindowEvent::KeyboardInput {
                     event,
                     is_synthetic: false,
                     ..
-                } => {
+                } => 'kbd: {
                     let snap = self.engine.snapshot();
                     if let SessionStatus::Connected(info) = &snap.session_status {
-                        if !sess.ui_state.focused || sess.egui_ctx.wants_keyboard_input() {
-                            return;
+                        let os_foreground =
+                            is_window_foreground(&sess.window) || sess.window.has_focus();
+                        if !sess.ui_state.focused && os_foreground {
+                            sess.ui_state.focused = true;
+                            need_sync_hook = true;
+                        }
+                        if !sess.ui_state.focused {
+                            break 'kbd;
                         }
                         let pressed = event.state == ElementState::Pressed;
+                        let mapped_key =
+                            crate::keyboard::physical_key_to_logical(event.physical_key);
+                        if cfg!(windows)
+                            && pressed
+                            && sess.can_send_input()
+                            && sess.ui_state.captures_system_hotkeys(info.view_only)
+                            && is_window_foreground(&sess.window)
+                            && mapped_key.is_some()
+                        {
+                            need_sync_hook = true;
+                            let cur_cb = self
+                                .kbd_hook
+                                .as_ref()
+                                .map_or(0, |hook| hook.callback_count());
+                            if self.kbd_hook.is_none()
+                                || (self.focused_session == Some(window_id)
+                                    && cur_cb == self.last_seen_hook_callbacks)
+                            {
+                                need_reinstall_hook = true;
+                            } else {
+                                self.last_seen_hook_callbacks = cur_cb;
+                            }
+                        }
                         let ctrl_alt = sess.modifiers.control_key() && sess.modifiers.alt_key();
 
                         if ctrl_alt && event.physical_key == PhysicalKey::Code(KeyCode::Pause) {
@@ -1544,8 +1702,9 @@ impl HybridGuiController {
                                 sess.ui_state.capture_hotkeys = !sess.ui_state.capture_hotkeys;
                                 self.engine.send_input(InputEvent::ReleaseAll);
                                 sess.window.request_redraw();
+                                need_sync_hook = true;
                             }
-                            return;
+                            break 'kbd;
                         }
                         if event.physical_key == PhysicalKey::Code(KeyCode::F11)
                             && (!sess.ui_state.capture_hotkeys || ctrl_alt)
@@ -1553,8 +1712,9 @@ impl HybridGuiController {
                             if pressed && !event.repeat {
                                 sess.toggle_fullscreen();
                                 self.engine.send_input(InputEvent::ReleaseAll);
+                                need_sync_hook = true;
                             }
-                            return;
+                            break 'kbd;
                         }
                         if event.physical_key == PhysicalKey::Code(KeyCode::F10)
                             && (!sess.ui_state.capture_hotkeys || ctrl_alt)
@@ -1587,8 +1747,9 @@ impl HybridGuiController {
                                     sess.ui_state.pan_origin[1] as u32,
                                 );
                                 sess.window.request_redraw();
+                                need_sync_hook = true;
                             }
-                            return;
+                            break 'kbd;
                         }
                         if event.physical_key == PhysicalKey::Code(KeyCode::ScrollLock)
                             && renderer::can_pan_viewport(
@@ -1601,8 +1762,9 @@ impl HybridGuiController {
                                 sess.ui_state.pan_mode = !sess.ui_state.pan_mode;
                                 self.engine.send_input(InputEvent::ReleaseAll);
                                 sess.window.request_redraw();
+                                need_sync_hook = true;
                             }
-                            return;
+                            break 'kbd;
                         }
                         if sess.ui_state.pan_mode {
                             if pressed {
@@ -1619,7 +1781,7 @@ impl HybridGuiController {
                                     PhysicalKey::Code(KeyCode::ArrowDown) => {
                                         sess.ui_state.pan_origin[1] += 128
                                     }
-                                    _ => return,
+                                    _ => break 'kbd,
                                 }
                                 renderer::clamp_pan_origin(
                                     &mut sess.ui_state.pan_origin,
@@ -1633,12 +1795,10 @@ impl HybridGuiController {
                                 );
                                 sess.window.request_redraw();
                             }
-                            return;
+                            break 'kbd;
                         }
                         if sess.can_send_input() && !info.view_only {
-                            if let Some(key) =
-                                crate::keyboard::physical_key_to_logical(event.physical_key)
-                            {
+                            if let Some(key) = mapped_key {
                                 self.engine.send_input(InputEvent::Key { key, pressed });
                             }
                         }
@@ -1712,7 +1872,7 @@ impl HybridGuiController {
                         }
                     }
                 }
-                WindowEvent::MouseInput { state, button, .. } => {
+                WindowEvent::MouseInput { state, button, .. } => 'mouse: {
                     #[cfg(windows)]
                     if state == ElementState::Released
                         && button == winit::event::MouseButton::Left
@@ -1725,6 +1885,12 @@ impl HybridGuiController {
                     let snap = self.engine.snapshot();
                     if let SessionStatus::Connected(info) = &snap.session_status {
                         let pressed = state == ElementState::Pressed;
+                        if pressed
+                            && (is_window_foreground(&sess.window) || sess.window.has_focus())
+                        {
+                            sess.ui_state.focused = true;
+                            need_sync_hook = true;
+                        }
                         if sess.egui_ctx.is_pointer_over_area()
                             || sess.egui_ctx.wants_pointer_input()
                             || sess.ui_state.hud.dragging
@@ -1732,7 +1898,7 @@ impl HybridGuiController {
                             if !pressed {
                                 sess.ui_state.middle_dragging = false;
                             }
-                            return;
+                            break 'mouse;
                         }
 
                         if button == winit::event::MouseButton::Middle
@@ -1742,7 +1908,7 @@ impl HybridGuiController {
                             sess.ui_state.middle_dragging = pressed;
                             sess.ui_state.last_drag_pos =
                                 if pressed { sess.ui_state.pointer_px } else { None };
-                            return;
+                            break 'mouse;
                         }
 
                         if !sess.ui_state.focused
@@ -1750,11 +1916,11 @@ impl HybridGuiController {
                             || info.view_only
                             || sess.ui_state.pan_mode
                         {
-                            return;
+                            break 'mouse;
                         }
                         if pressed {
                             let Some(pt) = sess.ui_state.pointer_px else {
-                                return;
+                                break 'mouse;
                             };
                             let Some((x, y)) = map_window_cursor_to_remote(
                                 pt,
@@ -1763,7 +1929,7 @@ impl HybridGuiController {
                                 sess.ui_state.scale_mode,
                                 sess.ui_state.pan_origin,
                             ) else {
-                                return;
+                                break 'mouse;
                             };
                             self.engine.send_input(sess.move_event(x, y));
                         }
@@ -1774,7 +1940,7 @@ impl HybridGuiController {
                             B::Middle => MouseButton::Middle,
                             B::Back => MouseButton::Back,
                             B::Forward => MouseButton::Forward,
-                            _ => return,
+                            _ => break 'mouse,
                         };
                         self.engine.send_input(InputEvent::MouseButton {
                             button: btn,
@@ -1833,6 +1999,17 @@ impl HybridGuiController {
                 if closing_display.is_some() {
                     sess.window.set_visible(false);
                 }
+            }
+        }
+
+        if !request_close_session && (need_sync_hook || need_reinstall_hook) {
+            if need_reinstall_hook {
+                tracing::warn!("检测到 Windows 低级键盘钩子未响应或被系统卸载，正在自动重建");
+                self.ensure_kbd_hook_started(true);
+            }
+            let snap = self.engine.snapshot();
+            if let SessionStatus::Connected(info) = &snap.session_status {
+                self.sync_session_focus_and_hook(window_id, info, false);
             }
         }
 
@@ -1947,10 +2124,11 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
     });
     let engine = spawn_engine(&rt, wake_fn.clone());
 
-    // Windows 低级键盘钩子：启动时以 target_hwnd=0 待命，远控会话窗口建立后动态绑定其 HWND
+    // Windows 低级键盘钩子回调：按远控会话生命周期按需安装与卸载，避免托盘长期闲置被系统超时摘除；
+    // 读锁零竞争地投递按键，彻底杜绝鼠标移动期间 try_lock 失败丢键。
     let hook_input_slot = engine.input_tx.clone();
     let hook_send_input: Arc<dyn Fn(InputEvent) + Send + Sync> = Arc::new(move |ev| {
-        if let Ok(guard) = hook_input_slot.try_lock() {
+        if let Ok(guard) = hook_input_slot.try_read() {
             if let Some(tx) = guard.as_ref() {
                 let _ = tx.try_send(ev);
             }
@@ -1966,7 +2144,6 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         };
         (hook_wake)(wake);
     });
-    let kbd_hook = WinKeyboardHook::start(0, hook_send_input, hook_local_action);
 
     let initial_snap = engine.snapshot();
     let tray_wake = wake_fn.clone();
@@ -2030,7 +2207,11 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         engine,
         rt,
         tray_handle,
-        kbd_hook,
+        hook_send_input,
+        hook_local_action,
+        kbd_hook: None,
+        last_seen_hook_callbacks: 0,
+        last_hook_reinstall: None,
         should_exit: false,
     };
 
@@ -2119,6 +2300,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                     sess.toggle_fullscreen();
                     app.engine.send_input(InputEvent::ReleaseAll);
                 }
+                app.sync_focused_session_hook();
             }
             Event::UserEvent(GuiWake::CycleScaleMode) => {
                 if let Some(sess) = app.focused_window() {
@@ -2145,6 +2327,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                     );
                     sess.window.request_redraw();
                 }
+                app.sync_focused_session_hook();
             }
             Event::UserEvent(GuiWake::ToggleHotkeyCapture) => {
                 if let Some(sess) = app.focused_window() {
@@ -2152,6 +2335,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                     sess.window.request_redraw();
                     app.engine.send_input(InputEvent::ReleaseAll);
                 }
+                app.sync_focused_session_hook();
             }
             Event::UserEvent(GuiWake::TogglePanMode) => {
                 if let Some(sess) = app.focused_window() {
@@ -2165,6 +2349,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                         app.engine.send_input(InputEvent::ReleaseAll);
                     }
                 }
+                app.sync_focused_session_hook();
             }
             Event::WindowEvent { window_id, event } => {
                 if window_id == app.hub_window.id() {

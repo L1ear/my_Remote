@@ -35,6 +35,10 @@ const MOD_RALT: u8 = 1 << 3;
 #[cfg_attr(not(windows), allow(dead_code))]
 const VK_CANCEL_CODE: u32 = 0x03; // Ctrl+Pause (Break) 在 Windows WH_KEYBOARD_LL 中触发的 VK
 #[cfg_attr(not(windows), allow(dead_code))]
+const VK_CONTROL_CODE: u32 = 0x11;
+#[cfg_attr(not(windows), allow(dead_code))]
+const VK_MENU_CODE: u32 = 0x12;
+#[cfg_attr(not(windows), allow(dead_code))]
 const VK_PAUSE_CODE: u32 = 0x13;
 #[cfg_attr(not(windows), allow(dead_code))]
 const VK_DELETE_CODE: u32 = 0x2E;
@@ -130,9 +134,9 @@ impl HookKeyTracker {
 
     fn update_modifier(&self, vk: u32, pressed: bool) -> u8 {
         let bit = match vk {
-            VK_LCONTROL_CODE => MOD_LCTRL,
+            VK_LCONTROL_CODE | VK_CONTROL_CODE => MOD_LCTRL,
             VK_RCONTROL_CODE => MOD_RCTRL,
-            VK_LMENU_CODE => MOD_LALT,
+            VK_LMENU_CODE | VK_MENU_CODE => MOD_LALT,
             VK_RMENU_CODE => MOD_RALT,
             _ => return self.mod_mask.load(Ordering::Relaxed),
         };
@@ -225,12 +229,14 @@ mod imp {
     use super::{HookDecision, HookKeyTracker, HookLocalAction};
     use crate::keyboard::win_vk_to_logical;
     use my_remote_proto::InputEvent;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, OnceLock, RwLock};
     use std::thread::JoinHandle;
     use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, PeekMessageW,
@@ -247,6 +253,7 @@ mod imp {
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static CAN_PAN: AtomicBool = AtomicBool::new(false);
     static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+    static CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
     static TRACKER: HookKeyTracker = HookKeyTracker::new();
     static DISPATCH: OnceLock<RwLock<Option<Arc<HookDispatch>>>> = OnceLock::new();
 
@@ -262,6 +269,7 @@ mod imp {
         if n_code < 0 {
             return CallNextHookEx(None, n_code, w_param, l_param);
         }
+        CALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
 
         let kb = *(l_param.0 as *const KBDLLHOOKSTRUCT);
 
@@ -276,10 +284,10 @@ mod imp {
             _ => return CallNextHookEx(None, n_code, w_param, l_param),
         };
 
-        let target = TARGET_HWND.load(Ordering::Relaxed);
+        let target = TARGET_HWND.load(Ordering::Acquire);
         let fg = GetForegroundWindow().0 as isize;
-        let is_active = ACTIVE.load(Ordering::Relaxed) && target != 0 && fg == target;
-        let can_pan = CAN_PAN.load(Ordering::Relaxed);
+        let is_active = ACTIVE.load(Ordering::Acquire) && target != 0 && fg == target;
+        let can_pan = CAN_PAN.load(Ordering::Acquire);
 
         let extended = (kb.flags.0 & LLKHF_EXTENDED.0) != 0;
         let mapped = win_vk_to_logical(kb.vkCode, kb.scanCode, extended);
@@ -343,9 +351,10 @@ mod imp {
             send_input: Arc<dyn Fn(InputEvent) + Send + Sync>,
             on_local_action: Arc<dyn Fn(HookLocalAction) + Send + Sync>,
         ) -> Option<Self> {
-            TARGET_HWND.store(target_hwnd, Ordering::Relaxed);
-            ACTIVE.store(false, Ordering::Relaxed);
-            CAN_PAN.store(false, Ordering::Relaxed);
+            TARGET_HWND.store(target_hwnd, Ordering::Release);
+            ACTIVE.store(false, Ordering::Release);
+            CAN_PAN.store(false, Ordering::Release);
+            CALLBACK_COUNT.store(0, Ordering::Relaxed);
             TRACKER.reset();
             if let Ok(mut guard) = dispatch_slot().write() {
                 *guard = Some(Arc::new(HookDispatch {
@@ -358,6 +367,8 @@ mod imp {
             let join = std::thread::Builder::new()
                 .name("my-remote-kbd-hook".to_string())
                 .spawn(move || unsafe {
+                    // 提高低级钩子消息泵线程优先级，避免渲染/解码瞬时高负载导致超过 Windows LowLevelHooksTimeout 被静默卸载
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                     let tid = GetCurrentThreadId();
                     let mut msg = MSG::default();
                     // 强制先创建线程消息队列，防止极端快速 Drop 时 PostThreadMessageW(WM_QUIT) 失败导致 join 死锁
@@ -365,6 +376,7 @@ mod imp {
 
                     let hmod = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
                     let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hmod, 0)
+                        .or_else(|_| SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0))
                     {
                         Ok(h) => h,
                         Err(e) => {
@@ -400,34 +412,38 @@ mod imp {
         }
 
         pub fn set_target_hwnd(&self, target_hwnd: isize) {
-            let prev = TARGET_HWND.swap(target_hwnd, Ordering::Relaxed);
+            let prev = TARGET_HWND.swap(target_hwnd, Ordering::AcqRel);
             if prev != target_hwnd {
                 if target_hwnd == 0 {
-                    ACTIVE.store(false, Ordering::Relaxed);
-                    CAN_PAN.store(false, Ordering::Relaxed);
+                    ACTIVE.store(false, Ordering::Release);
+                    CAN_PAN.store(false, Ordering::Release);
                 }
                 TRACKER.reset();
             }
         }
 
         pub fn set_active(&self, active: bool) {
-            let prev = ACTIVE.swap(active, Ordering::Relaxed);
+            let prev = ACTIVE.swap(active, Ordering::AcqRel);
             if prev && !active {
                 TRACKER.reset();
             }
         }
 
         pub fn set_can_pan(&self, can_pan: bool) {
-            CAN_PAN.store(can_pan, Ordering::Relaxed);
+            CAN_PAN.store(can_pan, Ordering::Release);
+        }
+
+        pub fn callback_count(&self) -> u64 {
+            CALLBACK_COUNT.load(Ordering::Relaxed)
         }
     }
 
     impl Drop for WinKeyboardHook {
         fn drop(&mut self) {
-            ACTIVE.store(false, Ordering::Relaxed);
-            CAN_PAN.store(false, Ordering::Relaxed);
+            ACTIVE.store(false, Ordering::Release);
+            CAN_PAN.store(false, Ordering::Release);
             TRACKER.reset();
-            TARGET_HWND.store(0, Ordering::Relaxed);
+            TARGET_HWND.store(0, Ordering::Release);
             if let Ok(mut guard) = dispatch_slot().write() {
                 *guard = None;
             }
@@ -463,6 +479,10 @@ mod imp {
         pub fn set_active(&self, _active: bool) {}
 
         pub fn set_can_pan(&self, _can_pan: bool) {}
+
+        pub fn callback_count(&self) -> u64 {
+            0
+        }
     }
 }
 
@@ -610,5 +630,72 @@ mod tests {
             tracker.decide_event(0xAF, false, true, false, false, false, false),
             HookDecision::PassThrough
         );
+    }
+
+    #[test]
+    fn alt_tab_and_ctrl_t_are_forwarded_with_paired_releases() {
+        let tracker = HookKeyTracker::new();
+        // Alt+Tab（含重复按下 Tab 切窗）必须全部成对拦截并转发远端
+        assert_eq!(
+            tracker.decide_event(VK_LMENU_CODE, true, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(0x09, true, true, false, false, true, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(0x09, false, true, false, false, true, true),
+            HookDecision::ForwardToRemote { pressed: false }
+        );
+        assert_eq!(
+            tracker.decide_event(VK_LMENU_CODE, false, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: false }
+        );
+
+        // Ctrl+T 必须成对拦截并转发远端
+        assert_eq!(
+            tracker.decide_event(VK_LCONTROL_CODE, true, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(0x54, true, true, false, true, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(0x54, false, true, false, true, false, true),
+            HookDecision::ForwardToRemote { pressed: false }
+        );
+        assert_eq!(
+            tracker.decide_event(VK_LCONTROL_CODE, false, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: false }
+        );
+
+        // 通用 VK_CONTROL / VK_MENU 也能正确追踪修饰键并触发本地逃生热键 Ctrl+Alt+F11
+        assert_eq!(
+            tracker.decide_event(VK_CONTROL_CODE, true, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(VK_MENU_CODE, true, true, false, false, false, true),
+            HookDecision::ForwardToRemote { pressed: true }
+        );
+        assert_eq!(
+            tracker.decide_event(VK_F11_CODE, true, true, false, false, false, true),
+            HookDecision::LocalAction(HookLocalAction::ToggleFullscreen)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win_keyboard_hook_starts_updates_and_drops_cleanly() {
+        use std::sync::Arc;
+        let hook = WinKeyboardHook::start(0, Arc::new(|_| {}), Arc::new(|_| {}))
+            .expect("Windows WH_KEYBOARD_LL hook should install cleanly");
+        hook.set_target_hwnd(0);
+        hook.set_can_pan(false);
+        hook.set_active(false);
+        let _ = hook.callback_count();
+        drop(hook);
     }
 }

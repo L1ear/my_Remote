@@ -89,7 +89,7 @@ fn dummy_engine(snap: EngineUiSnapshot) -> EngineHandle {
         cmd_tx,
         state: Arc::new(Mutex::new(snap)),
         frames: Arc::new(Mutex::new(FrameBufferState::default())),
-        input_tx: Arc::new(Mutex::new(None)),
+        input_tx: Arc::new(std::sync::RwLock::new(None)),
         clipboard_sync: Arc::new(Mutex::new(None)),
     }
 }
@@ -479,6 +479,51 @@ fn session_hud_focus_keeps_system_shortcut_capture_enabled() {
     session.pan_mode = false;
     session.focused = false;
     assert!(!session.captures_system_hotkeys(false));
+}
+
+#[test]
+fn input_tx_rwlock_allows_concurrent_hook_and_gui_reads() {
+    let snap = mock_populated_snapshot();
+    let engine = dummy_engine(snap);
+    let (tx, mut rx) = mpsc::channel::<my_remote_proto::InputEvent>(8);
+    *engine.input_tx.write().unwrap() = Some(tx);
+
+    // 模拟 GUI 线程持有读锁发鼠标移动时，低级键盘钩子线程仍可无阻塞获取读锁并发送 Ctrl+T
+    let gui_read = engine.input_tx.read().unwrap();
+    let hook_read = engine
+        .input_tx
+        .try_read()
+        .expect("hook try_read must not contend with GUI read lock");
+    let hook_tx = hook_read.as_ref().unwrap();
+    hook_tx
+        .try_send(my_remote_proto::InputEvent::Key {
+            key: my_remote_proto::LogicalKey::ControlLeft,
+            pressed: true,
+        })
+        .unwrap();
+    hook_tx
+        .try_send(my_remote_proto::InputEvent::Key {
+            key: my_remote_proto::LogicalKey::Char('t'),
+            pressed: true,
+        })
+        .unwrap();
+    drop(hook_read);
+    drop(gui_read);
+
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        my_remote_proto::InputEvent::Key {
+            key: my_remote_proto::LogicalKey::ControlLeft,
+            pressed: true,
+        }
+    );
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        my_remote_proto::InputEvent::Key {
+            key: my_remote_proto::LogicalKey::Char('t'),
+            pressed: true,
+        }
+    );
 }
 
 #[test]

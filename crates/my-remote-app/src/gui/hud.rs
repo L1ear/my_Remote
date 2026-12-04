@@ -363,19 +363,14 @@ pub fn render_remote_hud(
                         );
                     }
 
-                    // 6.5 全局快捷键透传开关（紧凑图标态，零噪音保留完整功能）
+                    // 6.5 全局快捷键透传开关（清晰区分开启/暂停态，避免误触关停后不知情）
                     if !info.view_only {
-                        let r_hk = hud_chip_btn(
-                            ui,
-                            Icon::ShieldCheck,
-                            None,
-                            false,
-                            if ui_state.capture_hotkeys {
-                                None
-                            } else {
-                                Some(TEXT_3())
-                            },
-                        );
+                        let (hk_lbl, hk_bg, hk_col) = if ui_state.capture_hotkeys {
+                            ("热键", true, Some(ACCENT_TEXT()))
+                        } else {
+                            ("热键关", false, Some(AMBER()))
+                        };
+                        let r_hk = hud_chip_btn(ui, Icon::Keyboard, Some(hk_lbl), hk_bg, hk_col);
                         if r_hk.clicked() {
                             ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
                             engine.send_input(InputEvent::ReleaseAll);

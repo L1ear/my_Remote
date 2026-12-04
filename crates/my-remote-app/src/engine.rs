@@ -22,7 +22,7 @@ use my_remote_net::run_network_doctor;
 use my_remote_proto::*;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -321,7 +321,7 @@ pub struct EngineHandle {
     pub cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     pub state: Arc<Mutex<EngineUiSnapshot>>,
     pub frames: Arc<Mutex<FrameBufferState>>,
-    pub input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    pub input_tx: Arc<RwLock<Option<mpsc::Sender<InputEvent>>>>,
     pub clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
 }
 
@@ -335,9 +335,10 @@ impl EngineHandle {
     }
 
     pub fn send_input(&self, ev: InputEvent) {
-        let guard = self.input_tx.lock().unwrap();
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.try_send(ev);
+        if let Ok(guard) = self.input_tx.read() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.try_send(ev);
+            }
         }
     }
 
@@ -427,7 +428,7 @@ pub fn spawn_engine(
     let config = AppConfig::load();
     let state = Arc::new(Mutex::new(EngineUiSnapshot::new(config.clone())));
     let frames = Arc::new(Mutex::new(FrameBufferState::default()));
-    let input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>> = Arc::new(Mutex::new(None));
+    let input_tx: Arc<RwLock<Option<mpsc::Sender<InputEvent>>>> = Arc::new(RwLock::new(None));
     let clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>> =
         Arc::new(Mutex::new(None));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -476,7 +477,7 @@ struct EngineRuntime {
     config: AppConfig,
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
-    input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    input_tx: Arc<RwLock<Option<mpsc::Sender<InputEvent>>>>,
     clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     running_host: Option<RunningHost>,
@@ -1209,7 +1210,7 @@ impl EngineRuntime {
             .await;
 
             // 清理输入与剪贴板同步句柄（先移出锁再 Drop，避免在持锁期间 join 后台线程）
-            *input_slot.lock().unwrap() = None;
+            *input_slot.write().unwrap() = None;
             let old_clip = clipboard_slot.lock().unwrap().take();
             drop(old_clip);
 
@@ -1257,7 +1258,7 @@ impl EngineRuntime {
                 let _ = sess.task.await;
             }
         }
-        *self.input_tx.lock().unwrap() = None;
+        *self.input_tx.write().unwrap() = None;
         let old_clip = self.clipboard_sync.lock().unwrap().take();
         drop(old_clip);
         {
@@ -1417,7 +1418,7 @@ async fn run_viewer_session_task(
     display_rx: mpsc::UnboundedReceiver<(u32, Option<u64>)>,
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
-    input_slot: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    input_slot: Arc<RwLock<Option<mpsc::Sender<InputEvent>>>>,
     clipboard_slot: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     peer_modes: Arc<Mutex<HashMap<String, LinkMode>>>,
@@ -1589,7 +1590,7 @@ async fn run_viewer_session_task(
     }
 
     let (in_tx, mut in_rx) = mpsc::channel::<InputEvent>(512);
-    *input_slot.lock().unwrap() = Some(in_tx);
+    *input_slot.write().unwrap() = Some(in_tx);
 
     // 双向全能剪贴板同步（Stream 0 文本 + Stream 3 低优先级图片/文件分块流 + HUD 实时进度回调）
     let clip_prog_state = state.clone();
@@ -2401,7 +2402,7 @@ async fn engine_loop(
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
-    input_tx: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
+    input_tx: Arc<RwLock<Option<mpsc::Sender<InputEvent>>>>,
     clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
 ) {
@@ -3125,7 +3126,7 @@ mod tests {
             state: Arc::new(Mutex::new(EngineUiSnapshot::new(cfg.clone()))),
             config: cfg,
             frames: Arc::new(Mutex::new(FrameBufferState::default())),
-            input_tx: Arc::new(Mutex::new(None)),
+            input_tx: Arc::new(RwLock::new(None)),
             clipboard_sync: Arc::new(Mutex::new(None)),
             wake: Arc::new(|_| {}),
             running_host: None,
