@@ -8,6 +8,7 @@
 //! - 分辨率与缩放综合浮层（远端热切分辨率 + 系统 DPI + 本地自由倍率）
 //! - 100% 键鼠事件隔离，绝不向远端桌面穿透
 
+use super::display_tabs::TAB_HEIGHT;
 use super::icons::{self, Icon};
 use super::state::UiLocalState;
 use super::theme::*;
@@ -466,6 +467,23 @@ pub fn render_remote_hud(
                     }
                 }
             });
+
+            if let Some(tabs) = ui_state
+                .display_tabs
+                .as_ref()
+                .filter(|tabs| is_fullscreen && tabs.visible(info))
+            {
+                let width = tabs.strip_width(info, screen.width().min(390.0) - 24.0);
+                let (rect, _) = prep
+                    .content_ui
+                    .allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::hover());
+                tabs.render(
+                    &mut prep.content_ui,
+                    rect,
+                    info,
+                    &mut ui_state.display_tab_action,
+                );
+            }
 
             hud_rect = prep.end(ui).rect;
 
@@ -1280,10 +1298,8 @@ fn render_display_popover(
             prep.content_ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
 
-                let display_state = info
-                    .display_state
-                    .as_ref()
-                    .filter(|_| ui_state.remote_monitor_id.is_none() && !info.assisted);
+                let show_remote_settings = ui_state.remote_monitor_id.is_none() && !info.assisted;
+                let display_state = info.display_state.as_ref().filter(|_| show_remote_settings);
                 let cur_res_badge = if let Some(ds) = display_state {
                     format!(
                         "{}×{} · {}Hz",
@@ -1349,31 +1365,9 @@ fn render_display_popover(
                             }
                         }
                     });
-                    widgets::divider(ui, 1.0);
-                }
-
-                if !info.monitors.is_empty() && !info.assisted {
-                    widgets::text(ui, "远端屏幕", bold(12.0), TEXT());
-                    ui.horizontal_wrapped(|ui| {
-                        for monitor in &info.monitors {
-                            let id = monitor.id;
-                            let open = info.display_frames.contains_key(&id);
-                            let label = if open {
-                                format!("关闭屏幕 {id}")
-                            } else {
-                                format!("打开屏幕 {id}")
-                            };
-                            let response = compact_pill_btn(ui, &label, open, ACCENT_TEXT())
-                                .on_hover_text(format!("{}×{}", monitor.width, monitor.height));
-                            if response.clicked() {
-                                engine.send(EngineCommand::SetRemoteDisplayOpen {
-                                    display_id: id,
-                                    open: !open,
-                                });
-                            }
-                        }
-                    });
-                    widgets::divider(ui, 1.0);
+                    if show_remote_settings {
+                        widgets::divider(ui, 1.0);
+                    }
                 }
 
                 if let Some(ds) = display_state {
@@ -1523,7 +1517,7 @@ fn render_display_popover(
                                 widgets::para(ui, notice, font(11.0), AMBER());
                             });
                     }
-                } else if ui_state.remote_monitor_id.is_none() && !info.assisted {
+                } else if show_remote_settings {
                     Frame::none()
                         .fill(INSET())
                         .stroke(Stroke::new(1.0_f32, BORDER()))

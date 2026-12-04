@@ -22,12 +22,12 @@ use my_remote_net::run_network_doctor;
 use my_remote_proto::*;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 /// 发送给 winit 主事件循环的轻量唤醒事件
 #[derive(Debug, Clone, Copy)]
@@ -140,6 +140,12 @@ pub struct PeerCardModel {
 }
 
 #[derive(Debug, Clone)]
+pub struct RemoteDisplayStream {
+    pub request_id: u64,
+    pub frames: Result<Arc<Mutex<FrameBufferState>>, String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ConnectedSessionInfo {
     pub host_name: String,
     pub host_ip: String,
@@ -158,7 +164,7 @@ pub struct ConnectedSessionInfo {
     /// 远端会话隐私屏保与断开自动锁屏实时状态（由被控端控制流推送）
     pub privacy_state: Option<RemotePrivacyState>,
     pub monitors: Vec<RemoteMonitor>,
-    pub display_frames: HashMap<u32, Arc<Mutex<FrameBufferState>>>,
+    pub display_streams: HashMap<u32, RemoteDisplayStream>,
     /// Present when the peer negotiated per-display stream quality controls.
     pub stream_qualities: Option<HashMap<u32, StreamQuality>>,
     /// 远端实时鼠标光标形态（标准矢量光标 / 自定义 RGBA 位图 / 隐藏）
@@ -266,7 +272,7 @@ pub enum EngineCommand {
     },
     SetRemoteDisplayOpen {
         display_id: u32,
-        open: bool,
+        request_id: Option<u64>,
     },
     /// 实时切换远端主机显示器分辨率 / 系统 DPI 缩放 / 断连自动恢复 / 线框拖窗开关
     SetRemoteDisplayConfig {
@@ -407,7 +413,7 @@ struct RunningHost {
 struct ActiveSessionTask {
     cancel_tx: watch::Sender<bool>,
     ctrl_tx: mpsc::Sender<ControlMsg>,
-    display_tx: mpsc::Sender<(u32, bool)>,
+    display_tx: mpsc::UnboundedSender<(u32, Option<u64>)>,
     task: JoinHandle<()>,
 }
 
@@ -1120,7 +1126,7 @@ impl EngineRuntime {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let cancel_for_relay = cancel_tx.clone();
         let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::channel::<ControlMsg>(32);
-        let (display_tx, display_rx) = mpsc::channel(32);
+        let (display_tx, display_rx) = mpsc::unbounded_channel();
         let state = self.state.clone();
         let frames = self.frames.clone();
         let input_slot = self.input_tx.clone();
@@ -1405,7 +1411,7 @@ async fn run_viewer_session_task(
     mut cancel_rx: watch::Receiver<bool>,
     ctrl_cmd_tx: mpsc::Sender<ControlMsg>,
     mut ctrl_cmd_rx: mpsc::Receiver<ControlMsg>,
-    display_rx: mpsc::Receiver<(u32, bool)>,
+    display_rx: mpsc::UnboundedReceiver<(u32, Option<u64>)>,
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
     input_slot: Arc<Mutex<Option<mpsc::Sender<InputEvent>>>>,
@@ -1686,7 +1692,7 @@ async fn run_viewer_session_task(
             display_state: None,
             privacy_state: None,
             monitors: Vec::new(),
-            display_frames: HashMap::new(),
+            display_streams: HashMap::new(),
             stream_qualities: (hello.protocol_version == DESKTOP_PROTOCOL_VERSION)
                 .then(HashMap::new),
             remote_cursor: ResolvedCursor::default(),
@@ -1898,9 +1904,9 @@ async fn run_viewer_session_task(
     let vid_wake = wake.clone();
     let vid_ctrl = ctrl_cmd_tx.clone();
     let mut video_task = tokio::spawn(async move {
-        let stream = vid_conn.accept_uni().await?;
+        let mut stream = vid_conn.accept_uni().await?;
         receive_video(
-            stream,
+            &mut stream,
             vid_frames,
             desktop,
             vid_wake,
@@ -1947,7 +1953,11 @@ async fn run_viewer_session_task(
                     info.fps = fps;
                     info.mbps = mbps;
                     info.link_mode = mode;
-                    for frames in info.display_frames.values() {
+                    for frames in info
+                        .display_streams
+                        .values()
+                        .filter_map(|s| s.frames.as_ref().ok())
+                    {
                         let mut frames = frames.lock().unwrap();
                         frames.fps = std::mem::take(&mut frames.period_frames) as f64 / secs;
                         frames.mbps = std::mem::take(&mut frames.period_bytes) as f64 * 8.0
@@ -2024,59 +2034,86 @@ async fn exchange_desktop_hello(
     Ok((tx, rx, welcome))
 }
 
+struct DisplayWorker {
+    task_id: tokio::task::Id,
+    request_id: u64,
+    closing: CancellationToken,
+    reopen: Option<u64>,
+}
+
 async fn drive_display_windows(
     conn: QuicConnection,
-    mut requests: mpsc::Receiver<(u32, bool)>,
+    mut requests: mpsc::UnboundedReceiver<(u32, Option<u64>)>,
     state: Arc<Mutex<EngineUiSnapshot>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
 ) {
     let mut streams = JoinSet::new();
-    let mut active: HashMap<u32, (tokio::task::AbortHandle, Arc<AtomicBool>)> = HashMap::new();
+    let mut active: HashMap<u32, DisplayWorker> = HashMap::new();
+    let start = |streams: &mut JoinSet<_>, id, request_id| {
+        let (conn, state, wake) = (conn.clone(), state.clone(), wake.clone());
+        let closing = CancellationToken::new();
+        let worker_closing = closing.clone();
+        let task = streams.spawn(async move {
+            let result = receive_display(conn, id, request_id, state, wake, worker_closing).await;
+            (id, result)
+        });
+        DisplayWorker {
+            task_id: task.id(),
+            request_id,
+            closing,
+            reopen: None,
+        }
+    };
     loop {
         tokio::select! {
             request = requests.recv() => match request {
-                Some((id, true)) => {
+                Some((id, request_id)) => {
                     let supported = matches!(&state.lock().unwrap().session_status,
                         SessionStatus::Connected(info) if info.monitors.iter().any(|m| m.id == id));
-                    if supported && !active.contains_key(&id) {
-                        let (conn, state, wake) = (conn.clone(), state.clone(), wake.clone());
-                        let closing = Arc::new(AtomicBool::new(false));
-                        let worker_closing = closing.clone();
-                        let worker = streams.spawn(async move {
-                            (id, receive_display(conn, id, state, wake, worker_closing).await)
-                        });
-                        active.insert(id, (worker, closing));
+                    if !supported {
+                        continue;
                     }
-                }
-                Some((id, false)) => {
-                    if let Some((worker, closing)) = active.remove(&id) {
-                        closing.store(true, Ordering::Release);
-                        worker.abort();
+                    if let Some(worker) = active.get_mut(&id) {
+                        worker.closing.cancel();
+                        worker.reopen = request_id;
                     }
-                    finish_display_window(id, &state, None);
+                    if let SessionStatus::Connected(info) = &mut state.lock().unwrap().session_status {
+                        info.display_streams.remove(&id);
+                    }
+                    if let Some(request_id) = request_id.filter(|_| !active.contains_key(&id)) {
+                        active.insert(id, start(&mut streams, id, request_id));
+                    }
                     (wake)(GuiWake::StateChanged);
                 }
                 None => break,
             },
-            Some(result) = streams.join_next_with_id(), if !streams.is_empty() => {
-                if let Ok((task_id, (id, result))) = result {
-                    if active.get(&id).is_some_and(|(worker, _)| worker.id() == task_id) {
-                        active.remove(&id);
-                        finish_display_window(id, &state, result.err());
-                        (wake)(GuiWake::StateChanged);
+            Some(result) = streams.join_next(), if !streams.is_empty() => {
+                let (id, error) = match result {
+                    Ok((id, result)) => (id, result.err().map(|err| format!("{err:#}"))),
+                    Err(error) => {
+                        let Some((&id, _)) = active.iter().find(|(_, worker)| worker.task_id == error.id()) else {
+                            continue;
+                        };
+                        (id, Some(error.to_string()))
                     }
+                };
+                let worker = active.remove(&id).expect("display worker was registered");
+                if let Some(next) = worker.reopen {
+                    active.insert(id, start(&mut streams, id, next));
+                } else if !worker.closing.is_cancelled() {
+                    let error = error.unwrap_or_else(|| "副屏连接已结束".into());
+                    let mut snapshot = state.lock().unwrap();
+                    if let SessionStatus::Connected(info) = &mut snapshot.session_status {
+                        info.display_streams.insert(id, RemoteDisplayStream {
+                            request_id: worker.request_id,
+                            frames: Err(error.clone()),
+                        });
+                        snapshot.toast = Some((format!("屏幕 {id}：{error}"), true));
+                    }
+                    drop(snapshot);
+                    (wake)(GuiWake::StateChanged);
                 }
             }
-        }
-    }
-}
-
-fn finish_display_window(id: u32, state: &Mutex<EngineUiSnapshot>, error: Option<anyhow::Error>) {
-    let mut snapshot = state.lock().unwrap();
-    if let SessionStatus::Connected(info) = &mut snapshot.session_status {
-        info.display_frames.remove(&id);
-        if let Some(error) = error {
-            snapshot.toast = Some((format!("屏幕 {id}：{error:#}"), true));
         }
     }
 }
@@ -2084,43 +2121,67 @@ fn finish_display_window(id: u32, state: &Mutex<EngineUiSnapshot>, error: Option
 async fn receive_display(
     conn: QuicConnection,
     id: u32,
+    request_id: u64,
     state: Arc<Mutex<EngineUiSnapshot>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
-    closing: Arc<AtomicBool>,
+    closing: CancellationToken,
 ) -> Result<()> {
-    let (mut request, mut stream) = conn.open_bi().await?;
-    write_framed_msg(&mut request, &id).await?;
-    let reply: std::result::Result<(u32, u32), String> = timeout(
-        Duration::from_secs(8),
-        read_framed_msg_limited(&mut stream, 4096),
-    )
-    .await??;
-    let size = reply.map_err(anyhow::Error::msg)?;
-    anyhow::ensure!(crate::desktop_size_supported(size), "无效的副屏尺寸");
-    let frames = Arc::new(Mutex::new(FrameBufferState {
-        desktop_size: size,
-        generation: 1,
-        ..Default::default()
-    }));
-    {
-        let mut snapshot = state.lock().unwrap();
-        if closing.load(Ordering::Acquire) {
-            return Ok(());
+    let (mut request, mut stream) = tokio::select! {
+        _ = closing.cancelled() => return Ok(()),
+        stream = conn.open_bi() => stream?,
+    };
+    let receive = async {
+        write_framed_msg(&mut request, &id).await?;
+        let reply: Result<(u32, u32), String> = timeout(
+            Duration::from_secs(8),
+            read_framed_msg_limited(&mut stream, 4096),
+        )
+        .await??;
+        let size = reply.map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(crate::desktop_size_supported(size), "无效的副屏尺寸");
+        let frames = Arc::new(Mutex::new(FrameBufferState {
+            desktop_size: size,
+            generation: 1,
+            ..Default::default()
+        }));
+        {
+            let mut snapshot = state.lock().unwrap();
+            let SessionStatus::Connected(info) = &mut snapshot.session_status else {
+                return Ok(());
+            };
+            if closing.is_cancelled() {
+                return Ok(());
+            }
+            info.display_streams.insert(
+                id,
+                RemoteDisplayStream {
+                    request_id,
+                    frames: Ok(frames.clone()),
+                },
+            );
         }
-        let SessionStatus::Connected(info) = &mut snapshot.session_status else {
-            return Ok(());
-        };
-        info.display_frames.insert(id, frames.clone());
+        (wake)(GuiWake::StateChanged);
+        receive_video(&mut stream, frames, size, wake, Some(id), None).await
+    };
+    tokio::select! {
+        biased;
+        _ = closing.cancelled() => {
+            // A new stream for this display must wait for the host to release its input area.
+            let _ = request.finish();
+            let _ = timeout(Duration::from_secs(2), async {
+                while stream.read_chunk(64 * 1024, true).await?.is_some() {}
+                Ok::<(), anyhow::Error>(())
+            }).await;
+            Ok(())
+        },
+        result = receive => result,
     }
-    (wake)(GuiWake::StateChanged);
-    receive_video(stream, frames, size, wake, Some(id), None).await?;
-    anyhow::bail!("副屏连接已结束，可重新打开")
 }
 
 type PrimaryVideoState = (Arc<Mutex<EngineUiSnapshot>>, mpsc::Sender<ControlMsg>);
 
 async fn receive_video(
-    mut stream: RecvStream,
+    stream: &mut RecvStream,
     frames: Arc<Mutex<FrameBufferState>>,
     desktop: (u32, u32),
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
@@ -2302,7 +2363,7 @@ async fn receive_video(
     loop {
         let packet = tokio::select! {
             result = &mut decode_worker => return result?,
-            packet = read_framed_msg::<_, VideoFramePacket>(&mut stream) => packet,
+            packet = read_framed_msg::<_, VideoFramePacket>(&mut *stream) => packet,
         };
         let Ok(packet) = packet else {
             break;
@@ -2579,7 +2640,7 @@ async fn engine_loop(
                         let Some(qualities) = &mut info.stream_qualities else {
                             continue;
                         };
-                        if display_id != 1 && !info.display_frames.contains_key(&display_id) {
+                        if display_id != 1 && !info.display_streams.get(&display_id).is_some_and(|s| s.frames.is_ok()) {
                             continue;
                         }
                         let current = qualities.get(&display_id).copied().unwrap_or_default();
@@ -2595,9 +2656,9 @@ async fn engine_loop(
                             rt.notify(GuiWake::StateChanged);
                         }
                     }
-                    EngineCommand::SetRemoteDisplayOpen { display_id, open } => {
+                    EngineCommand::SetRemoteDisplayOpen { display_id, request_id } => {
                         if let Some(sess) = &rt.active_session {
-                            let _ = sess.display_tx.try_send((display_id, open));
+                            let _ = sess.display_tx.send((display_id, request_id));
                         }
                     }
                     EngineCommand::SetRemoteDisplayConfig {
@@ -3059,48 +3120,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn finished_or_non_connected_session_never_blocks_update() {
-        let mut rt = dummy_runtime();
-
-        // 1. 模拟历史远控任务因对端断开/拨号超时/密码提示已自然结束
-        let (cancel_tx, _cancel_rx) = watch::channel(false);
-        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
-        let finished_task = tokio::spawn(async {});
-        tokio::task::yield_now().await;
-        assert!(finished_task.is_finished());
-
-        rt.active_session = Some(ActiveSessionTask {
-            cancel_tx,
-            ctrl_tx,
-            display_tx: mpsc::channel(4).0,
-            task: finished_task,
-        });
-        assert!(!rt.has_live_connected_session());
-        assert!(rt.active_session.is_none());
-
-        // 2. 即使后台拨号任务仍在运行，只要尚未进入 Connected 状态也不应误报“正在远控”
-        let (cancel_tx2, mut cancel_rx2) = watch::channel(false);
-        let (ctrl_tx2, _ctrl_rx2) = mpsc::channel(4);
-        let pending_task = tokio::spawn(async move {
-            let _ = cancel_rx2.changed().await;
-        });
-        rt.active_session = Some(ActiveSessionTask {
-            cancel_tx: cancel_tx2,
-            ctrl_tx: ctrl_tx2,
-            display_tx: mpsc::channel(4).0,
-            task: pending_task,
-        });
-        rt.state.lock().unwrap().session_status = SessionStatus::Connecting {
-            target_name: "peer".to_string(),
-            target_ip: "10.126.126.2".to_string(),
-            assisted: false,
-            stage: "dialing".to_string(),
-        };
-        assert!(!rt.has_live_connected_session());
-
-        // 3. 真正处于 Connected 且任务存活时，正确拦截提醒先断开
-        rt.state.lock().unwrap().session_status = SessionStatus::Connected(ConnectedSessionInfo {
+    fn connected_info() -> ConnectedSessionInfo {
+        ConnectedSessionInfo {
             host_name: "peer".to_string(),
             host_ip: "10.126.126.2".to_string(),
             host_os: PlatformOs::Windows,
@@ -3116,11 +3137,129 @@ mod tests {
             display_state: None,
             privacy_state: None,
             monitors: Vec::new(),
-            display_frames: HashMap::new(),
+            display_streams: HashMap::new(),
             stream_qualities: None,
-            remote_cursor: ResolvedCursor::Standard(my_remote_proto::StandardCursor::Default),
+            remote_cursor: ResolvedCursor::Standard(StandardCursor::Default),
             clipboard_transfer: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reopening_a_display_waits_for_the_host_to_close_the_previous_stream() -> Result<()> {
+        timeout(Duration::from_secs(10), async {
+            let server =
+                my_remote_net::quic_transport::QuicHostServer::bind("127.0.0.1:0".parse()?)?;
+            let addr = server.local_addr();
+            let client = QuicViewerClient::new_pinned(server.certificate_fingerprint())?;
+            let host = tokio::spawn(async move {
+                let conn = server
+                    .accept()
+                    .await
+                    .ok_or_else(|| anyhow!("listener closed"))?
+                    .await?;
+                for visit in 0..2 {
+                    let (mut tx, mut rx) = conn.accept_bi().await?;
+                    assert_eq!(read_framed_msg::<_, u32>(&mut rx).await?, 2);
+                    write_framed_msg(&mut tx, &Ok::<_, String>((320u32, 180u32))).await?;
+                    assert!(rx.read(&mut [0u8; 1]).await?.is_none());
+                    if visit == 0 {
+                        // Emulate a host that releases the display only just before sending FIN.
+                        assert!(timeout(Duration::from_millis(75), conn.accept_bi())
+                            .await
+                            .is_err());
+                    }
+                    tx.finish()?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            let conn = client.connect(addr).await?;
+            let mut info = connected_info();
+            info.monitors.push(RemoteMonitor {
+                id: 2,
+                width: 320,
+                height: 180,
+            });
+            let state = dummy_runtime().state;
+            state.lock().unwrap().session_status = SessionStatus::Connected(info);
+            let (requests, request_rx) = mpsc::unbounded_channel();
+            let (events, mut events_rx) = mpsc::unbounded_channel();
+            let notify = Arc::new(move |event| {
+                let _ = events.send(event);
+            });
+            let driver = tokio::spawn(drive_display_windows(
+                conn,
+                request_rx,
+                state.clone(),
+                notify,
+            ));
+            for ticket in [1, 2] {
+                requests.send((2, Some(ticket)))?;
+                while events_rx.recv().await.is_some() {
+                    let snapshot = state.lock().unwrap();
+                    let SessionStatus::Connected(info) = &snapshot.session_status else {
+                        panic!("session ended while switching displays");
+                    };
+                    if let Some(stream) = info
+                        .display_streams
+                        .get(&2)
+                        .filter(|s| s.request_id == ticket)
+                    {
+                        assert!(stream.frames.is_ok());
+                        break;
+                    }
+                }
+                requests.send((2, None))?;
+            }
+            host.await??;
+            drop(requests);
+            driver.await?;
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn finished_or_non_connected_session_never_blocks_update() {
+        let mut rt = dummy_runtime();
+
+        // 1. 模拟历史远控任务因对端断开/拨号超时/密码提示已自然结束
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(4);
+        let finished_task = tokio::spawn(async {});
+        tokio::task::yield_now().await;
+        assert!(finished_task.is_finished());
+
+        rt.active_session = Some(ActiveSessionTask {
+            cancel_tx,
+            ctrl_tx,
+            display_tx: mpsc::unbounded_channel().0,
+            task: finished_task,
         });
+        assert!(!rt.has_live_connected_session());
+        assert!(rt.active_session.is_none());
+
+        // 2. 即使后台拨号任务仍在运行，只要尚未进入 Connected 状态也不应误报“正在远控”
+        let (cancel_tx2, mut cancel_rx2) = watch::channel(false);
+        let (ctrl_tx2, _ctrl_rx2) = mpsc::channel(4);
+        let pending_task = tokio::spawn(async move {
+            let _ = cancel_rx2.changed().await;
+        });
+        rt.active_session = Some(ActiveSessionTask {
+            cancel_tx: cancel_tx2,
+            ctrl_tx: ctrl_tx2,
+            display_tx: mpsc::unbounded_channel().0,
+            task: pending_task,
+        });
+        rt.state.lock().unwrap().session_status = SessionStatus::Connecting {
+            target_name: "peer".to_string(),
+            target_ip: "10.126.126.2".to_string(),
+            assisted: false,
+            stage: "dialing".to_string(),
+        };
+        assert!(!rt.has_live_connected_session());
+
+        // 3. 真正处于 Connected 且任务存活时，正确拦截提醒先断开
+        rt.state.lock().unwrap().session_status = SessionStatus::Connected(connected_info());
         assert!(rt.has_live_connected_session());
 
         rt.cancel_or_disconnect_session().await;
