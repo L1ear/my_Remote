@@ -84,7 +84,44 @@ fn configure_frameless_window(mut wb: WindowBuilder) -> WindowBuilder {
 }
 
 #[cfg(windows)]
-fn apply_win11_window_chrome(window: &Window, light: bool) {
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+#[cfg(windows)]
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+#[cfg(windows)]
+const DWMWA_BORDER_COLOR: u32 = 34;
+#[cfg(any(windows, test))]
+const DWMWCP_DONOTROUND: u32 = 1;
+#[cfg(any(windows, test))]
+const DWMWCP_ROUND: u32 = 2;
+#[cfg(any(windows, test))]
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+#[cfg(any(windows, test))]
+const WIN11_BORDER_LIGHT_COLORREF: u32 = 0x00E2_D2C7;
+#[cfg(any(windows, test))]
+const WIN11_BORDER_DARK_COLORREF: u32 = 0x003B_291F;
+
+/// 计算 Win11 DWM 标题栏暗色、圆角与边框色属性。
+///
+/// 全屏或最大化贴边显示时必须显式关闭圆角（`DWMWCP_DONOTROUND`）与边框色
+/// （`DWMWA_COLOR_NONE`），否则 Windows 11 DWM 会继续保留显式设置的 1px 亮/白边与圆角裁切。
+#[cfg(any(windows, test))]
+fn win11_window_chrome_attrs(light: bool, edge_to_edge: bool) -> (i32, u32, u32) {
+    let dark_val: i32 = if light { 0 } else { 1 };
+    if edge_to_edge {
+        (dark_val, DWMWCP_DONOTROUND, DWMWA_COLOR_NONE)
+    } else {
+        // COLORREF = 0x00BBGGRR: 深色 #1F293B -> 0x003B291F, 浅色 #C7D2E2 -> 0x00E2D2C7
+        let border_colorref = if light {
+            WIN11_BORDER_LIGHT_COLORREF
+        } else {
+            WIN11_BORDER_DARK_COLORREF
+        };
+        (dark_val, DWMWCP_ROUND, border_colorref)
+    }
+}
+
+#[cfg(windows)]
+fn apply_win11_window_chrome_with_state(window: &Window, light: bool, edge_to_edge: bool) {
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(
@@ -98,14 +135,7 @@ fn apply_win11_window_chrome(window: &Window, light: bool) {
     if hwnd == 0 {
         return;
     }
-    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWCP_ROUND: u32 = 2;
-    let dark_val: i32 = if light { 0 } else { 1 };
-    let corner_val: u32 = DWMWCP_ROUND;
-    // COLORREF = 0x00BBGGRR: 深色 #1F293B -> 0x003B291F, 浅色 #C7D2E2 -> 0x00E2D2C7
-    let border_colorref: u32 = if light { 0x00E2_D2C7 } else { 0x003B_291F };
+    let (dark_val, corner_val, border_colorref) = win11_window_chrome_attrs(light, edge_to_edge);
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -129,7 +159,12 @@ fn apply_win11_window_chrome(window: &Window, light: bool) {
 }
 
 #[cfg(not(windows))]
-fn apply_win11_window_chrome(_window: &Window, _light: bool) {}
+fn apply_win11_window_chrome_with_state(_window: &Window, _light: bool, _edge_to_edge: bool) {}
+
+fn apply_win11_window_chrome(window: &Window, light: bool) {
+    let edge_to_edge = window.fullscreen().is_some() || window.is_maximized();
+    apply_win11_window_chrome_with_state(window, light, edge_to_edge);
+}
 
 fn sync_window_theme(window: &Window, mode: ThemeMode, effective_light: bool) {
     let target = match mode {
@@ -223,9 +258,65 @@ struct ActiveSessionWindow {
     modifiers: ModifiersState,
     last_title_update: Instant,
     next_repaint: Option<Instant>,
+    #[cfg(windows)]
+    restore_maximized_on_exit: bool,
 }
 
 impl ActiveSessionWindow {
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        let currently_fullscreen = self.window.fullscreen().is_some();
+        if currently_fullscreen == fullscreen {
+            if fullscreen {
+                apply_win11_window_chrome_with_state(
+                    &self.window,
+                    self.ui_state.effective_light(),
+                    true,
+                );
+            }
+            return;
+        }
+        if fullscreen {
+            let target_monitor = self.window.current_monitor();
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowExtWindows;
+                self.restore_maximized_on_exit = self.window.is_maximized();
+                if self.restore_maximized_on_exit {
+                    // winit 0.29 在最大化状态下直接进全屏时 WM_NCCALCSIZE 仍会把客户区截断为 rcWork；
+                    // 先退出最大化再基于原显示器进入全屏，确保全屏客户区严丝合缝覆盖整块屏幕。
+                    self.window.set_maximized(false);
+                }
+                // 关闭无边框阴影，阻止 winit 0.29 的 WM_NCCALCSIZE 把全屏客户区上下偏 1px 露出顶部白线。
+                self.window.set_undecorated_shadow(false);
+            }
+            self.window
+                .set_fullscreen(Some(Fullscreen::Borderless(target_monitor)));
+            apply_win11_window_chrome_with_state(
+                &self.window,
+                self.ui_state.effective_light(),
+                true,
+            );
+        } else {
+            self.window.set_fullscreen(None);
+            #[cfg(windows)]
+            {
+                use winit::platform::windows::WindowExtWindows;
+                self.window.set_undecorated_shadow(true);
+                if std::mem::take(&mut self.restore_maximized_on_exit) {
+                    self.window.set_maximized(true);
+                }
+            }
+            apply_win11_window_chrome(&self.window, self.ui_state.effective_light());
+        }
+        self.renderer
+            .set_top_inset_px(session_top_inset_px(&self.window, true));
+        self.window.request_redraw();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let next = self.window.fullscreen().is_none();
+        self.set_fullscreen(next);
+    }
     fn desktop_size(&self) -> (u32, u32) {
         self.frames
             .as_ref()
@@ -413,6 +504,8 @@ impl ActiveSessionWindow {
             modifiers: ModifiersState::empty(),
             last_title_update: Instant::now() - Duration::from_secs(2),
             next_repaint: None,
+            #[cfg(windows)]
+            restore_maximized_on_exit: false,
         })
     }
 }
@@ -530,10 +623,8 @@ impl HybridGuiController {
     fn drop_session_windows(&mut self, notify_engine_disconnect: bool) {
         if !self.session_windows.is_empty() {
             self.release_session_focus();
-            for sess in self.session_windows.drain(..) {
-                if sess.window.fullscreen().is_some() {
-                    sess.window.set_fullscreen(None);
-                }
+            for mut sess in self.session_windows.drain(..) {
+                sess.set_fullscreen(false);
             }
         }
         if notify_engine_disconnect {
@@ -611,15 +702,15 @@ impl HybridGuiController {
                 Some((request.id, frames.clone()))
             })
             .collect();
-        self.session_windows.retain(|sess| {
+        self.session_windows.retain_mut(|sess| {
             let Some(id) = sess.detached_display_id else {
                 return true;
             };
             let keep = detached.iter().any(|(display_id, frames)| {
                 id == *display_id && sess.frames.as_ref().is_some_and(|f| Arc::ptr_eq(f, frames))
             });
-            if !keep && sess.window.fullscreen().is_some() {
-                sess.window.set_fullscreen(None);
+            if !keep {
+                sess.set_fullscreen(false);
             }
             keep
         });
@@ -812,6 +903,7 @@ impl HybridGuiController {
                     let next = !self.hub_window.is_maximized();
                     self.hub_window.set_maximized(next);
                     self.hub_maximized = self.hub_window.is_maximized();
+                    apply_win11_window_chrome(&self.hub_window, self.appearance.effective_light());
                     let snap = self.engine.snapshot();
                     self.sync_hub_state(&snap, false);
                 }
@@ -1144,7 +1236,14 @@ impl HybridGuiController {
                     }
                 }
                 WindowEvent::Resized(size) => {
+                    sess.renderer
+                        .set_top_inset_px(session_top_inset_px(&sess.window, true));
                     sess.renderer.resize(size);
+                    let now_max = sess.window.is_maximized();
+                    if now_max != sess.ui_state.window_maximized {
+                        sess.ui_state.window_maximized = now_max;
+                        apply_win11_window_chrome(&sess.window, sess.ui_state.effective_light());
+                    }
                     let snap = self.engine.snapshot();
                     if matches!(&snap.session_status, SessionStatus::Connected(_)) {
                         renderer::clamp_pan_origin(
@@ -1334,7 +1433,13 @@ impl HybridGuiController {
                             }
                             WindowCmd::Minimize => sess.window.set_minimized(true),
                             WindowCmd::ToggleMaximize => {
-                                sess.window.set_maximized(!sess.window.is_maximized());
+                                let next = !sess.window.is_maximized();
+                                sess.window.set_maximized(next);
+                                sess.ui_state.window_maximized = sess.window.is_maximized();
+                                apply_win11_window_chrome(
+                                    &sess.window,
+                                    sess.ui_state.effective_light(),
+                                );
                             }
                             WindowCmd::Close => {
                                 request_close_session = true;
@@ -1377,24 +1482,22 @@ impl HybridGuiController {
                         }
                     }
 
+                    let mut fullscreen_changed = false;
                     if sess.ui_state.request_toggle_fullscreen {
                         sess.ui_state.request_toggle_fullscreen = false;
-                        if sess.window.fullscreen().is_some() {
-                            sess.window.set_fullscreen(None);
-                        } else {
-                            sess.window
-                                .set_fullscreen(Some(Fullscreen::Borderless(None)));
-                        }
+                        sess.toggle_fullscreen();
+                        fullscreen_changed = true;
                         self.engine.send_input(InputEvent::ReleaseAll);
                     }
                     if sess.ui_state.request_exit_fullscreen {
                         sess.ui_state.request_exit_fullscreen = false;
                         if sess.window.fullscreen().is_some() {
-                            sess.window.set_fullscreen(None);
+                            sess.set_fullscreen(false);
+                            fullscreen_changed = true;
                         }
                     }
 
-                    if !request_close_session {
+                    if !request_close_session && !fullscreen_changed {
                         let ppp = full_output.pixels_per_point;
                         match sess
                             .renderer
@@ -1448,12 +1551,7 @@ impl HybridGuiController {
                             && (!sess.ui_state.capture_hotkeys || ctrl_alt)
                         {
                             if pressed && !event.repeat {
-                                if sess.window.fullscreen().is_some() {
-                                    sess.window.set_fullscreen(None);
-                                } else {
-                                    sess.window
-                                        .set_fullscreen(Some(Fullscreen::Borderless(None)));
-                                }
+                                sess.toggle_fullscreen();
                                 self.engine.send_input(InputEvent::ReleaseAll);
                             }
                             return;
@@ -1743,11 +1841,9 @@ impl HybridGuiController {
                 if self.focused_session == Some(window_id) {
                     self.release_session_focus();
                 }
-                self.session_windows.retain(|s| {
+                self.session_windows.retain_mut(|s| {
                     if s.window.id() == window_id {
-                        if s.window.fullscreen().is_some() {
-                            s.window.set_fullscreen(None);
-                        }
+                        s.set_fullscreen(false);
                         false
                     } else {
                         true
@@ -2020,13 +2116,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
             }
             Event::UserEvent(GuiWake::ToggleFullscreen) => {
                 if let Some(sess) = app.focused_window() {
-                    if sess.window.fullscreen().is_some() {
-                        sess.window.set_fullscreen(None);
-                    } else {
-                        sess.window
-                            .set_fullscreen(Some(Fullscreen::Borderless(None)));
-                    }
-                    sess.window.request_redraw();
+                    sess.toggle_fullscreen();
                     app.engine.send_input(InputEvent::ReleaseAll);
                 }
             }
@@ -2096,6 +2186,10 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             let now_max = app.hub_window.is_maximized();
                             if now_max != app.hub_maximized {
                                 app.hub_maximized = now_max;
+                                apply_win11_window_chrome(
+                                    &app.hub_window,
+                                    app.appearance.effective_light(),
+                                );
                                 let snap = app.engine.snapshot();
                                 app.sync_hub_state(&snap, false);
                             }

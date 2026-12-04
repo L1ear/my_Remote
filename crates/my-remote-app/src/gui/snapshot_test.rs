@@ -542,6 +542,26 @@ fn headless_session_hud_layout_and_mip_atlas_smoke_test() {
 }
 
 #[test]
+fn win11_chrome_disables_border_and_rounding_when_fullscreen_or_maximized() {
+    assert_eq!(
+        win11_window_chrome_attrs(false, false),
+        (1, DWMWCP_ROUND, WIN11_BORDER_DARK_COLORREF)
+    );
+    assert_eq!(
+        win11_window_chrome_attrs(true, false),
+        (0, DWMWCP_ROUND, WIN11_BORDER_LIGHT_COLORREF)
+    );
+    assert_eq!(
+        win11_window_chrome_attrs(false, true),
+        (1, DWMWCP_DONOTROUND, DWMWA_COLOR_NONE)
+    );
+    assert_eq!(
+        win11_window_chrome_attrs(true, true),
+        (0, DWMWCP_DONOTROUND, DWMWA_COLOR_NONE)
+    );
+}
+
+#[test]
 fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
     let snap = mock_populated_snapshot();
     let info = mock_multi_monitor_info();
