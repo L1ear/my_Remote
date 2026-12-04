@@ -805,7 +805,7 @@ mod imp {
     };
     use windows::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
-        TOKEN_ALL_ACCESS,
+        TokenUIAccess, TOKEN_ALL_ACCESS,
     };
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::*;
@@ -1390,6 +1390,24 @@ mod imp {
                 return Err(anyhow!("SetTokenInformation(TokenSessionId={session_id}) 失败: {e}"));
             }
 
+            // 为 Session-1 的 SYSTEM 被控助手开启 TokenUIAccess=1（LocalSystem 持有 SE_TCB_NAME 可直接授权，无需额外签名），
+            // 确保被控端 Windows 10/11 的 SendInput 可合法触发系统级 Alt+Tab 切窗器与 UIAccess 权限窗口输入。
+            let ui_access_val: u32 = 1;
+            let ui_access_ok = match SetTokenInformation(
+                dup_token,
+                TokenUIAccess,
+                (&ui_access_val as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            ) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        "SetTokenInformation(TokenUIAccess=1) 失败，远端 Alt+Tab 切窗可能受 UIPI 限制: {e}"
+                    );
+                    false
+                }
+            };
+
             let si = STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOW>() as u32,
                 lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
@@ -1420,10 +1438,11 @@ mod imp {
                 let _ = CloseHandle(pi.hThread);
             }
             tracing::info!(
-                "已在交互控制台 Session {} 拉起 SYSTEM 被控助手 (PID={}, bind={})",
+                "已在交互控制台 Session {} 拉起 SYSTEM 被控助手 (PID={}, bind={}, ui_access={})",
                 session_id,
                 pi.dwProcessId,
-                bind_addr
+                bind_addr,
+                ui_access_ok
             );
             Ok(ManagedWorker {
                 session_id,

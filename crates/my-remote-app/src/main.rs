@@ -225,20 +225,34 @@ enum Commands {
     },
 }
 
-fn init_logging(to_service_file: bool) {
+#[derive(Clone, Copy)]
+enum LogTarget {
+    Stderr,
+    ServiceFile,
+    GuiFile,
+}
+
+fn init_logging(target: LogTarget) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new(
             "info,easytier=warn,easytier::connector::udp_hole_punch::sym_to_cone=info,wgpu_core=warn,wgpu_hal=warn,naga=warn",
         )
     });
-    if to_service_file {
-        let log_path = config::AppConfig::service_log_path();
+    let file_spec = match target {
+        LogTarget::ServiceFile => Some((config::AppConfig::service_log_path(), 4 * 1024 * 1024)),
+        LogTarget::GuiFile => Some((
+            config::AppConfig::config_path().with_file_name("gui.log"),
+            2 * 1024 * 1024,
+        )),
+        LogTarget::Stderr => None,
+    };
+    if let Some((log_path, max_bytes)) = file_spec {
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        // 日志超过 4 MiB 自动轮转清空，避免长期无人值守占满磁盘
+        // 日志超过上限自动轮转清空，避免长期运行占满磁盘
         if let Ok(meta) = std::fs::metadata(&log_path) {
-            if meta.len() > 4 * 1024 * 1024 {
+            if meta.len() > max_bytes {
                 let _ = std::fs::write(&log_path, b"");
             }
         }
@@ -293,15 +307,16 @@ fn main() -> Result<()> {
     attach_parent_console_if_cli();
 
     let cli = Cli::parse();
-    let is_service_proc = matches!(
-        cli.command,
+    let log_target = match &cli.command {
         Some(
             Commands::ServiceDaemon
-                | Commands::ServiceHostWorker { .. }
-                | Commands::ApplyUpdate { .. }
-        )
-    );
-    init_logging(is_service_proc);
+            | Commands::ServiceHostWorker { .. }
+            | Commands::ApplyUpdate { .. },
+        ) => LogTarget::ServiceFile,
+        None | Some(Commands::Gui { .. }) if cfg!(windows) => LogTarget::GuiFile,
+        _ => LogTarget::Stderr,
+    };
+    init_logging(log_target);
 
     match cli.command {
         Some(Commands::ServiceDaemon) => return win_service::run_service_daemon(),

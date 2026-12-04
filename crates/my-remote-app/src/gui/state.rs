@@ -205,6 +205,11 @@ pub struct UiLocalState {
     /// 自绘标题栏：本帧请求的窗口操作、窗口是否最大化
     pub window_cmd: Option<WindowCmd>,
     pub window_maximized: bool,
+    /// Windows 低级键盘钩子实时诊断状态（用于 HUD 工具提示与故障可见化）
+    pub win_hook_installed: bool,
+    pub win_hook_intercepted: u64,
+    pub win_hook_leaked: u64,
+    pub win_hook_error: Option<String>,
 }
 
 impl UiLocalState {
@@ -251,6 +256,10 @@ impl UiLocalState {
             display_tabs: Some(super::display_tabs::DisplayTabs::default()),
             display_tab_action: None,
             window_maximized: false,
+            win_hook_installed: true,
+            win_hook_intercepted: 0,
+            win_hook_leaked: 0,
+            win_hook_error: None,
         }
     }
 

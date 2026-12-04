@@ -200,6 +200,11 @@ fn foreground_native_hwnd() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
+#[cfg(not(windows))]
+fn foreground_native_hwnd() -> isize {
+    0
+}
+
 #[cfg(windows)]
 fn is_window_foreground(window: &Window) -> bool {
     let hwnd = window_native_hwnd(window);
@@ -568,6 +573,7 @@ struct HybridGuiController {
     kbd_hook: Option<WinKeyboardHook>,
     last_seen_hook_callbacks: u64,
     last_hook_reinstall: Option<Instant>,
+    last_hook_error: Option<String>,
     should_exit: bool,
 }
 
@@ -646,15 +652,22 @@ impl HybridGuiController {
         if force_reinstall {
             self.kbd_hook = None;
         }
-        self.kbd_hook = WinKeyboardHook::start(
+        match WinKeyboardHook::start(
             0,
             self.hook_send_input.clone(),
             self.hook_local_action.clone(),
-        );
-        self.last_seen_hook_callbacks = self
-            .kbd_hook
-            .as_ref()
-            .map_or(0, |hook| hook.callback_count());
+        ) {
+            Ok(hook) => {
+                self.last_seen_hook_callbacks = hook.callback_count();
+                self.last_hook_error = None;
+                self.kbd_hook = Some(hook);
+            }
+            Err(err) => {
+                self.last_seen_hook_callbacks = 0;
+                self.last_hook_error = Some(err);
+                self.kbd_hook = None;
+            }
+        }
     }
 
     fn sync_session_focus_and_hook(
@@ -674,12 +687,26 @@ impl HybridGuiController {
             return;
         };
 
+        let hook_installed = !cfg!(windows) || self.kbd_hook.is_some();
+        let hook_intercepted = self
+            .kbd_hook
+            .as_ref()
+            .map_or(0, |hook| hook.telemetry().intercepted_count);
+        {
+            let ui = &mut self.session_windows[idx].ui_state;
+            ui.win_hook_installed = hook_installed;
+            ui.win_hook_intercepted = hook_intercepted;
+            ui.win_hook_error = self.last_hook_error.clone();
+        }
+
         let os_focused = !request_close_session
             && (is_window_foreground(&self.session_windows[idx].window)
                 || self.session_windows[idx].window.has_focus());
 
+        let mut newly_focused = false;
         if os_focused {
             if self.focused_session != Some(window_id) {
+                newly_focused = true;
                 self.focused_session = Some(window_id);
                 for (i, sess) in self.session_windows.iter_mut().enumerate() {
                     sess.ui_state.focused = i == idx;
@@ -705,6 +732,9 @@ impl HybridGuiController {
                 hook.set_target_hwnd(window_native_hwnd(&sess.window));
                 hook.set_can_pan(can_pan);
                 hook.set_active(hook_active);
+                if newly_focused && hook_active {
+                    hook.promote_to_front();
+                }
             }
         }
     }
@@ -748,6 +778,7 @@ impl HybridGuiController {
         self.kbd_hook = None;
         self.last_seen_hook_callbacks = 0;
         self.last_hook_reinstall = None;
+        self.last_hook_error = None;
         if notify_engine_disconnect {
             self.engine.send(EngineCommand::CancelOrDisconnect);
         }
@@ -1314,6 +1345,7 @@ impl HybridGuiController {
         let mut tab_action = None;
         let mut need_sync_hook = false;
         let mut need_reinstall_hook = false;
+        let mut need_promote_hook = false;
 
         if let Some(sess) = self
             .session_windows
@@ -1355,6 +1387,7 @@ impl HybridGuiController {
                         }
                         self.focused_session = Some(window_id);
                         need_sync_hook = true;
+                        need_promote_hook = true;
                         let snap = self.engine.snapshot();
                         if let SessionStatus::Connected(info) = &snap.session_status {
                             self.engine.sync_clipboard_now();
@@ -1487,6 +1520,7 @@ impl HybridGuiController {
                         .or_else(|| sess.window.primary_monitor())
                         .map(|m| (m.size().width, m.size().height));
                     let prev_scale_mode = sess.ui_state.scale_mode;
+                    let prev_capture_hotkeys = sess.ui_state.capture_hotkeys;
                     sess.ui_state.window_maximized = sess.window.is_maximized();
                     theme::apply_appearance(
                         &sess.egui_ctx,
@@ -1619,6 +1653,9 @@ impl HybridGuiController {
                         }
                     }
 
+                    if !prev_capture_hotkeys && sess.ui_state.capture_hotkeys {
+                        need_promote_hook = true;
+                    }
                     if sess.detached_display_id.is_none() && !info.assisted {
                         let scale_changed =
                             sess.ui_state.scale_mode != sess.ui_state.persisted_scale_mode;
@@ -1641,6 +1678,7 @@ impl HybridGuiController {
                         sess.ui_state.request_toggle_fullscreen = false;
                         sess.toggle_fullscreen();
                         fullscreen_changed = true;
+                        need_promote_hook = true;
                         self.engine.send_input(InputEvent::ReleaseAll);
                     }
                     if sess.ui_state.request_exit_fullscreen {
@@ -1648,6 +1686,7 @@ impl HybridGuiController {
                         if sess.window.fullscreen().is_some() {
                             sess.set_fullscreen(false);
                             fullscreen_changed = true;
+                            need_promote_hook = true;
                         }
                     }
 
@@ -1691,17 +1730,40 @@ impl HybridGuiController {
                             && is_window_foreground(&sess.window)
                             && mapped_key.is_some()
                         {
+                            sess.ui_state.win_hook_leaked =
+                                sess.ui_state.win_hook_leaked.saturating_add(1);
                             need_sync_hook = true;
+                            need_promote_hook = true;
                             let cur_cb = self
                                 .kbd_hook
                                 .as_ref()
                                 .map_or(0, |hook| hook.callback_count());
+                            let cur_intercepted = self
+                                .kbd_hook
+                                .as_ref()
+                                .map_or(0, |hook| hook.telemetry().intercepted_count);
                             if self.kbd_hook.is_none()
                                 || (self.focused_session == Some(window_id)
                                     && cur_cb == self.last_seen_hook_callbacks)
                             {
+                                tracing::warn!(
+                                    "检测到按键穿透至 winit（hook_present={}, cb={}, fg=0x{:x}, target=0x{:x}），触发钩子重建",
+                                    self.kbd_hook.is_some(),
+                                    cur_cb,
+                                    foreground_native_hwnd(),
+                                    window_native_hwnd(&sess.window),
+                                );
                                 need_reinstall_hook = true;
                             } else {
+                                if sess.ui_state.win_hook_leaked <= 3 {
+                                    tracing::warn!(
+                                        "检测到按键穿透至 winit 但钩子仍在回调（cb={}, intercepted={}, fg=0x{:x}, target=0x{:x}），原位重挂至链首",
+                                        cur_cb,
+                                        cur_intercepted,
+                                        foreground_native_hwnd(),
+                                        window_native_hwnd(&sess.window),
+                                    );
+                                }
                                 self.last_seen_hook_callbacks = cur_cb;
                             }
                         }
@@ -1713,6 +1775,9 @@ impl HybridGuiController {
                                 self.engine.send_input(InputEvent::ReleaseAll);
                                 sess.window.request_redraw();
                                 need_sync_hook = true;
+                                if sess.ui_state.capture_hotkeys {
+                                    need_promote_hook = true;
+                                }
                             }
                             break 'kbd;
                         }
@@ -1723,6 +1788,7 @@ impl HybridGuiController {
                                 sess.toggle_fullscreen();
                                 self.engine.send_input(InputEvent::ReleaseAll);
                                 need_sync_hook = true;
+                                need_promote_hook = true;
                             }
                             break 'kbd;
                         }
@@ -1900,6 +1966,10 @@ impl HybridGuiController {
                         {
                             sess.ui_state.focused = true;
                             need_sync_hook = true;
+                            if sess.ui_state.captures_system_hotkeys(info.view_only) {
+                                // 点击远控画面时原位提升钩子至链首，防止刚切回时被 PixPin 等后装钩子抢先截胡
+                                need_promote_hook = true;
+                            }
                         }
                         if sess.egui_ctx.is_pointer_over_area()
                             || sess.egui_ctx.wants_pointer_input()
@@ -2012,7 +2082,7 @@ impl HybridGuiController {
             }
         }
 
-        if !request_close_session && (need_sync_hook || need_reinstall_hook) {
+        if !request_close_session && (need_sync_hook || need_reinstall_hook || need_promote_hook) {
             if need_reinstall_hook {
                 tracing::warn!("检测到 Windows 低级键盘钩子未响应或被系统卸载，正在自动重建");
                 self.ensure_kbd_hook_started(true);
@@ -2020,6 +2090,11 @@ impl HybridGuiController {
             let snap = self.engine.snapshot();
             if let SessionStatus::Connected(info) = &snap.session_status {
                 self.sync_session_focus_and_hook(window_id, info, false);
+                if need_promote_hook && !need_reinstall_hook {
+                    if let Some(hook) = &self.kbd_hook {
+                        hook.promote_to_front();
+                    }
+                }
             }
         }
 
@@ -2222,6 +2297,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         kbd_hook: None,
         last_seen_hook_callbacks: 0,
         last_hook_reinstall: None,
+        last_hook_error: None,
         should_exit: false,
     };
 
@@ -2311,6 +2387,9 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                     app.engine.send_input(InputEvent::ReleaseAll);
                 }
                 app.sync_focused_session_hook();
+                if let Some(hook) = &app.kbd_hook {
+                    hook.promote_to_front();
+                }
             }
             Event::UserEvent(GuiWake::CycleScaleMode) => {
                 if let Some(sess) = app.focused_window() {
@@ -2340,12 +2419,19 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 app.sync_focused_session_hook();
             }
             Event::UserEvent(GuiWake::ToggleHotkeyCapture) => {
+                let mut turned_on = false;
                 if let Some(sess) = app.focused_window() {
                     sess.ui_state.capture_hotkeys = !sess.ui_state.capture_hotkeys;
+                    turned_on = sess.ui_state.capture_hotkeys;
                     sess.window.request_redraw();
                     app.engine.send_input(InputEvent::ReleaseAll);
                 }
                 app.sync_focused_session_hook();
+                if turned_on {
+                    if let Some(hook) = &app.kbd_hook {
+                        hook.promote_to_front();
+                    }
+                }
             }
             Event::UserEvent(GuiWake::TogglePanMode) => {
                 if let Some(sess) = app.focused_window() {

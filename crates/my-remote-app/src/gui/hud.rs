@@ -363,27 +363,48 @@ pub fn render_remote_hud(
                         );
                     }
 
-                    // 6.5 全局快捷键透传开关（清晰区分开启/暂停态，避免误触关停后不知情）
+                    // 6.5 全局快捷键透传开关（清晰区分开启/暂停/受限态，悬停展示钩子实时诊断）
                     if !info.view_only {
-                        let (hk_lbl, hk_bg, hk_col) = if ui_state.capture_hotkeys {
-                            ("热键", true, Some(ACCENT_TEXT()))
-                        } else {
+                        let hook_blocked = cfg!(windows)
+                            && ui_state.capture_hotkeys
+                            && !ui_state.win_hook_installed;
+                        let (hk_lbl, hk_bg, hk_col) = if !ui_state.capture_hotkeys {
                             ("热键关", false, Some(AMBER()))
+                        } else if hook_blocked {
+                            ("热键受限", true, Some(AMBER()))
+                        } else {
+                            ("热键", true, Some(ACCENT_TEXT()))
                         };
                         let r_hk = hud_chip_btn(ui, Icon::Keyboard, Some(hk_lbl), hk_bg, hk_col);
                         if r_hk.clicked() {
                             ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
                             engine.send_input(InputEvent::ReleaseAll);
                         }
-                        widgets::tip(
-                            r_hk,
-                            if ui_state.capture_hotkeys {
-                                "全局热键透传已开启：F1~F12 / Win / Alt+Tab 直达远端（点击暂停）"
-                            } else {
-                                "全局热键透传已暂停：系统热键留给本机（点击开启透传）"
-                            },
-                            Some("Ctrl+Alt+Pause"),
-                        );
+                        let hk_tip = if !ui_state.capture_hotkeys {
+                            "全局热键透传已暂停：系统热键留给本机（点击开启透传）".to_string()
+                        } else if hook_blocked {
+                            let reason = ui_state
+                                .win_hook_error
+                                .as_deref()
+                                .unwrap_or("钩子未能安装");
+                            format!(
+                                "Windows 底层键盘钩子未生效（{reason}），Alt+Tab 与本机截图热键仍由本机接管；请检查安全软件拦截或以管理员身份运行"
+                            )
+                        } else if cfg!(windows)
+                            && ui_state.win_hook_leaked > 0
+                            && ui_state.win_hook_intercepted == 0
+                        {
+                            "全局热键透传已开启，但按键被本机高权限工具或系统抢占（建议以管理员身份运行 Lucidesk，或在 PixPin 中忽略本程序）".to_string()
+                        } else if cfg!(windows) {
+                            format!(
+                                "全局热键透传已开启（底层钩子就绪，已拦截 {} 次）：F1~F12 / Win / Alt+Tab / 贴图热键直达远端（点击暂停）",
+                                ui_state.win_hook_intercepted
+                            )
+                        } else {
+                            "全局热键透传已开启：F1~F12 / Win / Alt+Tab 直达远端（点击暂停）"
+                                .to_string()
+                        };
+                        widgets::tip(r_hk, &hk_tip, Some("Ctrl+Alt+Pause"));
                     }
 
                     // 7. 三个紧凑 30×30 图标按钮（全屏 / 固定亮度 / 收起，严格匹配 `.hc.ic`）
