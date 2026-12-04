@@ -2274,6 +2274,7 @@ body.t-light .os-linux { color:#CA8A04; }
           `<div class="b-body">` +
             `<div class="b-title"><span>正在远控 ${esc(c.host_name)}</span><span class="tag-pill mono">${esc(c.host_ip)}</span><span class="mono" style="font-weight:500;font-size:12px;color:var(--text2)">${c.width}×${c.height} · ${c.rtt_ms.toFixed(1)}ms · ${Math.round(c.fps)} FPS${c.view_only ? " · 只读" : ""}</span></div>` +
           `</div>` +
+          (c.file_transfer_available ? `<button class="btn sec sm" type="button" data-banner-act="file-transfer">文件传输</button>` : "") +
           `<button class="btn sec sm" type="button" data-banner-act="focus-session">定位远控窗口</button>` +
           `<button class="btn danger sm" type="button" data-banner-act="disconnect-session">${iconSvg("power", 14)}断开</button>` +
         `</div>`

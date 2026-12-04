@@ -250,6 +250,8 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert!(!html.contains("{{BRAND_ICON_URI}}"));
     assert!(!html.contains("{{INITIAL_SCRIPT}}"));
     assert!(html.contains("window.__ANDROID_DOWNLOAD__ = {"));
+    assert!(html.contains("data-banner-act=\"file-transfer\""));
+    assert!(html.contains("c.file_transfer_available"));
     // 确保内联 JSON 中的 `</script>` 被安全转义为 `<\/script>`，绝不截断脚本块
     assert!(html.contains("<\\/script>"));
     assert!(html.contains("data:image/svg+xml;base64,"));
@@ -268,6 +270,7 @@ fn web_ipc_commands_deserialize_all_variants() {
         r#"{"cmd":"set_accent","accent":"purple"}"#,
         r#"{"cmd":"copy_text","text":"10.126.126.1"}"#,
         r#"{"cmd":"focus_session_window"}"#,
+        r#"{"cmd":"open_file_transfer"}"#,
         r#"{"cmd":"toggle_allow_incoming","enabled":true}"#,
         r#"{"cmd":"toggle_always_on_mesh","enabled":false}"#,
         r#"{"cmd":"run_quick_doctor"}"#,
