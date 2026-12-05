@@ -1407,9 +1407,9 @@ pub(crate) fn compute_net_overlay_pos(
 /// UU 远程同款：右下角任务栏上方超紧凑双行纯叠加（OSD）网络与性能监控角标
 ///
 /// 通过 `ctx.layer_painter` 直接绘制，不创建任何 `egui::Area` 或交互热区：
-/// - 超窄双行微缩排布（仅约 110×30px，横向占地仅为单行长条的 1/3）
-/// - 自动抬高 56px 避开远端系统任务栏、输入法与右下角托盘时钟
-/// - 100% 鼠标穿透（点击、拖拽、滚轮直接作用于底层远端画面），划过自动淡出
+/// - 超窄双行微缩排布（约 110×30px），抬高 56px 完整避开远端任务栏与托盘时钟
+/// - 常态低饱和水印质感 + 永久半透明轻衬，不抢视线、不影响阅读底层文字
+/// - 100% 鼠标穿透（点击、拖拽、滚轮均直接作用于底层远端画面）
 fn render_always_on_net_overlay(
     ctx: &egui::Context,
     overlay_id: Id,
@@ -1422,44 +1422,40 @@ fn render_always_on_net_overlay(
     let frm_ms = info.telemetry.decode_ms;
     let loss_pct = info.telemetry.loss_rate_pct;
 
-    // 独立 OSD 高对比配色（与本地浅/深主题解耦，叠加在任意明暗远端画面上均清晰轻透）
-    let osd_cyan = Color32::from_rgb(103, 214, 255);
-    let osd_green = Color32::from_rgb(74, 222, 128);
-    let osd_amber = Color32::from_rgb(251, 191, 36);
-    let osd_red = Color32::from_rgb(248, 113, 113);
-    let osd_text = Color32::from_rgb(238, 243, 250);
-    let osd_muted = Color32::from_rgb(186, 198, 216);
+    // 低饱和克制水印色板：健康态使用柔和灰银/莫兰迪青绿，绝不刺眼抢读；仅在明显波动/丢包时柔和提示
+    let osd_neutral = Color32::from_rgb(206, 213, 222);
+    let osd_subtle = Color32::from_rgb(178, 187, 200);
+    let osd_sage = Color32::from_rgb(138, 186, 168);
+    let osd_slate_cyan = Color32::from_rgb(142, 186, 204);
+    let osd_amber = Color32::from_rgb(214, 178, 118);
+    let osd_coral = Color32::from_rgb(212, 134, 134);
 
     let osd_link_col = match info.link_mode {
-        LinkMode::LanDirect => osd_cyan,
-        LinkMode::P2pDirect => osd_green,
+        LinkMode::LanDirect => osd_slate_cyan,
+        LinkMode::P2pDirect => osd_sage,
         LinkMode::MeshRelay { .. } | LinkMode::CloudRelay { .. } => osd_amber,
-        LinkMode::Connecting => osd_muted,
+        LinkMode::Connecting => osd_subtle,
     };
-    let osd_rtt_col = if info.rtt_ms < 25.0 {
-        osd_green
-    } else if info.rtt_ms < 60.0 {
-        osd_cyan
+    let osd_rtt_col = if info.rtt_ms < 60.0 {
+        osd_neutral
     } else if info.rtt_ms < 100.0 {
         osd_amber
     } else {
-        osd_red
+        osd_coral
     };
-    let osd_frm_col = if frm_ms < 8.0 {
-        osd_green
-    } else if frm_ms < 18.0 {
-        osd_cyan
+    let osd_frm_col = if frm_ms < 18.0 {
+        osd_subtle
     } else if frm_ms < 30.0 {
         osd_amber
     } else {
-        osd_red
+        osd_coral
     };
     let osd_loss_col = if loss_pct < 0.5 {
-        osd_green
+        osd_subtle
     } else if loss_pct < 3.0 {
         osd_amber
     } else {
-        osd_red
+        osd_coral
     };
 
     let rtt_txt = if info.rtt_ms < 10.0 {
@@ -1470,7 +1466,7 @@ fn render_always_on_net_overlay(
     let row1: [(String, Color32, egui::FontId); 3] = [
         (link_short.to_string(), osd_link_col, semibold(9.5)),
         (rtt_txt, osd_rtt_col, mono(9.5)),
-        (format!("{:.0}fps", info.fps), osd_text, mono(9.5)),
+        (format!("{:.0}fps", info.fps), osd_neutral, mono(9.5)),
     ];
 
     let mut row2: Vec<(String, Color32, egui::FontId)> = Vec::with_capacity(3);
@@ -1478,7 +1474,7 @@ fn render_always_on_net_overlay(
     if loss_pct >= 0.5 {
         row2.push((format!("丢{:.1}%", loss_pct), osd_loss_col, mono(9.0)));
     }
-    row2.push((format_compact_rate(info.mbps), osd_muted, mono(9.0)));
+    row2.push((format_compact_rate(info.mbps), osd_subtle, mono(9.0)));
 
     let pad_x = 7.0;
     let pad_y = 4.0;
@@ -1513,13 +1509,13 @@ fn render_always_on_net_overlay(
     let pos = compute_net_overlay_pos(screen, size, ppp);
     let rect = Rect::from_min_size(pos, size);
 
-    // 鼠标经过右下角 OSD 区域时平滑淡出，既完全穿透点击又便于看清底层元素
+    // 默认即保持常驻半透明水印感（无需鼠标移上去才变透明；鼠标正好落入文字内时再轻柔淡化）
     let pointer_over = ctx
         .input(|i| i.pointer.hover_pos())
-        .map(|pt| rect.expand(8.0).contains(pt))
+        .map(|pt| rect.contains(pt))
         .unwrap_or(false);
-    let target_alpha = if pointer_over { 0.20 } else { 1.0 };
-    let vis = ctx.animate_value_with_time(overlay_id.with("osd_alpha"), target_alpha, 0.14);
+    let target_alpha = if pointer_over { 0.34 } else { 0.64 };
+    let vis = ctx.animate_value_with_time(overlay_id.with("osd_alpha"), target_alpha, 0.16);
 
     let scale_c = |c: Color32, base_a: f32| -> Color32 {
         Color32::from_rgba_unmultiplied(
@@ -1530,15 +1526,16 @@ fn render_always_on_net_overlay(
         )
     };
 
-    // 纯叠加轻透底衬（~32% 半透明无边框微缩角标，绝不造成弹窗遮挡感）
+    // 极轻透水印底衬（常态约 24% 柔和暗透，底层白底黑字可直透阅读，深底几乎隐形）
     let scrim = Color32::from_rgba_unmultiplied(
-        8,
-        12,
-        20,
-        (82.0 * vis).round().clamp(0.0, 255.0) as u8,
+        14,
+        18,
+        26,
+        (96.0 * vis).round().clamp(0.0, 255.0) as u8,
     );
     p.rect_filled(rect, Rounding::same(6.0), scrim);
 
+    // 柔和暗影确保浅白文档与深色终端背景上均清晰可扫读而不刺眼
     let shadow_col = Color32::from_rgba_unmultiplied(
         0,
         0,
@@ -1550,21 +1547,20 @@ fn render_always_on_net_overlay(
     let r1_cy = rect.top() + pad_y + r1_h * 0.5;
     let mut x1 = rect.right() - pad_x - (dot_slot + r1_w);
     let dot_col = if loss_pct >= 3.0 || info.rtt_ms >= 120.0 {
-        osd_red
+        osd_coral
     } else if loss_pct >= 1.0 || info.rtt_ms >= 60.0 {
         osd_amber
     } else {
         osd_link_col
     };
-    p.circle_filled(Pos2::new(x1 + 2.5, r1_cy), 3.8, scale_c(dot_col, 42.0));
-    p.circle_filled(Pos2::new(x1 + 2.5, r1_cy), 2.1, scale_c(dot_col, 232.0));
+    p.circle_filled(Pos2::new(x1 + 2.5, r1_cy), 2.1, scale_c(dot_col, 220.0));
     x1 += dot_slot;
 
     for (i, ((txt, col, f), gw)) in row1.into_iter().zip(r1_ws).enumerate() {
         if i > 0 {
             x1 += gap_x;
         }
-        let fg = scale_c(col, 240.0);
+        let fg = scale_c(col, 235.0);
         let sg = p.layout_no_wrap(txt.clone(), f.clone(), shadow_col);
         let g = p.layout_no_wrap(txt, f, fg);
         let ty = r1_cy - g.size().y * 0.5;
@@ -1580,7 +1576,7 @@ fn render_always_on_net_overlay(
         if i > 0 {
             x2 += gap_x;
         }
-        let fg = scale_c(col, 224.0);
+        let fg = scale_c(col, 220.0);
         let sg = p.layout_no_wrap(txt.clone(), f.clone(), shadow_col);
         let g = p.layout_no_wrap(txt, f, fg);
         let ty = r2_cy - g.size().y * 0.5;
