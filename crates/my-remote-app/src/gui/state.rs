@@ -15,8 +15,16 @@ pub enum ThemeMode {
     System,
 }
 
+pub const DEFAULT_NET_OVERLAY_OPACITY_PCT: u8 = 50;
+pub const MIN_NET_OVERLAY_OPACITY_PCT: u8 = 20;
+pub const MAX_NET_OVERLAY_OPACITY_PCT: u8 = 80;
+
+fn default_net_overlay_opacity_pct() -> u8 {
+    DEFAULT_NET_OVERLAY_OPACITY_PCT
+}
+
 /// 纯界面偏好（与网络/被控配置解耦，单独存放在 `config.json` 同目录的 `ui_prefs.json`）
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UiPrefs {
     #[serde(default)]
     pub theme_mode: ThemeMode,
@@ -25,6 +33,9 @@ pub struct UiPrefs {
     /// UU 远程同款：是否在远控窗口右下角纯叠加显示极简网络状态 OSD（鼠标完全穿透）
     #[serde(default)]
     pub show_net_overlay: bool,
+    /// 右下角网络状态 OSD 底衬不透明度百分比（20..=80，默认 50%）
+    #[serde(default = "default_net_overlay_opacity_pct")]
+    pub net_overlay_opacity_pct: u8,
     /// UU 远程同款：全屏模式下自动隐藏主悬浮窗（鼠标贴近顶边边缘丝滑呼出）
     #[serde(default)]
     pub auto_hide_hud_fullscreen: bool,
@@ -34,6 +45,20 @@ pub struct UiPrefs {
     /// 新建远控会话时默认以收起态贴边悬浮胶囊/悬浮球进入
     #[serde(default)]
     pub start_hud_collapsed: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::default(),
+            accent: AccentPreset::default(),
+            show_net_overlay: false,
+            net_overlay_opacity_pct: DEFAULT_NET_OVERLAY_OPACITY_PCT,
+            auto_hide_hud_fullscreen: false,
+            pin_hud: false,
+            start_hud_collapsed: false,
+        }
+    }
 }
 
 impl UiPrefs {
@@ -60,12 +85,16 @@ impl UiPrefs {
 
     pub fn save_hud_prefs(
         show_net_overlay: bool,
+        net_overlay_opacity_pct: u8,
         auto_hide_hud_fullscreen: bool,
         pin_hud: bool,
         start_hud_collapsed: bool,
     ) {
+        let clamped_pct =
+            net_overlay_opacity_pct.clamp(MIN_NET_OVERLAY_OPACITY_PCT, MAX_NET_OVERLAY_OPACITY_PCT);
         let mut prefs = Self::load();
         if prefs.show_net_overlay == show_net_overlay
+            && prefs.net_overlay_opacity_pct == clamped_pct
             && prefs.auto_hide_hud_fullscreen == auto_hide_hud_fullscreen
             && prefs.pin_hud == pin_hud
             && prefs.start_hud_collapsed == start_hud_collapsed
@@ -73,6 +102,7 @@ impl UiPrefs {
             return;
         }
         prefs.show_net_overlay = show_net_overlay;
+        prefs.net_overlay_opacity_pct = clamped_pct;
         prefs.auto_hide_hud_fullscreen = auto_hide_hud_fullscreen;
         prefs.pin_hud = pin_hud;
         prefs.start_hud_collapsed = start_hud_collapsed;
@@ -163,6 +193,8 @@ pub struct HudState {
     pub show_more: bool,
     /// UU 远程同款：是否在画面右下角纯叠加显示极简网络与性能状态 OSD（鼠标完全穿透）
     pub show_net_overlay: bool,
+    /// 右下角网络状态 OSD 底衬不透明度百分比（20..=80，默认 50%）
+    pub net_overlay_opacity_pct: u8,
     /// UU 远程同款：全屏时自动隐藏主悬浮窗（仅保留顶部极细呼吸条，鼠标贴顶即呼出）
     pub auto_hide_fullscreen: bool,
     /// 新建会话默认收起悬浮窗
@@ -198,6 +230,7 @@ impl Default for HudState {
             show_privacy: false,
             show_more: false,
             show_net_overlay: false,
+            net_overlay_opacity_pct: DEFAULT_NET_OVERLAY_OPACITY_PCT,
             auto_hide_fullscreen: false,
             start_collapsed: false,
             dock_edge: HudDockEdge::Top,
@@ -217,6 +250,9 @@ impl Default for HudState {
 impl HudState {
     pub fn apply_prefs(&mut self, prefs: &UiPrefs) {
         self.show_net_overlay = prefs.show_net_overlay;
+        self.net_overlay_opacity_pct = prefs
+            .net_overlay_opacity_pct
+            .clamp(MIN_NET_OVERLAY_OPACITY_PCT, MAX_NET_OVERLAY_OPACITY_PCT);
         self.auto_hide_fullscreen = prefs.auto_hide_hud_fullscreen;
         self.pinned = prefs.pin_hud;
         self.start_collapsed = prefs.start_hud_collapsed;
@@ -226,6 +262,7 @@ impl HudState {
     pub fn persist_prefs(&self) {
         UiPrefs::save_hud_prefs(
             self.show_net_overlay,
+            self.net_overlay_opacity_pct,
             self.auto_hide_fullscreen,
             self.pinned,
             self.start_collapsed,

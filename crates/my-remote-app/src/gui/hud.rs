@@ -9,7 +9,9 @@
 
 use super::display_tabs::TAB_HEIGHT;
 use super::icons::{self, Icon};
-use super::state::{HudDockEdge, UiLocalState};
+use super::state::{
+    HudDockEdge, UiLocalState, MAX_NET_OVERLAY_OPACITY_PCT, MIN_NET_OVERLAY_OPACITY_PCT,
+};
 use super::theme::*;
 use super::widgets::{self, Btn, Lead};
 use crate::config::ScaleMode;
@@ -620,7 +622,7 @@ pub fn render_remote_hud(
         ctx.data_mut(|d| d.insert_temp(hud_id.with("rect"), hud_rect));
     }
 
-    // 独立常驻网络与性能状态 OSD（UU 远程同款：右下角纯叠加、100% 鼠标穿透、划过自动淡出，不遮挡任何画面操作）
+    // 独立常驻网络与性能状态 OSD（UU 远程同款：右下角纯叠加、100% 鼠标穿透、透明度可调，不遮挡任何画面操作）
     if ui_state.hud.show_net_overlay {
         render_always_on_net_overlay(
             ctx,
@@ -629,6 +631,7 @@ pub fn render_remote_hud(
             info,
             link_short,
             ppp,
+            f32::from(ui_state.hud.net_overlay_opacity_pct) / 100.0,
         );
     }
 
@@ -1407,9 +1410,10 @@ pub(crate) fn compute_net_overlay_pos(
 /// UU 远程同款：右下角任务栏上方超紧凑双行纯叠加（OSD）网络与性能监控角标
 ///
 /// 通过 `ctx.layer_painter` 直接绘制，不创建任何 `egui::Area` 或交互热区：
-/// - 超窄双行微缩排布（约 110×30px），抬高 56px 完整避开远端任务栏与托盘时钟
-/// - 常态低饱和水印质感 + 永久半透明轻衬，不抢视线、不影响阅读底层文字
+/// - 超窄双行微缩排布，抬高 56px 完整避开远端任务栏与托盘时钟
+/// - 默认 50% 柔烟磨砂半透底衬（支持 20%~80% 自定义调节）+ 11pt / 10pt 低饱和清晰字
 /// - 100% 鼠标穿透（点击、拖拽、滚轮均直接作用于底层远端画面）
+#[allow(clippy::too_many_arguments)]
 fn render_always_on_net_overlay(
     ctx: &egui::Context,
     overlay_id: Id,
@@ -1417,18 +1421,33 @@ fn render_always_on_net_overlay(
     info: &ConnectedSessionInfo,
     link_short: &str,
     ppp: f32,
+    scrim_ratio: f32,
 ) -> Rect {
     let p = ctx.layer_painter(egui::LayerId::new(Order::Foreground, overlay_id));
+    paint_net_overlay_with_scrim(ctx, &p, overlay_id, screen, info, link_short, ppp, scrim_ratio)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_net_overlay_with_scrim(
+    ctx: &egui::Context,
+    p: &egui::Painter,
+    overlay_id: Id,
+    screen: Rect,
+    info: &ConnectedSessionInfo,
+    link_short: &str,
+    ppp: f32,
+    scrim_ratio: f32,
+) -> Rect {
     let frm_ms = info.telemetry.decode_ms;
     let loss_pct = info.telemetry.loss_rate_pct;
 
-    // 低饱和克制水印色板：健康态使用柔和灰银/莫兰迪青绿，绝不刺眼抢读；仅在明显波动/丢包时柔和提示
-    let osd_neutral = Color32::from_rgb(206, 213, 222);
-    let osd_subtle = Color32::from_rgb(178, 187, 200);
-    let osd_sage = Color32::from_rgb(138, 186, 168);
-    let osd_slate_cyan = Color32::from_rgb(142, 186, 204);
-    let osd_amber = Color32::from_rgb(214, 178, 118);
-    let osd_coral = Color32::from_rgb(212, 134, 134);
+    // 低饱和克制色板：健康态使用柔和白银 + 低饱和雾青/灰绿；仅明显波动或丢包时温和提示
+    let osd_neutral = Color32::from_rgb(238, 242, 248);
+    let osd_subtle = Color32::from_rgb(208, 216, 228);
+    let osd_sage = Color32::from_rgb(154, 206, 186);
+    let osd_slate_cyan = Color32::from_rgb(158, 206, 226);
+    let osd_amber = Color32::from_rgb(228, 192, 128);
+    let osd_coral = Color32::from_rgb(228, 146, 146);
 
     let osd_link_col = match info.link_mode {
         LinkMode::LanDirect => osd_slate_cyan,
@@ -1464,23 +1483,23 @@ fn render_always_on_net_overlay(
         format!("{:.0}ms", info.rtt_ms)
     };
     let row1: [(String, Color32, egui::FontId); 3] = [
-        (link_short.to_string(), osd_link_col, semibold(9.5)),
-        (rtt_txt, osd_rtt_col, mono(9.5)),
-        (format!("{:.0}fps", info.fps), osd_neutral, mono(9.5)),
+        (link_short.to_string(), osd_link_col, semibold(11.0)),
+        (rtt_txt, osd_rtt_col, mono(11.0)),
+        (format!("{:.0}fps", info.fps), osd_neutral, mono(11.0)),
     ];
 
     let mut row2: Vec<(String, Color32, egui::FontId)> = Vec::with_capacity(3);
-    row2.push((format!("解{:.1}ms", frm_ms), osd_frm_col, mono(9.0)));
+    row2.push((format!("解{:.1}ms", frm_ms), osd_frm_col, mono(10.0)));
     if loss_pct >= 0.5 {
-        row2.push((format!("丢{:.1}%", loss_pct), osd_loss_col, mono(9.0)));
+        row2.push((format!("丢{:.1}%", loss_pct), osd_loss_col, mono(10.0)));
     }
-    row2.push((format_compact_rate(info.mbps), osd_subtle, mono(9.0)));
+    row2.push((format_compact_rate(info.mbps), osd_subtle, mono(10.0)));
 
-    let pad_x = 7.0;
-    let pad_y = 4.0;
-    let gap_x = 6.0;
-    let dot_slot = 9.0;
-    let row_gap = 1.5;
+    let pad_x = 8.0;
+    let pad_y = 4.5;
+    let gap_x = 6.5;
+    let dot_slot = 10.0;
+    let row_gap = 2.0;
 
     let measure_row = |items: &[(String, Color32, egui::FontId)]| -> (Vec<f32>, f32, f32) {
         let mut ws = Vec::with_capacity(items.len());
@@ -1509,13 +1528,16 @@ fn render_always_on_net_overlay(
     let pos = compute_net_overlay_pos(screen, size, ppp);
     let rect = Rect::from_min_size(pos, size);
 
-    // 默认即保持常驻半透明水印感（无需鼠标移上去才变透明；鼠标正好落入文字内时再轻柔淡化）
+    // 恒定半透明柔烟质感（无需悬停才变透）；仅当指针正好落在角标内时再轻柔淡化便于看清下方点击点
     let pointer_over = ctx
         .input(|i| i.pointer.hover_pos())
         .map(|pt| rect.contains(pt))
         .unwrap_or(false);
-    let target_alpha = if pointer_over { 0.34 } else { 0.64 };
-    let vis = ctx.animate_value_with_time(overlay_id.with("osd_alpha"), target_alpha, 0.16);
+    let vis = ctx.animate_value_with_time(
+        overlay_id.with("osd_alpha"),
+        if pointer_over { 0.42 } else { 1.0 },
+        0.16,
+    );
 
     let scale_c = |c: Color32, base_a: f32| -> Color32 {
         Color32::from_rgba_unmultiplied(
@@ -1526,22 +1548,45 @@ fn render_always_on_net_overlay(
         )
     };
 
-    // 极轻透水印底衬（常态约 24% 柔和暗透，底层白底黑字可直透阅读，深底几乎隐形）
+    // 柔烟磨砂半透底 + 极细淡边（底衬透明度按 scrim_ratio 线性调节）
+    let ratio = scrim_ratio.clamp(0.0, 1.0);
     let scrim = Color32::from_rgba_unmultiplied(
-        14,
-        18,
-        26,
-        (96.0 * vis).round().clamp(0.0, 255.0) as u8,
+        16,
+        20,
+        28,
+        ((255.0 * ratio) * vis).round().clamp(0.0, 255.0) as u8,
     );
-    p.rect_filled(rect, Rounding::same(6.0), scrim);
+    let border_base = (38.0 * ratio).clamp(0.0, 32.0);
+    let stroke_col = Color32::from_rgba_unmultiplied(
+        255,
+        255,
+        255,
+        (border_base * vis).round().clamp(0.0, 255.0) as u8,
+    );
+    p.rect(
+        rect,
+        Rounding::same(6.0),
+        scrim,
+        Stroke::new(1.0 / ppp, stroke_col),
+    );
 
-    // 柔和暗影确保浅白文档与深色终端背景上均清晰可扫读而不刺眼
     let shadow_col = Color32::from_rgba_unmultiplied(
-        0,
-        0,
-        0,
-        (165.0 * vis).round().clamp(0.0, 255.0) as u8,
+        8,
+        10,
+        16,
+        (108.0 * vis).round().clamp(0.0, 255.0) as u8,
     );
+
+    let paint_clean = |x: f32, cy: f32, txt: String, f: egui::FontId, fg: Color32| {
+        let g = p.layout_no_wrap(txt.clone(), f.clone(), fg);
+        let ty = cy - g.size().y * 0.5;
+        let sg = p.layout_no_wrap(txt, f, shadow_col);
+        p.galley(Pos2::new(x + 0.5, ty + 0.8), sg, shadow_col);
+        p.galley(Pos2::new(x, ty), g, fg);
+    };
+
+    let fg1_a = 238.0;
+    let fg2_a = 218.0;
 
     // 第一行（右对齐）：● LAN 1.8ms 60fps
     let r1_cy = rect.top() + pad_y + r1_h * 0.5;
@@ -1553,19 +1598,14 @@ fn render_always_on_net_overlay(
     } else {
         osd_link_col
     };
-    p.circle_filled(Pos2::new(x1 + 2.5, r1_cy), 2.1, scale_c(dot_col, 220.0));
+    p.circle_filled(Pos2::new(x1 + 2.8, r1_cy), 2.4, scale_c(dot_col, fg1_a));
     x1 += dot_slot;
 
     for (i, ((txt, col, f), gw)) in row1.into_iter().zip(r1_ws).enumerate() {
         if i > 0 {
             x1 += gap_x;
         }
-        let fg = scale_c(col, 235.0);
-        let sg = p.layout_no_wrap(txt.clone(), f.clone(), shadow_col);
-        let g = p.layout_no_wrap(txt, f, fg);
-        let ty = r1_cy - g.size().y * 0.5;
-        p.galley(Pos2::new(x1 + 0.5, ty + 0.8), sg, shadow_col);
-        p.galley(Pos2::new(x1, ty), g, fg);
+        paint_clean(x1, r1_cy, txt, f, scale_c(col, fg1_a));
         x1 += gw;
     }
 
@@ -1576,12 +1616,7 @@ fn render_always_on_net_overlay(
         if i > 0 {
             x2 += gap_x;
         }
-        let fg = scale_c(col, 220.0);
-        let sg = p.layout_no_wrap(txt.clone(), f.clone(), shadow_col);
-        let g = p.layout_no_wrap(txt, f, fg);
-        let ty = r2_cy - g.size().y * 0.5;
-        p.galley(Pos2::new(x2 + 0.5, ty + 0.8), sg, shadow_col);
-        p.galley(Pos2::new(x2, ty), g, fg);
+        paint_clean(x2, r2_cy, txt, f, scale_c(col, fg2_a));
         x2 += gw;
     }
 
@@ -2049,6 +2084,49 @@ fn render_more_popover(
                 .changed()
                 {
                     changed = true;
+                }
+                if ui_state.hud.show_net_overlay {
+                    Frame::none()
+                        .fill(INSET())
+                        .stroke(Stroke::new(1.0_f32, BORDER()))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(9.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let cur = ui_state.hud.net_overlay_opacity_pct;
+                                    if compact_pill_btn(ui, "＋", false, TEXT_2()).clicked() {
+                                        ui_state.hud.net_overlay_opacity_pct =
+                                            cur.saturating_add(5).min(MAX_NET_OVERLAY_OPACITY_PCT);
+                                        changed = true;
+                                    }
+                                    widgets::text(ui, &format!("{cur}%"), mono(11.0), TEXT());
+                                    if compact_pill_btn(ui, "－", false, TEXT_2()).clicked() {
+                                        ui_state.hud.net_overlay_opacity_pct =
+                                            cur.saturating_sub(5).max(MIN_NET_OVERLAY_OPACITY_PCT);
+                                        changed = true;
+                                    }
+                                    for preset in [65u8, 50, 35] {
+                                        if compact_pill_btn(
+                                            ui,
+                                            &format!("{preset}%"),
+                                            cur == preset,
+                                            CYAN(),
+                                        )
+                                        .clicked()
+                                        {
+                                            ui_state.hud.net_overlay_opacity_pct = preset;
+                                            changed = true;
+                                        }
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        widgets::text(ui, "角标底衬", font(11.0), TEXT_2());
+                                    });
+                                });
+                            });
+                        });
                 }
                 if widgets::toggle_row(
                     ui,

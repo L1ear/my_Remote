@@ -1011,6 +1011,313 @@ fn ui_snapshot_render() {
         },
         &out_dir.join("after_session_light.png"),
     );
+
+    render_osd_style_comparison_png(
+        &device,
+        &queue,
+        fmt,
+        1.25,
+        &info,
+        &out_dir.join("osd_preview_ramp.png"),
+    );
+}
+
+fn render_osd_style_comparison_png(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+    ppp: f32,
+    info: &ConnectedSessionInfo,
+    out_path: &Path,
+) {
+    let steps: [f32; 7] = [0.35, 0.40, 0.45, 0.50, 0.56, 0.62, 0.68];
+    let logical_w = 820.0_f32;
+    let row_h = 104.0_f32;
+    let row_gap = 8.0_f32;
+    let header_h = 38.0_f32;
+    let logical_h = header_h + steps.len() as f32 * row_h + (steps.len() as f32) * row_gap + 12.0;
+    let phys_w = (logical_w * ppp).round() as u32;
+    let phys_h = (logical_h * ppp).round() as u32;
+
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("osd_compare_tex"),
+        size: wgpu::Extent3d {
+            width: phys_w,
+            height: phys_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    let mut egui_renderer = egui_wgpu::Renderer::new(device, format, None, 1);
+    let ctx = egui::Context::default();
+    theme::configure_fonts(&ctx);
+    theme::configure_theme(&ctx);
+
+    let mut last_output = None;
+    for frame_i in 0..3 {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(logical_w, logical_h),
+            )),
+            time: Some(frame_i as f64 * 0.5),
+            ..Default::default()
+        };
+        raw.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+
+        let out = ctx.run(raw, |c| {
+            let p = c.layer_painter(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("osd_compare_canvas"),
+            ));
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(logical_w, logical_h)),
+                egui::Rounding::ZERO,
+                egui::Color32::from_rgb(22, 26, 34),
+            );
+            p.text(
+                egui::pos2(16.0, 12.0),
+                egui::Align2::LEFT_TOP,
+                "底衬透明度线性梯度对比（35% → 68% · 11pt / 10pt 低饱和柔白字 · 左白底网页 / 右深底代码）",
+                theme::semibold(12.5),
+                egui::Color32::from_rgb(235, 240, 248),
+            );
+
+            let label_col_w = 56.0_f32;
+            let card_w = (logical_w - 32.0 - label_col_w - 10.0) * 0.5;
+
+            for (row_idx, &ratio) in steps.iter().enumerate() {
+                let y0 = header_h + row_idx as f32 * (row_h + row_gap);
+                let pct = (ratio * 100.0).round() as u32;
+                let badge_rect = egui::Rect::from_min_size(
+                    egui::pos2(14.0, y0 + row_h * 0.5 - 13.0),
+                    egui::vec2(46.0, 26.0),
+                );
+                let is_default = pct == 50;
+                p.rect(
+                    badge_rect,
+                    egui::Rounding::same(6.0),
+                    if is_default {
+                        egui::Color32::from_rgb(44, 68, 92)
+                    } else {
+                        egui::Color32::from_rgb(34, 40, 50)
+                    },
+                    egui::Stroke::new(
+                        1.0_f32,
+                        if is_default {
+                            egui::Color32::from_rgb(120, 180, 220)
+                        } else {
+                            egui::Color32::from_rgb(56, 64, 78)
+                        },
+                    ),
+                );
+                p.text(
+                    badge_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{pct}%"),
+                    theme::mono(11.5),
+                    if is_default {
+                        egui::Color32::from_rgb(224, 242, 255)
+                    } else {
+                        egui::Color32::from_rgb(206, 214, 226)
+                    },
+                );
+
+                for (col_idx, is_white) in [true, false].into_iter().enumerate() {
+                    let x0 = 16.0 + label_col_w + col_idx as f32 * (card_w + 10.0);
+                    let panel = egui::Rect::from_min_size(
+                        egui::pos2(x0, y0),
+                        egui::vec2(card_w, row_h),
+                    );
+                    let bg = if is_white {
+                        egui::Color32::from_rgb(255, 255, 255)
+                    } else {
+                        egui::Color32::from_rgb(14, 17, 23)
+                    };
+                    let fg_text = if is_white {
+                        egui::Color32::from_rgb(31, 35, 40)
+                    } else {
+                        egui::Color32::from_rgb(201, 209, 217)
+                    };
+                    let taskbar_bg = if is_white {
+                        egui::Color32::from_rgb(142, 160, 178)
+                    } else {
+                        egui::Color32::from_rgb(28, 32, 40)
+                    };
+                    let taskbar_fg = if is_white {
+                        egui::Color32::from_rgb(20, 24, 30)
+                    } else {
+                        egui::Color32::from_rgb(220, 226, 234)
+                    };
+
+                    p.rect_filled(panel, egui::Rounding::same(6.0), bg);
+                    let lines = if is_white {
+                        [
+                            "  Release Multi-Platform Bundles   OK  12m 18s  ...",
+                            "  Cross-Platform CI (Win/Mac/Lin)  OK   1m 42s  ...",
+                            "  Android CI · assembleRelease     OK   2m 05s  ...",
+                        ]
+                    } else {
+                        [
+                            "p.rect_filled(rect, Rounding::same(6.0), scrim);",
+                            "assert!(!ctx.is_pointer_over_area()); // click-thru",
+                            "Ok(SessionInfo { rtt: 1.8, fps: 60.0, mbps: 38.4 })",
+                        ]
+                    };
+                    for (li, line) in lines.iter().enumerate() {
+                        p.text(
+                            egui::pos2(panel.left() + 10.0, panel.top() + 8.0 + li as f32 * 18.0),
+                            egui::Align2::LEFT_TOP,
+                            *line,
+                            theme::mono(9.5),
+                            fg_text,
+                        );
+                    }
+
+                    // 底部紧凑任务栏示意（36px 演示任务栏净空效果，同时让 OSD 刚好停在文字区右下角）
+                    let tb = egui::Rect::from_min_max(
+                        egui::pos2(panel.left(), panel.bottom() - 32.0),
+                        panel.max,
+                    );
+                    p.rect_filled(
+                        tb,
+                        egui::Rounding {
+                            nw: 0.0,
+                            ne: 0.0,
+                            sw: 6.0,
+                            se: 6.0,
+                        },
+                        taskbar_bg,
+                    );
+                    p.text(
+                        egui::pos2(tb.right() - 10.0, tb.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        "0:32  2026/12/6",
+                        theme::font(9.5),
+                        taskbar_fg,
+                    );
+
+                    // 将逻辑底部向下平移 16px，使 56px 底部净空刚好落在 32px 示意任务栏上方 8px 处
+                    let virt_screen = egui::Rect::from_min_max(
+                        panel.min,
+                        egui::pos2(panel.right(), panel.bottom() + 16.0),
+                    );
+                    super::hud::paint_net_overlay_with_scrim(
+                        c,
+                        &p,
+                        egui::Id::new(("osd_ramp", row_idx, col_idx)),
+                        virt_screen,
+                        info,
+                        "LAN",
+                        ppp,
+                        ratio,
+                    );
+                }
+            }
+        });
+        for (id, delta) in &out.textures_delta.set {
+            egui_renderer.update_texture(device, queue, *id, delta);
+        }
+        last_output = Some(out);
+    }
+
+    let full_output = last_output.unwrap();
+    let screen_desc = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [phys_w, phys_h],
+        pixels_per_point: ppp,
+    };
+    let paint_jobs = ctx.tessellate(full_output.shapes, ppp);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    egui_renderer.update_buffers(device, queue, &mut encoder, &paint_jobs, &screen_desc);
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("osd_compare_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+        egui_renderer.render(&mut pass, &paint_jobs, &screen_desc);
+    }
+    let padded_bpr = (phys_w * 4).div_ceil(256) * 256;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("osd_cmp_readback"),
+        size: (padded_bpr * phys_h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::ImageCopyTexture {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::ImageCopyBuffer {
+            buffer: &readback,
+            layout: wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(phys_h),
+            },
+        },
+        wgpu::Extent3d {
+            width: phys_w,
+            height: phys_h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv().unwrap().unwrap();
+    let mapped = slice.get_mapped_range();
+    let is_bgra = matches!(
+        format,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+    );
+    let mut rgba = vec![0u8; (phys_w * phys_h * 4) as usize];
+    for y in 0..phys_h as usize {
+        let src =
+            &mapped[y * padded_bpr as usize..y * padded_bpr as usize + (phys_w as usize) * 4];
+        let dst = &mut rgba[y * (phys_w as usize) * 4..(y + 1) * (phys_w as usize) * 4];
+        if is_bgra {
+            for x in 0..phys_w as usize {
+                dst[x * 4] = src[x * 4 + 2];
+                dst[x * 4 + 1] = src[x * 4 + 1];
+                dst[x * 4 + 2] = src[x * 4];
+                dst[x * 4 + 3] = 255;
+            }
+        } else {
+            dst.copy_from_slice(src);
+            for x in 0..phys_w as usize {
+                dst[x * 4 + 3] = 255;
+            }
+        }
+    }
+    drop(mapped);
+    readback.unmap();
+    save_rgba_png(out_path, phys_w, phys_h, &rgba);
 }
 
 #[test]
@@ -1136,23 +1443,31 @@ fn network_telemetry_math_and_ui_prefs_backwards_compat() {
     let j1 = crate::engine::smooth_jitter_ms(j0, Some(12.0), 20.0);
     assert!((j1 - 2.0).abs() < 1e-6);
 
-    // 旧版 ui_prefs.json（不含新增 HUD 偏好字段）必须零报错反序列化
+    // 旧版 ui_prefs.json（不含新增 HUD 偏好字段）必须零报错反序列化且底衬透明度默认 50%
     let legacy: state::UiPrefs =
         serde_json::from_str(r#"{"theme_mode":"Light","accent":"Cyan"}"#).unwrap();
     assert_eq!(legacy.theme_mode, state::ThemeMode::Light);
     assert!(!legacy.show_net_overlay);
+    assert_eq!(legacy.net_overlay_opacity_pct, state::DEFAULT_NET_OVERLAY_OPACITY_PCT);
     assert!(!legacy.auto_hide_hud_fullscreen);
     assert!(!legacy.pin_hud);
     assert!(!legacy.start_hud_collapsed);
 
     let mut full = legacy;
     full.show_net_overlay = true;
+    full.net_overlay_opacity_pct = 65;
     full.auto_hide_hud_fullscreen = true;
     full.pin_hud = true;
     full.start_hud_collapsed = true;
     let json = serde_json::to_string(&full).unwrap();
     let rt: state::UiPrefs = serde_json::from_str(&json).unwrap();
-    assert!(rt.show_net_overlay && rt.auto_hide_hud_fullscreen && rt.pin_hud && rt.start_hud_collapsed);
+    assert!(
+        rt.show_net_overlay
+            && rt.net_overlay_opacity_pct == 65
+            && rt.auto_hide_hud_fullscreen
+            && rt.pin_hud
+            && rt.start_hud_collapsed
+    );
 }
 
 fn pollster_block_on<F: std::future::Future>(f: F) -> F::Output {
