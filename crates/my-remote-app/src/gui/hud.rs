@@ -3,7 +3,7 @@
 //! 特性：
 //! - **三形态主悬浮窗**：全屏贴顶极细唤醒条 ↔ 贴顶超薄胶囊 / 贴左右侧悬浮球 ↔ 精简控制中心工具条
 //! - **边缘磁吸与自由拖拽**：拖近顶/左/右边缘自动吸附贴边，双击回到顶部居中；低频控制项收归「更多与工具」面板
-//! - **独立常驻网络监控条**：仿 UU 远程可常驻于右上角（可自由拖拽），实时呈现 `链路 | ms | ms frm | loss | FPS | Mbps`
+//! - **独立常驻网络监控 OSD**：仿 UU 远程在右下角纯叠加显示 `链路 | ms | ms frm | loss | FPS | Mbps`，100% 鼠标穿透不挡点击，划过自动淡出
 //! - **专业级网络与串流诊断面板**：RTT + 码率/丢包双趋势图 + 2×4 核心指标网格 + 自动诊断与一键调画质入口
 //! - 100% 键鼠事件隔离，绝不向远端桌面穿透
 
@@ -620,40 +620,25 @@ pub fn render_remote_hud(
         ctx.data_mut(|d| d.insert_temp(hud_id.with("rect"), hud_rect));
     }
 
-    // 独立常驻网络与性能状态浮条（UU 远程同款：即使主悬浮窗收起或全屏自动隐藏，仍可常驻监控！）
-    let mut net_overlay_rect: Option<Rect> = None;
+    // 独立常驻网络与性能状态 OSD（UU 远程同款：右下角纯叠加、100% 鼠标穿透、划过自动淡出，不遮挡任何画面操作）
     if ui_state.hud.show_net_overlay {
-        let visible_hud_rect = (!fullscreen_auto_hidden).then_some(hud_rect);
-        let avoid_below_right = ui_state.hud.show_more
-            || ui_state.hud.show_privacy
-            || (ui_state.hud.show_display && work_screen.width() < 1120.0);
-        net_overlay_rect = Some(render_always_on_net_overlay(
+        render_always_on_net_overlay(
             ctx,
             net_overlay_id,
             work_screen,
-            visible_hud_rect,
-            avoid_below_right,
             info,
             link_short,
-            link_col,
-            rtt_col,
-            ui_state,
             ppp,
-        ));
+        );
     }
 
-    // 实时网络与性能监控浮层（主悬浮窗展开 或 通过常驻网络浮条点击均可打开）
-    if ui_state.hud.show_stats {
-        let anchor = if ui_state.hud.expanded && !fullscreen_auto_hidden {
-            hud_rect
-        } else {
-            net_overlay_rect.unwrap_or(hud_rect)
-        };
+    // 实时网络与性能监控浮层
+    if ui_state.hud.expanded && ui_state.hud.show_stats {
         render_stats_popover(
             ctx,
             popover_id,
             work_screen,
-            anchor,
+            hud_rect,
             info,
             link_full,
             link_col,
@@ -1403,225 +1388,181 @@ fn hud_v_divider(ui: &mut Ui) {
     );
 }
 
-/// 计算常驻网络监控浮条默认停靠坐标：优先右上角；窄窗口若与主悬浮窗冲突，则顺延至主悬浮窗下方或右下角，避免遮挡按钮或浮层
+/// 计算右下角纯叠加网络状态 OSD 坐标（固定右下角贴边，绝不与顶部控制条或任何浮层重叠）
 pub(crate) fn compute_net_overlay_pos(
     screen: Rect,
     overlay_size: Vec2,
-    hud_rect: Option<Rect>,
-    avoid_below_right: bool,
     ppp: f32,
 ) -> Pos2 {
-    let top_right = Pos2::new(screen.right() - overlay_size.x - 10.0, screen.top() + 8.0);
-    let top_right_rect = Rect::from_min_size(top_right, overlay_size);
-    let collides_hud = hud_rect
-        .map(|hr| hr.expand(8.0).intersects(top_right_rect))
-        .unwrap_or(false);
-
-    let chosen = if !collides_hud {
-        top_right
-    } else if !avoid_below_right {
-        let below_y = hud_rect.map(|hr| hr.bottom() + 8.0).unwrap_or(screen.top() + 8.0);
-        if below_y + overlay_size.y + 10.0 <= screen.bottom() {
-            Pos2::new(screen.right() - overlay_size.x - 10.0, below_y)
-        } else {
-            Pos2::new(
-                screen.right() - overlay_size.x - 10.0,
-                screen.bottom() - overlay_size.y - 10.0,
-            )
-        }
-    } else {
-        Pos2::new(
-            screen.right() - overlay_size.x - 10.0,
-            screen.bottom() - overlay_size.y - 10.0,
-        )
-    };
-
-    clamp_hud_pos(screen, chosen, overlay_size, ppp)
+    let min_x = screen.left() + 8.0;
+    let max_x = (screen.right() - overlay_size.x - 10.0).max(min_x);
+    let min_y = screen.top() + 8.0;
+    let max_y = (screen.bottom() - overlay_size.y - 10.0).max(min_y);
+    Pos2::new(snap_px(max_x, ppp), snap_px(max_y, ppp))
 }
 
-/// UU 远程同款：独立常驻网络与性能监控浮条（默认右上角，窄屏自动避让主悬浮窗，可自由拖拽，单击展开完整诊断面板）
-#[allow(clippy::too_many_arguments)]
+/// UU 远程同款：右下角纯叠加（OSD）网络与性能监控条
+///
+/// 通过 `ctx.layer_painter` 直接绘制，不创建任何 `egui::Area` 或交互热区：
+/// - 100% 鼠标穿透（点击、拖拽、滚轮直接作用于底层远端画面，绝不拦截操作）
+/// - 轻透暗色半透明底衬 + 高对比等宽指标，叠加在深浅色远端桌面均清晰不挡眼
+/// - 鼠标经过右下角区域时平滑淡出，便于查看和点击底层任务栏/通知区
 fn render_always_on_net_overlay(
     ctx: &egui::Context,
     overlay_id: Id,
     screen: Rect,
-    visible_hud_rect: Option<Rect>,
-    avoid_below_right: bool,
     info: &ConnectedSessionInfo,
     link_short: &str,
-    link_col: Color32,
-    rtt_col: Color32,
-    ui_state: &mut UiLocalState,
     ppp: f32,
 ) -> Rect {
-    let size = ui_state.hud.net_overlay_size;
-    let default_pos = compute_net_overlay_pos(
-        screen,
-        size,
-        visible_hud_rect,
-        avoid_below_right,
-        ppp,
+    let p = ctx.layer_painter(egui::LayerId::new(Order::Foreground, overlay_id));
+    let frm_ms = info.telemetry.decode_ms;
+    let loss_pct = info.telemetry.loss_rate_pct;
+
+    // 独立 OSD 高对比配色（与本地浅/深主题解耦，叠加在任意明暗远端壁纸上均清晰轻透）
+    let osd_cyan = Color32::from_rgb(103, 214, 255);
+    let osd_green = Color32::from_rgb(74, 222, 128);
+    let osd_amber = Color32::from_rgb(251, 191, 36);
+    let osd_red = Color32::from_rgb(248, 113, 113);
+    let osd_text = Color32::from_rgb(238, 243, 250);
+    let osd_muted = Color32::from_rgb(186, 198, 216);
+
+    let osd_link_col = match info.link_mode {
+        LinkMode::LanDirect => osd_cyan,
+        LinkMode::P2pDirect => osd_green,
+        LinkMode::MeshRelay { .. } | LinkMode::CloudRelay { .. } => osd_amber,
+        LinkMode::Connecting => osd_muted,
+    };
+    let osd_rtt_col = if info.rtt_ms < 25.0 {
+        osd_green
+    } else if info.rtt_ms < 60.0 {
+        osd_cyan
+    } else if info.rtt_ms < 100.0 {
+        osd_amber
+    } else {
+        osd_red
+    };
+    let osd_frm_col = if frm_ms < 8.0 {
+        osd_green
+    } else if frm_ms < 18.0 {
+        osd_cyan
+    } else if frm_ms < 30.0 {
+        osd_amber
+    } else {
+        osd_red
+    };
+    let osd_loss_col = if loss_pct < 0.5 {
+        osd_green
+    } else if loss_pct < 3.0 {
+        osd_amber
+    } else {
+        osd_red
+    };
+
+    let segs: [(String, Color32, bool); 6] = [
+        (link_short.to_string(), osd_link_col, false),
+        (format!("{:.1}ms", info.rtt_ms), osd_rtt_col, true),
+        (format!("{:.1}ms frm", frm_ms), osd_frm_col, true),
+        (format!("{:.1}% loss", loss_pct), osd_loss_col, true),
+        (format!("{:.0} FPS", info.fps), osd_text, true),
+        (format_compact_rate(info.mbps), osd_muted, true),
+    ];
+
+    let sep_w = 11.0;
+    let pad_x = 9.0;
+    let dot_slot = 11.0;
+    let bar_h = 22.0;
+
+    let mut measured_w = pad_x * 2.0 + dot_slot;
+    let mut widths = Vec::with_capacity(segs.len());
+    for (i, (txt, col, is_mono)) in segs.iter().enumerate() {
+        let g = p.layout_no_wrap(
+            txt.clone(),
+            if *is_mono { mono(10.5) } else { semibold(10.5) },
+            *col,
+        );
+        widths.push(g.size().x);
+        measured_w += g.size().x;
+        if i > 0 {
+            measured_w += sep_w;
+        }
+    }
+
+    let size = vec2(measured_w.ceil(), bar_h);
+    let pos = compute_net_overlay_pos(screen, size, ppp);
+    let rect = Rect::from_min_size(pos, size);
+
+    // 鼠标经过右下角 OSD 区域时平滑淡出，既完全穿透点击又便于看清底层元素
+    let pointer_over = ctx
+        .input(|i| i.pointer.hover_pos())
+        .map(|pt| rect.expand(8.0).contains(pt))
+        .unwrap_or(false);
+    let target_alpha = if pointer_over { 0.22 } else { 1.0 };
+    let vis = ctx.animate_value_with_time(overlay_id.with("osd_alpha"), target_alpha, 0.14);
+
+    let scale_c = |c: Color32, base_a: f32| -> Color32 {
+        Color32::from_rgba_unmultiplied(
+            c.r(),
+            c.g(),
+            c.b(),
+            (base_a * vis).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+
+    // 纯叠加轻透底衬（~34% 半透明无边框，像 UU / 游戏内 OSD 一样只做信息叠加不形成弹窗遮挡感）
+    let scrim = Color32::from_rgba_unmultiplied(
+        8,
+        12,
+        20,
+        (86.0 * vis).round().clamp(0.0, 255.0) as u8,
     );
-    let pos = clamp_hud_pos(
-        screen,
-        ui_state.hud.net_overlay_pos.unwrap_or(default_pos),
-        size,
-        ppp,
+    p.rect_filled(rect, Rounding::same(6.0), scrim);
+
+    let cy = rect.center().y;
+    let mut x = rect.left() + pad_x;
+    let dot_col = if loss_pct >= 3.0 || info.rtt_ms >= 120.0 {
+        osd_red
+    } else if loss_pct >= 1.0 || info.rtt_ms >= 60.0 {
+        osd_amber
+    } else {
+        osd_link_col
+    };
+    p.circle_filled(Pos2::new(x + 3.0, cy), 4.4, scale_c(dot_col, 42.0));
+    p.circle_filled(Pos2::new(x + 3.0, cy), 2.3, scale_c(dot_col, 232.0));
+    x += dot_slot;
+
+    let sep_col = Color32::from_rgba_unmultiplied(
+        255,
+        255,
+        255,
+        (46.0 * vis).round().clamp(0.0, 255.0) as u8,
     );
-    if ui_state.hud.net_overlay_pos.is_some() {
-        ui_state.hud.net_overlay_pos = Some(pos);
+    let shadow_col = Color32::from_rgba_unmultiplied(
+        0,
+        0,
+        0,
+        (160.0 * vis).round().clamp(0.0, 255.0) as u8,
+    );
+    for (i, ((txt, col, is_mono), gw)) in segs.into_iter().zip(widths).enumerate() {
+        if i > 0 {
+            let sx = snap_px(x + sep_w * 0.5, ppp);
+            p.line_segment(
+                [Pos2::new(sx, cy - 4.5), Pos2::new(sx, cy + 4.5)],
+                Stroke::new(1.0 / ppp, sep_col),
+            );
+            x += sep_w;
+        }
+        let font_id = if is_mono { mono(10.5) } else { semibold(10.5) };
+        let fg = scale_c(col, 240.0);
+        let sg = p.layout_no_wrap(txt.clone(), font_id.clone(), shadow_col);
+        let g = p.layout_no_wrap(txt, font_id, fg);
+        let ty = cy - g.size().y * 0.5;
+        p.galley(Pos2::new(x + 0.5, ty + 1.0), sg, shadow_col);
+        p.galley(Pos2::new(x, ty), g, fg);
+        x += gw;
     }
 
-    let mut out_rect = Rect::from_min_size(pos, size);
-    let mut dragged_delta: Option<Vec2> = None;
-    let mut drag_stopped = false;
-    let mut reset_pos = false;
-    let mut clicked = false;
-
-    egui::Area::new(overlay_id)
-        .order(Order::Foreground)
-        .fixed_pos(pos)
-        .show(ctx, |ui| {
-            let last_rect: Option<Rect> = ctx.data(|d| d.get_temp(overlay_id.with("rect")));
-            let hovered_area = ctx
-                .input(|i| i.pointer.hover_pos())
-                .zip(last_rect)
-                .map(|(pt, r)| r.expand(6.0).contains(pt))
-                .unwrap_or(false);
-            let opacity = if hovered_area || ui_state.hud.net_overlay_dragging || ui_state.hud.show_stats {
-                0.98
-            } else {
-                0.82
-            };
-
-            let mut prep = Frame::none()
-                .fill(glass(if is_light() { 222 } else { 226 }))
-                .stroke(Stroke::new(1.0_f32, glass_stroke()))
-                .rounding(Rounding::same(14.0))
-                .shadow(Shadow {
-                    offset: vec2(0.0, 4.0),
-                    blur: 14.0,
-                    spread: 0.0,
-                    color: Color32::from_black_alpha(shadow_alpha(78)),
-                })
-                .multiply_with_opacity(opacity)
-                .inner_margin(Margin::symmetric(10.0, 4.0))
-                .begin(ui);
-
-            prep.content_ui.set_opacity(opacity);
-            let p = prep.content_ui.painter();
-            let frm_ms = info.telemetry.decode_ms;
-            let loss_pct = info.telemetry.loss_rate_pct;
-            let frm_col = decode_color(frm_ms);
-            let loss_col = loss_color(loss_pct);
-
-            let segs: [(String, Color32, bool); 6] = [
-                (link_short.to_string(), link_col, false),
-                (format!("{:.1}ms", info.rtt_ms), rtt_col, true),
-                (format!("{:.1}ms frm", frm_ms), frm_col, true),
-                (format!("{:.1}% loss", loss_pct), loss_col, true),
-                (format!("{:.0} FPS", info.fps), TEXT(), true),
-                (format_compact_rate(info.mbps), TEXT_2(), true),
-            ];
-            let galleys: Vec<_> = segs
-                .iter()
-                .map(|(txt, col, is_mono)| {
-                    (
-                        p.layout_no_wrap(
-                            txt.clone(),
-                            if *is_mono { mono(11.0) } else { semibold(11.0) },
-                            *col,
-                        ),
-                        *col,
-                    )
-                })
-                .collect();
-            let sep_w = 13.0;
-            let content_w = 12.0
-                + galleys.iter().map(|(g, _)| g.size().x).sum::<f32>()
-                + sep_w * (galleys.len().saturating_sub(1) as f32);
-
-            let (rect, resp) =
-                prep.content_ui
-                    .allocate_exact_size(vec2(content_w, 20.0), Sense::click_and_drag());
-            if prep.content_ui.is_rect_visible(rect) {
-                let cy = rect.center().y;
-                let mut x = rect.left();
-                let dot_col = if loss_pct >= 3.0 || info.rtt_ms >= 120.0 {
-                    RED()
-                } else if loss_pct >= 1.0 || info.rtt_ms >= 60.0 {
-                    AMBER()
-                } else {
-                    link_col
-                };
-                widgets::glow_dot(
-                    &mut prep.content_ui,
-                    Pos2::new(x + 3.5, cy),
-                    3.0,
-                    dot_col,
-                    false,
-                );
-                x += 12.0;
-
-                let p = prep.content_ui.painter();
-                for (i, (g, col)) in galleys.into_iter().enumerate() {
-                    if i > 0 {
-                        let sx = snap_px(x + sep_w * 0.5, ppp);
-                        p.line_segment(
-                            [Pos2::new(sx, cy - 5.0), Pos2::new(sx, cy + 5.0)],
-                            Stroke::new(1.0 / ppp, BORDER()),
-                        );
-                        x += sep_w;
-                    }
-                    let gw = g.size().x;
-                    p.galley(Pos2::new(x, cy - g.size().y * 0.5), g, col);
-                    x += gw;
-                }
-            }
-            if ui_state.hud.net_overlay_dragging {
-                ctx.set_cursor_icon(CursorIcon::Grabbing);
-            } else if resp.hovered() {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if resp.dragged() {
-                dragged_delta = Some(resp.drag_delta());
-            } else if resp.drag_stopped() {
-                drag_stopped = true;
-            }
-            if resp.double_clicked() {
-                reset_pos = true;
-            } else if resp.clicked() {
-                clicked = true;
-            }
-            resp.on_hover_text("常驻网络状态 · 点击展开双曲线与诊断面板 · 拖拽移动 · 双击回右上角");
-
-            out_rect = prep.end(ui).rect;
-        });
-
-    if reset_pos {
-        ui_state.hud.net_overlay_pos = None;
-        ui_state.hud.net_overlay_dragging = false;
-    } else if let Some(delta) = dragged_delta {
-        let base = ui_state.hud.net_overlay_pos.unwrap_or(pos);
-        ui_state.hud.net_overlay_pos =
-            Some(clamp_hud_pos(screen, base + delta, out_rect.size(), ppp));
-        ui_state.hud.net_overlay_dragging = true;
-    } else if drag_stopped {
-        ui_state.hud.net_overlay_dragging = false;
-    }
-    if clicked {
-        let next = !ui_state.hud.show_stats;
-        ui_state.hud.close_all_popovers();
-        ui_state.hud.show_stats = next;
-    }
-
-    let measured = out_rect.size();
-    if (measured - ui_state.hud.net_overlay_size).length() > 1.5 {
-        ui_state.hud.net_overlay_size = measured;
-        ctx.request_repaint();
-    }
-    ctx.data_mut(|d| d.insert_temp(overlay_id.with("rect"), out_rect));
-    out_rect
+    rect
 }
 
 /// 实时网络与性能监控浮层（376px 宽：RTT + 码率/丢包双趋势图 + 2×4 核心指标 + 智能诊断与一键调画质）
@@ -1703,7 +1644,7 @@ fn render_stats_popover(
                             ui_state.hud.show_net_overlay,
                             CYAN(),
                         )
-                        .on_hover_text("在屏幕右上角常驻显示极简网络状态条（仿 UU 远程）")
+                        .on_hover_text("在画面右下角纯叠加显示极简网络状态（鼠标完全穿透，不遮挡操作）")
                         .clicked()
                         {
                             ui_state.hud.show_net_overlay = !ui_state.hud.show_net_overlay;
@@ -2079,7 +2020,7 @@ fn render_more_popover(
                     ui,
                     Icon::Pulse,
                     "常驻显示网络状态",
-                    Some("右上角常驻显示 链路 / ms / frm / 丢包 / FPS / 码率"),
+                    Some("右下角纯叠加显示延迟、丢包与帧率（鼠标穿透）"),
                     &mut ui_state.hud.show_net_overlay,
                 )
                 .changed()
@@ -2130,7 +2071,6 @@ fn render_more_popover(
                         if compact_pill_btn(ui, "复位位置", false, TEXT_2()).clicked() {
                             ui_state.hud.pos = None;
                             ui_state.hud.dock_edge = HudDockEdge::Top;
-                            ui_state.hud.net_overlay_pos = None;
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             widgets::text(

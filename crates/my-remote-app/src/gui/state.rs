@@ -22,7 +22,7 @@ pub struct UiPrefs {
     pub theme_mode: ThemeMode,
     #[serde(default)]
     pub accent: AccentPreset,
-    /// UU 远程同款：是否在远控窗口常驻显示精简网络状态悬浮条（RTT / frm / loss / FPS / Mbps）
+    /// UU 远程同款：是否在远控窗口右下角纯叠加显示极简网络状态 OSD（鼠标完全穿透）
     #[serde(default)]
     pub show_net_overlay: bool,
     /// UU 远程同款：全屏模式下自动隐藏主悬浮窗（鼠标贴近顶边边缘丝滑呼出）
@@ -161,7 +161,7 @@ pub struct HudState {
     pub show_privacy: bool,
     /// 是否展开「更多与工具」浮层面板（释键 / CAD / 只读 / 悬浮窗偏好）
     pub show_more: bool,
-    /// UU 远程同款：是否在屏幕上常驻独立的极简网络与性能状态浮条
+    /// UU 远程同款：是否在画面右下角纯叠加显示极简网络与性能状态 OSD（鼠标完全穿透）
     pub show_net_overlay: bool,
     /// UU 远程同款：全屏时自动隐藏主悬浮窗（仅保留顶部极细呼吸条，鼠标贴顶即呼出）
     pub auto_hide_fullscreen: bool,
@@ -175,12 +175,6 @@ pub struct HudState {
     pub last_size: Vec2,
     /// 是否正在拖拽主悬浮窗
     pub dragging: bool,
-    /// 独立常驻网络监控浮条的自定义位置；None 表示默认右上角
-    pub net_overlay_pos: Option<Pos2>,
-    /// 常驻网络监控浮条最近一帧尺寸
-    pub net_overlay_size: Vec2,
-    /// 是否正在拖拽常驻网络监控浮条
-    pub net_overlay_dragging: bool,
     /// 延迟曲线历史样本（最多 40 点，500ms 采样 -> 20 秒滑窗）
     pub rtt_history: VecDeque<f32>,
     /// 实时码率历史样本（Mbps，最多 40 点）
@@ -210,9 +204,6 @@ impl Default for HudState {
             pos: None,
             last_size: Vec2::new(560.0, 42.0),
             dragging: false,
-            net_overlay_pos: None,
-            net_overlay_size: Vec2::new(360.0, 28.0),
-            net_overlay_dragging: false,
             rtt_history: VecDeque::with_capacity(40),
             mbps_history: VecDeque::with_capacity(40),
             loss_history: VecDeque::with_capacity(40),
@@ -253,7 +244,7 @@ impl HudState {
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.dragging || self.net_overlay_dragging
+        self.dragging
     }
 
     pub fn reset_for_session(&mut self) {
@@ -262,8 +253,6 @@ impl HudState {
         self.dock_edge = HudDockEdge::Top;
         self.pos = None;
         self.dragging = false;
-        self.net_overlay_pos = None;
-        self.net_overlay_dragging = false;
         self.rtt_history.clear();
         self.mbps_history.clear();
         self.loss_history.clear();

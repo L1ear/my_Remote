@@ -1408,7 +1408,6 @@ impl HybridGuiController {
                     } else {
                         sess.ui_state.middle_dragging = false;
                         sess.ui_state.hud.dragging = false;
-                        sess.ui_state.hud.net_overlay_dragging = false;
                         if self.focused_session == Some(window_id) {
                             self.focused_session = None;
                             if let Some(hook) = &self.kbd_hook {

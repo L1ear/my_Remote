@@ -1037,27 +1037,61 @@ fn hud_edge_snap_and_stream_health_diagnostics() {
     let (_, edge) = super::hud::snap_hud_to_edge(screen, egui::pos2(300.0, 240.0), bar_sz, 1.0);
     assert_eq!(edge, state::HudDockEdge::Floating);
 
-    // 常驻网络浮条避让逻辑：宽屏 / 收起态居右上角；窄屏与展开悬浮窗冲突时自动下移或切右下角，绝不遮挡按钮
-    let overlay_sz = egui::vec2(320.0, 28.0);
+    // 右下角纯叠加网络 OSD 坐标固定贴近右下角，绝不与顶部悬浮窗或浮层冲突
+    let overlay_sz = egui::vec2(310.0, 22.0);
     let wide = egui::Rect::from_min_max(egui::pos2(0.0, 36.0), egui::pos2(1920.0, 1080.0));
-    let wide_hud = egui::Rect::from_min_size(egui::pos2(600.0, 44.0), egui::vec2(720.0, 42.0));
-    let p_wide = super::hud::compute_net_overlay_pos(wide, overlay_sz, Some(wide_hud), false, 1.0);
-    assert_eq!(p_wide, egui::pos2(1590.0, 44.0));
-
+    assert_eq!(
+        super::hud::compute_net_overlay_pos(wide, overlay_sz, 1.0),
+        egui::pos2(1920.0 - 310.0 - 10.0, 1080.0 - 22.0 - 10.0)
+    );
     let narrow = egui::Rect::from_min_max(egui::pos2(0.0, 36.0), egui::pos2(1180.0, 740.0));
-    let narrow_hud = egui::Rect::from_min_size(egui::pos2(220.0, 44.0), egui::vec2(740.0, 42.0));
-    let p_below =
-        super::hud::compute_net_overlay_pos(narrow, overlay_sz, Some(narrow_hud), false, 1.0);
-    assert!(!narrow_hud.intersects(egui::Rect::from_min_size(p_below, overlay_sz)));
-    assert_eq!(p_below.y, narrow_hud.bottom() + 8.0);
+    assert_eq!(
+        super::hud::compute_net_overlay_pos(narrow, overlay_sz, 1.0),
+        egui::pos2(1180.0 - 310.0 - 10.0, 740.0 - 22.0 - 10.0)
+    );
 
-    let p_bottom =
-        super::hud::compute_net_overlay_pos(narrow, overlay_sz, Some(narrow_hud), true, 1.0);
-    assert_eq!(p_bottom.y, narrow.bottom() - overlay_sz.y - 10.0);
-
-    let orb_hud = egui::Rect::from_min_size(egui::pos2(6.0, 310.0), egui::vec2(40.0, 40.0));
-    let p_orb = super::hud::compute_net_overlay_pos(narrow, overlay_sz, Some(orb_hud), false, 1.0);
-    assert_eq!(p_orb, egui::pos2(narrow.right() - overlay_sz.x - 10.0, narrow.top() + 8.0));
+    // 验证右下角网络 OSD 为纯叠加绘制，鼠标悬停其上时 100% 穿透（is_pointer_over_area / wants_pointer_input 均为 false）
+    let snap = mock_populated_snapshot();
+    let info = mock_connected_info();
+    let engine = dummy_engine(snap.clone());
+    let ctx = egui::Context::default();
+    theme::configure_fonts(&ctx);
+    theme::configure_theme(&ctx);
+    let mut ui_state = state::UiLocalState::new_session(
+        &snap.config,
+        Some(&info.host_ip),
+        state::AppearanceState {
+            theme_mode: state::ThemeMode::Dark,
+            accent: theme::AccentPreset::Blue,
+            system_dark: true,
+        },
+    );
+    ui_state.hud.show_net_overlay = true;
+    let osd_probe = egui::pos2(1180.0 - 40.0, 740.0 - 18.0);
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1180.0, 740.0),
+        )),
+        events: vec![egui::Event::PointerMoved(osd_probe)],
+        time: Some(1.0),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |c| {
+        render_session_overlay(
+            c,
+            &info,
+            &mut ui_state,
+            &engine,
+            false,
+            Some((1180, 740)),
+            PhysicalSize::new(1180, 740),
+        );
+    });
+    assert!(
+        !ctx.is_pointer_over_area() && !ctx.wants_pointer_input(),
+        "bottom-right network OSD must remain click-through"
+    );
 
     assert_eq!(super::hud::format_duration_hms(65), "01:05");
     assert_eq!(super::hud::format_duration_hms(3661), "01:01:01");
