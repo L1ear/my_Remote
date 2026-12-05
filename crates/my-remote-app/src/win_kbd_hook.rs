@@ -8,12 +8,12 @@
 //! 2. 通过 256-bit `intercepted` 按下位图精确配对：切入窗口前已按住的键（如 `Win+1` / `Alt+Tab` / `Ctrl+点击`）
 //!    其 `KEYUP` 必放行给本机，彻底杜绝本机修饰键卡死；
 //! 3. 精准忽略本程序自身 `LUCIDESK_INJECTED_EXTRA_INFO` 回环注入与 IME `VK_PACKET`，不再误伤改键工具/嵌套远控；
-//! 4. 支持零断档原位重挂（`WM_REHOOK` + 聚焦空闲期定时保活），始终抢占 Windows `WH_KEYBOARD_LL` 钩子链首位，
-//!    防止 PixPin / Snipaste / PowerToys 等工具后发重挂钩子抢走 `Ctrl+T` 等全局热键；
+//! 4. 独立高优消息泵线程挂载真实 `HWND_MESSAGE` 隐藏消息窗，通过 `PostMessageW(WM_REHOOK)` 仅在切回焦点、
+//!    切换全屏、恢复热键或检测到穿透时先摘后挂提升至 `WH_KEYBOARD_LL` 链首位，避免后台定时器高频重挂触发安全策略；
 //! 5. 永不吞掉 `Ctrl+Alt+Del` 与音量/媒体键；保留 `Ctrl+Alt+F11`（全屏）、`Ctrl+Alt+F10`（缩放）、
 //!    `Ctrl+Alt+Pause`（兼容 `VK_PAUSE` 与 `VK_CANCEL`，开关热键透传）及可平移时的 `ScrollLock` 作为本地动作，
 //!    并严格屏蔽长按自动连发（Auto-Repeat）；
-//! 6. 独立高优消息泵线程先调用 `PeekMessageW` 确保消息队列已创建后再对外返回，回调内零阻塞锁、微秒级返回。
+//! 6. 回调内零阻塞锁、微秒级返回，并持续记录回调/拦截/最近决策遥测供诊断日志排查。
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
@@ -30,6 +30,9 @@ pub struct HookTelemetry {
     pub callback_count: u64,
     pub intercepted_count: u64,
     pub rehook_count: u64,
+    pub alive: bool,
+    pub last_vk: u32,
+    pub last_decision: u8,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -259,27 +262,36 @@ mod imp {
     };
     use crate::keyboard::win_vk_to_logical;
     use my_remote_proto::InputEvent;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-    use std::sync::{mpsc, Arc, OnceLock, RwLock};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
+    use std::sync::{mpsc, Arc, Once, OnceLock, RwLock};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
         GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW, KillTimer,
-        PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, GA_ROOTOWNER, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_EXTENDED,
-        MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_TIMER, WM_USER,
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GetAncestor, GetForegroundWindow, GetMessageW, PeekMessageW, PostMessageW,
+        PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, GA_ROOTOWNER, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN,
+        LLKHF_EXTENDED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+        WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WNDCLASSW,
     };
 
-    const WM_REHOOK: u32 = WM_USER + 1;
-    const REHOOK_TIMER_MS: u32 = 2500;
-    const REHOOK_DEBOUNCE_MS: u64 = 150;
+    const HOOK_WINDOW_CLASS: PCWSTR = w!("Lucidesk_KbdHookMsg_v1");
+    const WM_REHOOK: u32 = WM_APP + 1;
+    const WM_STOP_HOOK: u32 = WM_APP + 2;
+    const REHOOK_DEBOUNCE_MS: u64 = 400;
+
+    const DEC_PASS_THROUGH: u8 = 1;
+    const DEC_SWALLOW_ONLY: u8 = 2;
+    const DEC_FORWARD_REMOTE: u8 = 3;
+    const DEC_LOCAL_ACTION: u8 = 4;
+    const DEC_IGNORED: u8 = 5;
 
     struct HookDispatch {
         send_input: Arc<dyn Fn(InputEvent) + Send + Sync>,
@@ -289,15 +301,40 @@ mod imp {
     static HOOK_GEN: AtomicU64 = AtomicU64::new(0);
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static CAN_PAN: AtomicBool = AtomicBool::new(false);
+    static HOOK_ALIVE: AtomicBool = AtomicBool::new(false);
     static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
     static CALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
     static INTERCEPTED_COUNT: AtomicU64 = AtomicU64::new(0);
     static REHOOK_COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST_VK: AtomicU32 = AtomicU32::new(0);
+    static LAST_DECISION: AtomicU8 = AtomicU8::new(0);
     static TRACKER: HookKeyTracker = HookKeyTracker::new();
     static DISPATCH: OnceLock<RwLock<Option<Arc<HookDispatch>>>> = OnceLock::new();
 
     fn dispatch_slot() -> &'static RwLock<Option<Arc<HookDispatch>>> {
         DISPATCH.get_or_init(|| RwLock::new(None))
+    }
+
+    unsafe extern "system" fn hook_msg_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, w_param, l_param)
+    }
+
+    fn ensure_hook_msg_class_registered(hinst: HINSTANCE) {
+        static REGISTER_ONCE: Once = Once::new();
+        REGISTER_ONCE.call_once(|| unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(hook_msg_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: HOOK_WINDOW_CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
     }
 
     unsafe fn fg_matches_target(target: isize) -> bool {
@@ -322,17 +359,21 @@ mod imp {
     }
 
     unsafe fn rehook_in_place(hook: &mut HHOOK, hmod: Option<HINSTANCE>) -> bool {
-        // 同步在 GetMessageW 循环间隙内先装新钩子再摘旧钩子：
-        // 1. 新钩子立刻排到 Windows WH_KEYBOARD_LL 链最前端（压制 PixPin / Snipaste / PowerToys 后发抢占）；
-        // 2. 同一线程在重入 GetMessageW 前不会触发回调，做到 0ms 空窗、0 重复触发；若安装失败则保留旧钩子。
+        // 先干净摘除旧钩子再重挂，绝不同时在同一线程挂载两个相同回调的 WH_KEYBOARD_LL 句柄，
+        // 避免 Windows 钩子链重复登记或引发安全软件异常拦截。
+        if !hook.is_invalid() {
+            let _ = UnhookWindowsHookEx(*hook);
+            *hook = HHOOK::default();
+        }
         match install_ll_hook(hmod) {
             Ok(new_hook) => {
-                let _ = UnhookWindowsHookEx(*hook);
                 *hook = new_hook;
+                HOOK_ALIVE.store(true, Ordering::Release);
                 REHOOK_COUNT.fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(e) => {
+                HOOK_ALIVE.store(false, Ordering::Release);
                 tracing::warn!("原位提升 Windows 低级键盘钩子优先级失败: {e}");
                 false
             }
@@ -351,15 +392,20 @@ mod imp {
             CALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
 
             let kb = *(l_param.0 as *const KBDLLHOOKSTRUCT);
+            LAST_VK.store(kb.vkCode, Ordering::Relaxed);
 
             if should_ignore_ll_event(kb.vkCode, kb.dwExtraInfo) {
+                LAST_DECISION.store(DEC_IGNORED, Ordering::Relaxed);
                 return CallNextHookEx(None, n_code, w_param, l_param);
             }
 
             let pressed = match w_param.0 as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => true,
                 WM_KEYUP | WM_SYSKEYUP => false,
-                _ => return CallNextHookEx(None, n_code, w_param, l_param),
+                _ => {
+                    LAST_DECISION.store(DEC_IGNORED, Ordering::Relaxed);
+                    return CallNextHookEx(None, n_code, w_param, l_param);
+                }
             };
 
             let target = TARGET_HWND.load(Ordering::Acquire);
@@ -385,12 +431,17 @@ mod imp {
             );
 
             match decision {
-                HookDecision::PassThrough => CallNextHookEx(None, n_code, w_param, l_param),
+                HookDecision::PassThrough => {
+                    LAST_DECISION.store(DEC_PASS_THROUGH, Ordering::Relaxed);
+                    CallNextHookEx(None, n_code, w_param, l_param)
+                }
                 HookDecision::SwallowOnly => {
+                    LAST_DECISION.store(DEC_SWALLOW_ONLY, Ordering::Relaxed);
                     INTERCEPTED_COUNT.fetch_add(1, Ordering::Relaxed);
                     LRESULT(1)
                 }
                 HookDecision::LocalAction(action) => {
+                    LAST_DECISION.store(DEC_LOCAL_ACTION, Ordering::Relaxed);
                     if let Some(dispatch) = dispatch_slot()
                         .try_read()
                         .ok()
@@ -403,6 +454,7 @@ mod imp {
                     LRESULT(1)
                 }
                 HookDecision::ForwardToRemote { pressed } => {
+                    LAST_DECISION.store(DEC_FORWARD_REMOTE, Ordering::Relaxed);
                     let Some(logical) = mapped else {
                         return CallNextHookEx(None, n_code, w_param, l_param);
                     };
@@ -428,6 +480,7 @@ mod imp {
     pub struct WinKeyboardHook {
         gen: u64,
         thread_id: u32,
+        msg_hwnd: isize,
         join: Option<JoinHandle<()>>,
     }
 
@@ -441,9 +494,12 @@ mod imp {
             TARGET_HWND.store(target_hwnd, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
             CAN_PAN.store(false, Ordering::Release);
+            HOOK_ALIVE.store(false, Ordering::Release);
             CALLBACK_COUNT.store(0, Ordering::Relaxed);
             INTERCEPTED_COUNT.store(0, Ordering::Relaxed);
             REHOOK_COUNT.store(0, Ordering::Relaxed);
+            LAST_VK.store(0, Ordering::Relaxed);
+            LAST_DECISION.store(0, Ordering::Relaxed);
             TRACKER.reset();
             if let Ok(mut guard) = dispatch_slot().write() {
                 *guard = Some(Arc::new(HookDispatch {
@@ -452,45 +508,69 @@ mod imp {
                 }));
             }
 
-            let (tx, rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+            let (tx, rx) = mpsc::sync_channel::<Result<(u32, isize, isize), String>>(1);
             let join = std::thread::Builder::new()
                 .name("my-remote-kbd-hook".to_string())
                 .spawn(move || unsafe {
                     // 提高低级钩子消息泵线程优先级，避免渲染/解码瞬时高负载导致超过 Windows LowLevelHooksTimeout 被静默卸载
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                     let tid = GetCurrentThreadId();
+                    let hmod = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+
+                    // 创建真实 HWND_MESSAGE 隐藏消息窗，让 Win32 线程拥有正规窗口消息队列与可靠的 PostMessageW 投递
+                    let msg_hwnd = hmod.and_then(|hinst| {
+                        ensure_hook_msg_class_registered(hinst);
+                        CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            HOOK_WINDOW_CLASS,
+                            w!(""),
+                            WINDOW_STYLE(0),
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(HWND_MESSAGE),
+                            None,
+                            Some(hinst),
+                            None,
+                        )
+                        .ok()
+                    });
                     let mut msg = MSG::default();
-                    // 强制先创建线程消息队列，防止极端快速 Drop 时 PostThreadMessageW(WM_QUIT) 失败导致 join 死锁
                     let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
 
-                    let hmod = GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
                     let mut hook = match install_ll_hook(hmod) {
                         Ok(h) => h,
                         Err(e) => {
+                            if let Some(hwnd) = msg_hwnd {
+                                let _ = DestroyWindow(hwnd);
+                            }
                             let _ = tx.send(Err(e));
                             return;
                         }
                     };
-                    let timer_id = SetTimer(None, 0, REHOOK_TIMER_MS, None);
+                    HOOK_ALIVE.store(true, Ordering::Release);
                     let mut last_rehook = Instant::now();
-                    let _ = tx.send(Ok(tid));
+                    let msg_hwnd_raw = msg_hwnd.map_or(0, |h| h.0 as isize);
+                    let hook_raw = hook.0 as isize;
+                    let _ = tx.send(Ok((tid, msg_hwnd_raw, hook_raw)));
 
-                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                        if msg.message == WM_REHOOK {
-                            if last_rehook.elapsed() >= Duration::from_millis(REHOOK_DEBOUNCE_MS) {
-                                if rehook_in_place(&mut hook, hmod) {
-                                    last_rehook = Instant::now();
-                                }
-                            }
-                            continue;
+                    let mut stopped_cleanly = false;
+                    let exit_code = loop {
+                        let ret = GetMessageW(&mut msg, None, 0, 0).0;
+                        if ret <= 0 {
+                            break ret;
                         }
-                        if timer_id != 0 && msg.message == WM_TIMER && msg.wParam.0 == timer_id {
-                            // 仅在远控窗口位于前台、热键透传开启且当前无按键按下时，定时重挂钩子至链首，
-                            // 防止 PixPin / Snipaste / PowerToys 等后台定时器重挂钩子把我们挤出首位。
-                            if ACTIVE.load(Ordering::Acquire)
-                                && fg_matches_target(TARGET_HWND.load(Ordering::Acquire))
-                                && !TRACKER.has_any_held()
-                                && last_rehook.elapsed() >= Duration::from_millis(REHOOK_TIMER_MS as u64 / 2)
+                        if msg.message == WM_STOP_HOOK {
+                            stopped_cleanly = true;
+                            break 0;
+                        }
+                        if msg.message == WM_REHOOK {
+                            let need_recover = hook.is_invalid();
+                            if need_recover
+                                || (!TRACKER.has_any_held()
+                                    && last_rehook.elapsed()
+                                        >= Duration::from_millis(REHOOK_DEBOUNCE_MS))
                             {
                                 if rehook_in_place(&mut hook, hmod) {
                                     last_rehook = Instant::now();
@@ -500,20 +580,37 @@ mod imp {
                         }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                    };
+
+                    if HOOK_GEN.load(Ordering::Acquire) == gen {
+                        HOOK_ALIVE.store(false, Ordering::Release);
                     }
-                    if timer_id != 0 {
-                        let _ = KillTimer(None, timer_id);
+                    if !hook.is_invalid() {
+                        let _ = UnhookWindowsHookEx(hook);
                     }
-                    let _ = UnhookWindowsHookEx(hook);
+                    if let Some(hwnd) = msg_hwnd {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    if !stopped_cleanly && exit_code < 0 {
+                        tracing::warn!(
+                            "Windows 低级键盘钩子消息泵异常退出 (tid={tid}, gen={gen}, ret={exit_code})"
+                        );
+                    }
                 })
                 .map_err(|e| format!("创建键盘钩子线程失败: {e}"))?;
 
             match rx.recv() {
-                Ok(Ok(thread_id)) => {
-                    tracing::info!("已安装 Windows 低级键盘钩子 (tid={thread_id}, gen={gen})");
+                Ok(Ok((thread_id, msg_hwnd, hook_raw))) => {
+                    tracing::info!(
+                        "已安装 Windows 低级键盘钩子 (tid={thread_id}, gen={gen}, msg_hwnd=0x{:x}, hhook=0x{:x}, elevated={})",
+                        msg_hwnd as usize,
+                        hook_raw as usize,
+                        crate::engine::is_process_elevated()
+                    );
                     Ok(Self {
                         gen,
                         thread_id,
+                        msg_hwnd,
                         join: Some(join),
                     })
                 }
@@ -554,8 +651,21 @@ mod imp {
         /// 将本钩子原位提升至 Windows `WH_KEYBOARD_LL` 链首位（压制 PixPin / Snipaste 等后装钩子）
         pub fn promote_to_front(&self) {
             unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_REHOOK, WPARAM(0), LPARAM(0));
+                if self.msg_hwnd != 0 {
+                    let _ = PostMessageW(
+                        Some(HWND(self.msg_hwnd as *mut core::ffi::c_void)),
+                        WM_REHOOK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                } else {
+                    let _ = PostThreadMessageW(self.thread_id, WM_REHOOK, WPARAM(0), LPARAM(0));
+                }
             }
+        }
+
+        pub fn is_alive(&self) -> bool {
+            HOOK_GEN.load(Ordering::Acquire) == self.gen && HOOK_ALIVE.load(Ordering::Acquire)
         }
 
         pub fn callback_count(&self) -> u64 {
@@ -567,6 +677,9 @@ mod imp {
                 callback_count: CALLBACK_COUNT.load(Ordering::Relaxed),
                 intercepted_count: INTERCEPTED_COUNT.load(Ordering::Relaxed),
                 rehook_count: REHOOK_COUNT.load(Ordering::Relaxed),
+                alive: self.is_alive(),
+                last_vk: LAST_VK.load(Ordering::Relaxed),
+                last_decision: LAST_DECISION.load(Ordering::Relaxed),
             }
         }
     }
@@ -576,6 +689,7 @@ mod imp {
             if HOOK_GEN.load(Ordering::Acquire) == self.gen {
                 ACTIVE.store(false, Ordering::Release);
                 CAN_PAN.store(false, Ordering::Release);
+                HOOK_ALIVE.store(false, Ordering::Release);
                 TRACKER.reset();
                 TARGET_HWND.store(0, Ordering::Release);
                 if let Ok(mut guard) = dispatch_slot().write() {
@@ -583,6 +697,14 @@ mod imp {
                 }
             }
             unsafe {
+                if self.msg_hwnd != 0 {
+                    let _ = PostMessageW(
+                        Some(HWND(self.msg_hwnd as *mut core::ffi::c_void)),
+                        WM_STOP_HOOK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
                 let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
             }
             if let Some(j) = self.join.take() {
@@ -616,6 +738,10 @@ mod imp {
         pub fn set_can_pan(&self, _can_pan: bool) {}
 
         pub fn promote_to_front(&self) {}
+
+        pub fn is_alive(&self) -> bool {
+            false
+        }
 
         pub fn callback_count(&self) -> u64 {
             0
@@ -864,19 +990,22 @@ mod tests {
         use std::sync::Arc;
         let hook = WinKeyboardHook::start(0, Arc::new(|_| {}), Arc::new(|_| {}))
             .expect("Windows WH_KEYBOARD_LL hook should install cleanly");
+        assert!(hook.is_alive());
+        assert!(hook.telemetry().alive);
         hook.set_target_hwnd(0);
         hook.set_can_pan(false);
         hook.set_active(false);
-        // 超过防抖间隔后触发原位重挂，验证 WM_REHOOK 零断档重挂生效且不阻塞
-        std::thread::sleep(std::time::Duration::from_millis(180));
+        // 超过防抖间隔后触发先摘后挂原位重挂，验证 HWND_MESSAGE 通道投递 WM_REHOOK 生效且不阻塞
+        std::thread::sleep(std::time::Duration::from_millis(430));
         hook.promote_to_front();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while hook.telemetry().rehook_count == 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let t = hook.telemetry();
         assert!(
-            hook.telemetry().rehook_count >= 1,
-            "WM_REHOOK should promote WH_KEYBOARD_LL in place"
+            t.rehook_count >= 1 && t.alive,
+            "WM_REHOOK should cleanly re-install WH_KEYBOARD_LL via HWND_MESSAGE"
         );
         let _ = hook.callback_count();
         drop(hook);

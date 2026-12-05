@@ -379,6 +379,26 @@ fn keyboard(key: LogicalKey) -> Result<KEYBDINPUT> {
         }
         return Ok(ki);
     }
+    // Alt / Tab 在全键盘布局下均对应固定 PS/2 Set-1 硬件扫描码（0x38 / 0xE038 / 0x0F）；
+    // 使用 KEYEVENTF_SCANCODE 注入可让 Windows 11 底层输入栈按物理键盘路径处理 Alt+Tab 任务切换器，避免纯 VK 路径误落菜单焦点。
+    match key {
+        AltLeft => {
+            ki.wScan = 0x38;
+            ki.dwFlags = KEYEVENTF_SCANCODE;
+            return Ok(ki);
+        }
+        AltRight => {
+            ki.wScan = 0x38;
+            ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
+            return Ok(ki);
+        }
+        Tab => {
+            ki.wScan = 0x0F;
+            ki.dwFlags = KEYEVENTF_SCANCODE;
+            return Ok(ki);
+        }
+        _ => {}
+    }
     ki.wVk = match key {
         Char(ch) if ch.is_ascii_alphanumeric() => VIRTUAL_KEY(ch.to_ascii_uppercase() as u16),
         Char(ch) => {
@@ -449,5 +469,23 @@ mod tests {
         let right = keyboard(LogicalKey::Raw(0xe01d)).unwrap();
         assert_eq!(right.wScan, 0x1d);
         assert!(right.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+    }
+
+    #[test]
+    fn alt_and_tab_use_hardware_scancode_for_windows_task_switcher() {
+        let lalt = keyboard(LogicalKey::AltLeft).unwrap();
+        assert_eq!(lalt.wVk.0, 0);
+        assert_eq!(lalt.wScan, 0x38);
+        assert_eq!(lalt.dwFlags, KEYEVENTF_SCANCODE);
+
+        let ralt = keyboard(LogicalKey::AltRight).unwrap();
+        assert_eq!(ralt.wVk.0, 0);
+        assert_eq!(ralt.wScan, 0x38);
+        assert_eq!(ralt.dwFlags, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY);
+
+        let tab = keyboard(LogicalKey::Tab).unwrap();
+        assert_eq!(tab.wVk.0, 0);
+        assert_eq!(tab.wScan, 0x0F);
+        assert_eq!(tab.dwFlags, KEYEVENTF_SCANCODE);
     }
 }

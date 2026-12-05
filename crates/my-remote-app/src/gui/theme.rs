@@ -719,7 +719,7 @@ pub fn configure_theme(ctx: &egui::Context) {
     style.spacing.window_margin = Margin::same(16.0);
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
-    style.spacing.tooltip_width = 320.0;
+    style.spacing.tooltip_width = 360.0;
     style.interaction.tooltip_delay = 0.25;
     style.interaction.selectable_labels = false;
     ctx.set_style(style);

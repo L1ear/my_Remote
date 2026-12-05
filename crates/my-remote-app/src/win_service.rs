@@ -804,8 +804,8 @@ mod imp {
         ERROR_SERVICE_EXISTS, HANDLE, NO_ERROR, WAIT_OBJECT_0,
     };
     use windows::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
-        TokenUIAccess, TOKEN_ALL_ACCESS,
+        DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, SetTokenInformation,
+        TokenPrimary, TokenSessionId, TokenUIAccess, TOKEN_ALL_ACCESS, TOKEN_QUERY,
     };
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::*;
@@ -1733,6 +1733,27 @@ mod imp {
     // 交互控制台会话 SYSTEM 助手 (`my-remote-app.exe service-host-worker`)
     // ────────────────────────────────────────────────────────────────────────
 
+    fn current_process_ui_access() -> Option<bool> {
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return None;
+            }
+            let mut val: u32 = 0;
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenUIAccess,
+                Some((&mut val as *mut u32).cast()),
+                std::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok.then_some(val != 0)
+        }
+    }
+
     pub fn run_service_host_worker(
         bind: SocketAddr,
         config_path: PathBuf,
@@ -1741,6 +1762,12 @@ mod imp {
         ensure_cwd_is_exe_dir();
         let _ = physical_pixels();
         let _ = my_remote_media::win_desktop::sync_thread_to_input_desktop();
+        tracing::info!(
+            "SYSTEM 被控助手启动 (pid={}, bind={}, actual_ui_access={:?})",
+            std::process::id(),
+            bind,
+            current_process_ui_access()
+        );
 
         let cfg = AppConfig::load_from(&config_path);
         AppConfig::set_active_host_config_path(config_path.clone());

@@ -65,16 +65,39 @@ pub fn icon_at(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response {
     resp
 }
 
-/// 带快捷键提示的精致 Tooltip
+/// 带快捷键提示的精致 Tooltip（长诊断文案自动换行，避免被单行截断省略）
 pub fn tip(resp: Response, title: &str, shortcut: Option<&str>) -> Response {
     resp.on_hover_ui(|ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            text(ui, title, font(12.5), TEXT());
-            if let Some(k) = shortcut {
-                kbd(ui, k);
-            }
-        });
+        ui.set_max_width(360.0);
+        if title.chars().count() > 24 {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                para(ui, title, font(12.5), TEXT());
+                if let Some(k) = shortcut {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("快捷键").font(font(11.0)).color(TEXT_3()),
+                            )
+                            .selectable(false),
+                        );
+                        kbd(ui, k);
+                    });
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add(
+                    egui::Label::new(egui::RichText::new(title).font(font(12.5)).color(TEXT()))
+                        .selectable(false),
+                );
+                if let Some(k) = shortcut {
+                    kbd(ui, k);
+                }
+            });
+        }
     })
 }
 

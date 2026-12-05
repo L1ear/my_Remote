@@ -687,7 +687,8 @@ impl HybridGuiController {
             return;
         };
 
-        let hook_installed = !cfg!(windows) || self.kbd_hook.is_some();
+        let hook_installed = !cfg!(windows)
+            || self.kbd_hook.as_ref().is_some_and(|hook| hook.is_alive());
         let hook_intercepted = self
             .kbd_hook
             .as_ref()
@@ -1734,37 +1735,46 @@ impl HybridGuiController {
                                 sess.ui_state.win_hook_leaked.saturating_add(1);
                             need_sync_hook = true;
                             need_promote_hook = true;
-                            let cur_cb = self
+                            let t = self
                                 .kbd_hook
                                 .as_ref()
-                                .map_or(0, |hook| hook.callback_count());
-                            let cur_intercepted = self
-                                .kbd_hook
-                                .as_ref()
-                                .map_or(0, |hook| hook.telemetry().intercepted_count);
+                                .map(|hook| hook.telemetry())
+                                .unwrap_or_default();
                             if self.kbd_hook.is_none()
+                                || !t.alive
                                 || (self.focused_session == Some(window_id)
-                                    && cur_cb == self.last_seen_hook_callbacks)
+                                    && t.callback_count == self.last_seen_hook_callbacks)
                             {
                                 tracing::warn!(
-                                    "检测到按键穿透至 winit（hook_present={}, cb={}, fg=0x{:x}, target=0x{:x}），触发钩子重建",
+                                    "检测到按键穿透至 winit（key={:?}, hook_present={}, alive={}, cb={}, intercepted={}, rehooks={}, last_vk=0x{:x}, last_dec={}, elevated={}, fg=0x{:x}, target=0x{:x}），触发钩子重建",
+                                    event.physical_key,
                                     self.kbd_hook.is_some(),
-                                    cur_cb,
+                                    t.alive,
+                                    t.callback_count,
+                                    t.intercepted_count,
+                                    t.rehook_count,
+                                    t.last_vk,
+                                    t.last_decision,
+                                    crate::engine::is_process_elevated(),
                                     foreground_native_hwnd(),
                                     window_native_hwnd(&sess.window),
                                 );
                                 need_reinstall_hook = true;
                             } else {
-                                if sess.ui_state.win_hook_leaked <= 3 {
+                                if sess.ui_state.win_hook_leaked <= 5 {
                                     tracing::warn!(
-                                        "检测到按键穿透至 winit 但钩子仍在回调（cb={}, intercepted={}, fg=0x{:x}, target=0x{:x}），原位重挂至链首",
-                                        cur_cb,
-                                        cur_intercepted,
+                                        "检测到按键穿透至 winit 但钩子仍在回调（key={:?}, cb={}, intercepted={}, rehooks={}, last_vk=0x{:x}, last_dec={}, fg=0x{:x}, target=0x{:x}），原位重挂至链首",
+                                        event.physical_key,
+                                        t.callback_count,
+                                        t.intercepted_count,
+                                        t.rehook_count,
+                                        t.last_vk,
+                                        t.last_decision,
                                         foreground_native_hwnd(),
                                         window_native_hwnd(&sess.window),
                                     );
                                 }
-                                self.last_seen_hook_callbacks = cur_cb;
+                                self.last_seen_hook_callbacks = t.callback_count;
                             }
                         }
                         let ctrl_alt = sess.modifiers.control_key() && sess.modifiers.alt_key();
@@ -1966,10 +1976,6 @@ impl HybridGuiController {
                         {
                             sess.ui_state.focused = true;
                             need_sync_hook = true;
-                            if sess.ui_state.captures_system_hotkeys(info.view_only) {
-                                // 点击远控画面时原位提升钩子至链首，防止刚切回时被 PixPin 等后装钩子抢先截胡
-                                need_promote_hook = true;
-                            }
                         }
                         if sess.egui_ctx.is_pointer_over_area()
                             || sess.egui_ctx.wants_pointer_input()
@@ -2172,6 +2178,12 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         el_builder.with_x11();
     }
     let event_loop = el_builder.build()?;
+    #[cfg(windows)]
+    {
+        // 本程序仅处理窗口事件、不消费 DeviceEvent；显式取消 winit 默认注册的键盘/鼠标 Raw Input，
+        // 避免 Windows 下 Raw Input 注册与 WH_KEYBOARD_LL 全局热键钩子产生兼容性干扰。
+        event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    }
 
     let initial_logical = LogicalSize::new(1180.0, 740.0);
     let mut wb = configure_frameless_window(
