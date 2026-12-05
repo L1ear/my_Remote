@@ -1341,17 +1341,23 @@ async fn video(
             // 常态 16ms 捕获节拍（60fps 极速响应）；当已有停稳 >= 120ms 的成熟瓦片正在分片排空时缩至 1ms，
             // 使整屏 4:4:4 锐化在 ~10ms（单次 VSync）内一气呵成，避免肉眼可见自上而下分块刷新条带，同时保留 1ms 抢占响应！
             let target_quality = quality_tx.as_ref().map(|tx| *tx.borrow());
-            if let Some(quality) = target_quality {
-                let interval = Duration::from_secs(1) / u32::from(quality.max_fps);
-                if let Some(wait) =
-                    last_capture_at.and_then(|last| interval.checked_sub(last.elapsed()))
-                {
-                    std::thread::sleep(wait);
+            if !actively_draining_refine {
+                if let Some(quality) = target_quality {
+                    let interval = Duration::from_secs(1) / u32::from(quality.max_fps);
+                    if let Some(wait) =
+                        last_capture_at.and_then(|last| interval.checked_sub(last.elapsed()))
+                    {
+                        std::thread::sleep(wait);
+                    }
                 }
-                last_capture_at = Some(Instant::now());
             }
             let poll_ms = if actively_draining_refine { 1 } else { 16 };
             let captured = capture.capture_in_place(poll_ms)?;
+            if captured.is_some() {
+                // 仅在真正采到新帧后记录节拍起点，避免 capture_in_place 自身阻塞/抖动吃掉帧间隔预算，
+                // 也避免静态空轮询误触发下一次真实画面变化的额外等待。
+                last_capture_at = Some(Instant::now());
+            }
             if let VideoOutput::Secondary { area, .. } = &output {
                 let current_area = capture.input_area();
                 if current_area != last_area {

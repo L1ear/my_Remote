@@ -302,9 +302,10 @@ mod tests {
                     .await?;
                 assert_eq!(listing.entries[0].key.name, "test.txt");
                 let next_frame: VideoFramePacket = read_framed_msg(&mut display_rx).await?;
+                let delta_us = next_frame.timestamp_us.saturating_sub(frame.timestamp_us);
                 assert!(
-                    next_frame.timestamp_us.saturating_sub(frame.timestamp_us) >= 60_000,
-                    "the secondary stream should honor its own 15 FPS limit"
+                    delta_us >= 60_000,
+                    "the secondary stream should honor its own 15 FPS limit (delta_us={delta_us})"
                 );
                 display_tx.finish()?;
                 drop(display_rx);
