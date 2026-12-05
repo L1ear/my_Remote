@@ -22,6 +22,18 @@ pub struct UiPrefs {
     pub theme_mode: ThemeMode,
     #[serde(default)]
     pub accent: AccentPreset,
+    /// UU 远程同款：是否在远控窗口常驻显示精简网络状态悬浮条（RTT / frm / loss / FPS / Mbps）
+    #[serde(default)]
+    pub show_net_overlay: bool,
+    /// UU 远程同款：全屏模式下自动隐藏主悬浮窗（鼠标贴近顶边边缘丝滑呼出）
+    #[serde(default)]
+    pub auto_hide_hud_fullscreen: bool,
+    /// 固定主悬浮窗亮度（不随鼠标移开自动淡化）
+    #[serde(default)]
+    pub pin_hud: bool,
+    /// 新建远控会话时默认以收起态贴边悬浮胶囊/悬浮球进入
+    #[serde(default)]
+    pub start_hud_collapsed: bool,
 }
 
 impl UiPrefs {
@@ -44,6 +56,27 @@ impl UiPrefs {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
+    }
+
+    pub fn save_hud_prefs(
+        show_net_overlay: bool,
+        auto_hide_hud_fullscreen: bool,
+        pin_hud: bool,
+        start_hud_collapsed: bool,
+    ) {
+        let mut prefs = Self::load();
+        if prefs.show_net_overlay == show_net_overlay
+            && prefs.auto_hide_hud_fullscreen == auto_hide_hud_fullscreen
+            && prefs.pin_hud == pin_hud
+            && prefs.start_hud_collapsed == start_hud_collapsed
+        {
+            return;
+        }
+        prefs.show_net_overlay = show_net_overlay;
+        prefs.auto_hide_hud_fullscreen = auto_hide_hud_fullscreen;
+        prefs.pin_hud = pin_hud;
+        prefs.start_hud_collapsed = start_hud_collapsed;
+        prefs.save();
     }
 }
 
@@ -76,22 +109,20 @@ impl AppearanceState {
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         if self.theme_mode != mode {
             self.theme_mode = mode;
-            UiPrefs {
-                theme_mode: self.theme_mode,
-                accent: self.accent,
-            }
-            .save();
+            let mut prefs = UiPrefs::load();
+            prefs.theme_mode = self.theme_mode;
+            prefs.accent = self.accent;
+            prefs.save();
         }
     }
 
     pub fn set_accent(&mut self, accent: AccentPreset) {
         if self.accent != accent {
             self.accent = accent;
-            UiPrefs {
-                theme_mode: self.theme_mode,
-                accent: self.accent,
-            }
-            .save();
+            let mut prefs = UiPrefs::load();
+            prefs.theme_mode = self.theme_mode;
+            prefs.accent = self.accent;
+            prefs.save();
         }
     }
 }
@@ -106,9 +137,19 @@ pub enum WindowCmd {
     Resize(winit::window::ResizeDirection),
 }
 
-/// 远控悬浮控制胶囊状态
+/// 悬浮控制窗边缘吸附停靠方位（仿 UU 远程：贴顶超薄胶囊 / 贴左右侧悬浮球 / 自由悬浮）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HudDockEdge {
+    #[default]
+    Top,
+    Left,
+    Right,
+    Floating,
+}
+
+/// 远控悬浮控制胶囊与常驻网络状态浮窗状态
 pub struct HudState {
-    /// true = 展开控制条；false = 极简胶囊标签
+    /// true = 展开控制条；false = 收起为贴边超薄胶囊 / 悬浮球
     pub expanded: bool,
     /// true = 固定高亮不自动淡出；false = 鼠标移开后平滑淡化
     pub pinned: bool,
@@ -118,14 +159,36 @@ pub struct HudState {
     pub show_display: bool,
     /// 是否展开「远端隐私与自动锁屏」安全浮层面板
     pub show_privacy: bool,
+    /// 是否展开「更多与工具」浮层面板（释键 / CAD / 只读 / 悬浮窗偏好）
+    pub show_more: bool,
+    /// UU 远程同款：是否在屏幕上常驻独立的极简网络与性能状态浮条
+    pub show_net_overlay: bool,
+    /// UU 远程同款：全屏时自动隐藏主悬浮窗（仅保留顶部极细呼吸条，鼠标贴顶即呼出）
+    pub auto_hide_fullscreen: bool,
+    /// 新建会话默认收起悬浮窗
+    pub start_collapsed: bool,
+    /// 当前边缘停靠方位（影响收起态形态与边缘吸附）
+    pub dock_edge: HudDockEdge,
     /// 用户拖拽后的自定义左上角逻辑坐标；None 表示吸附顶部居中
     pub pos: Option<Pos2>,
     /// 最近一帧测量的悬浮条尺寸，用于视口边界钳制
     pub last_size: Vec2,
-    /// 是否正在拖拽悬浮条
+    /// 是否正在拖拽主悬浮窗
     pub dragging: bool,
-    /// 延迟曲线历史样本（最多 32 点）
+    /// 独立常驻网络监控浮条的自定义位置；None 表示默认右上角
+    pub net_overlay_pos: Option<Pos2>,
+    /// 常驻网络监控浮条最近一帧尺寸
+    pub net_overlay_size: Vec2,
+    /// 是否正在拖拽常驻网络监控浮条
+    pub net_overlay_dragging: bool,
+    /// 延迟曲线历史样本（最多 40 点，500ms 采样 -> 20 秒滑窗）
     pub rtt_history: VecDeque<f32>,
+    /// 实时码率历史样本（Mbps，最多 40 点）
+    pub mbps_history: VecDeque<f32>,
+    /// 实时丢包率历史样本（%，最多 40 点）
+    pub loss_history: VecDeque<f32>,
+    /// 帧解码耗时历史样本（ms frm，最多 40 点）
+    pub decode_history: VecDeque<f32>,
     last_sample: Option<Instant>,
     /// 点击「释放按键」后的反馈高亮截止时间戳（egui input time）
     pub release_flash_until: f64,
@@ -139,10 +202,21 @@ impl Default for HudState {
             show_stats: false,
             show_display: false,
             show_privacy: false,
+            show_more: false,
+            show_net_overlay: false,
+            auto_hide_fullscreen: false,
+            start_collapsed: false,
+            dock_edge: HudDockEdge::Top,
             pos: None,
-            last_size: Vec2::new(600.0, 40.0),
+            last_size: Vec2::new(560.0, 42.0),
             dragging: false,
-            rtt_history: VecDeque::with_capacity(32),
+            net_overlay_pos: None,
+            net_overlay_size: Vec2::new(360.0, 28.0),
+            net_overlay_dragging: false,
+            rtt_history: VecDeque::with_capacity(40),
+            mbps_history: VecDeque::with_capacity(40),
+            loss_history: VecDeque::with_capacity(40),
+            decode_history: VecDeque::with_capacity(40),
             last_sample: None,
             release_flash_until: -10.0,
         }
@@ -150,30 +224,73 @@ impl Default for HudState {
 }
 
 impl HudState {
-    pub fn reset_for_session(&mut self) {
-        self.expanded = true;
+    pub fn apply_prefs(&mut self, prefs: &UiPrefs) {
+        self.show_net_overlay = prefs.show_net_overlay;
+        self.auto_hide_fullscreen = prefs.auto_hide_hud_fullscreen;
+        self.pinned = prefs.pin_hud;
+        self.start_collapsed = prefs.start_hud_collapsed;
+        self.expanded = !prefs.start_hud_collapsed;
+    }
+
+    pub fn persist_prefs(&self) {
+        UiPrefs::save_hud_prefs(
+            self.show_net_overlay,
+            self.auto_hide_fullscreen,
+            self.pinned,
+            self.start_collapsed,
+        );
+    }
+
+    pub fn close_all_popovers(&mut self) {
         self.show_stats = false;
         self.show_display = false;
         self.show_privacy = false;
+        self.show_more = false;
+    }
+
+    pub fn any_popover_open(&self) -> bool {
+        self.show_stats || self.show_display || self.show_privacy || self.show_more
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging || self.net_overlay_dragging
+    }
+
+    pub fn reset_for_session(&mut self) {
+        self.expanded = !self.start_collapsed;
+        self.close_all_popovers();
+        self.dock_edge = HudDockEdge::Top;
         self.pos = None;
         self.dragging = false;
+        self.net_overlay_pos = None;
+        self.net_overlay_dragging = false;
         self.rtt_history.clear();
+        self.mbps_history.clear();
+        self.loss_history.clear();
+        self.decode_history.clear();
         self.last_sample = None;
         self.release_flash_until = -10.0;
     }
 
-    pub fn record_rtt(&mut self, rtt_ms: f64) {
+    pub fn record_telemetry(&mut self, rtt_ms: f64, mbps: f64, loss_pct: f64, decode_ms: f64) {
         let should_push = self
             .last_sample
             .map(|t| t.elapsed() >= Duration::from_millis(500))
             .unwrap_or(true);
         if should_push {
             self.last_sample = Some(Instant::now());
-            if self.rtt_history.len() >= 32 {
-                self.rtt_history.pop_front();
-            }
-            self.rtt_history.push_back((rtt_ms as f32).max(0.0));
+            Self::push_ring(&mut self.rtt_history, (rtt_ms as f32).max(0.0));
+            Self::push_ring(&mut self.mbps_history, (mbps as f32).max(0.0));
+            Self::push_ring(&mut self.loss_history, (loss_pct as f32).clamp(0.0, 100.0));
+            Self::push_ring(&mut self.decode_history, (decode_ms as f32).max(0.0));
         }
+    }
+
+    fn push_ring(ring: &mut VecDeque<f32>, val: f32) {
+        if ring.len() >= 40 {
+            ring.pop_front();
+        }
+        ring.push_back(val);
     }
 }
 
@@ -198,6 +315,7 @@ pub struct UiLocalState {
     pub custom_cursor_tex: Option<(u64, egui::TextureHandle)>,
     pub request_toggle_fullscreen: bool,
     pub request_exit_fullscreen: bool,
+    pub request_open_file_transfer: bool,
     /// 主题偏好、强调色与当前系统是否为深色（跟随系统时使用）
     pub theme_mode: ThemeMode,
     pub accent: AccentPreset,
@@ -225,6 +343,7 @@ impl UiLocalState {
         appearance: AppearanceState,
     ) -> Self {
         let mut hud = HudState::default();
+        hud.apply_prefs(&UiPrefs::load());
         hud.reset_for_session();
         let peer = peer_ip.and_then(|ip| cfg.find_saved_peer(ip));
         let scale_mode = peer
@@ -248,6 +367,7 @@ impl UiLocalState {
             custom_cursor_tex: None,
             request_toggle_fullscreen: false,
             request_exit_fullscreen: false,
+            request_open_file_transfer: false,
             theme_mode: appearance.theme_mode,
             accent: appearance.accent,
             system_dark: appearance.system_dark,

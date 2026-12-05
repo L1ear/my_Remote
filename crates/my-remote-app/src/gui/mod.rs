@@ -1408,6 +1408,7 @@ impl HybridGuiController {
                     } else {
                         sess.ui_state.middle_dragging = false;
                         sess.ui_state.hud.dragging = false;
+                        sess.ui_state.hud.net_overlay_dragging = false;
                         if self.focused_session == Some(window_id) {
                             self.focused_session = None;
                             if let Some(hook) = &self.kbd_hook {
@@ -1483,10 +1484,12 @@ impl HybridGuiController {
                             display_info.desktop_size = fb.desktop_size;
                             display_info.fps = fb.fps;
                             display_info.mbps = fb.mbps;
+                            display_info.telemetry.decode_ms = fb.decode_ms;
                         } else if let Some(monitor) = info.monitors.iter().find(|m| m.id == id) {
                             display_info.desktop_size = (monitor.width, monitor.height);
                             display_info.fps = 0.0;
                             display_info.mbps = 0.0;
+                            display_info.telemetry.decode_ms = 0.0;
                         }
                         if sess.detached_display_id.is_some() {
                             display_info.host_name = format!("{} · 屏幕 {id}", info.host_name);
@@ -1689,6 +1692,10 @@ impl HybridGuiController {
                             fullscreen_changed = true;
                             need_promote_hook = true;
                         }
+                    }
+                    if sess.ui_state.request_open_file_transfer {
+                        sess.ui_state.request_open_file_transfer = false;
+                        (self.wake)(GuiWake::OpenFileTransfer);
                     }
 
                     if !request_close_session && !fullscreen_changed {
@@ -1904,7 +1911,7 @@ impl HybridGuiController {
 
                     let snap = self.engine.snapshot();
                     if let SessionStatus::Connected(info) = &snap.session_status {
-                        if sess.ui_state.hud.dragging {
+                        if sess.ui_state.hud.is_dragging() {
                             return;
                         }
 
@@ -1979,7 +1986,7 @@ impl HybridGuiController {
                         }
                         if sess.egui_ctx.is_pointer_over_area()
                             || sess.egui_ctx.wants_pointer_input()
-                            || sess.ui_state.hud.dragging
+                            || sess.ui_state.hud.is_dragging()
                         {
                             if !pressed {
                                 sess.ui_state.middle_dragging = false;
@@ -2049,7 +2056,7 @@ impl HybridGuiController {
                             || !sess.can_send_input()
                             || info.view_only
                             || sess.ui_state.pan_mode
-                            || sess.ui_state.hud.dragging
+                            || sess.ui_state.hud.is_dragging()
                             || sess.egui_ctx.is_pointer_over_area()
                             || sess.egui_ctx.wants_pointer_input()
                         {
@@ -2347,6 +2354,9 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 if let Some(transfer) = &mut app.file_window {
                     transfer.push_updates();
                 }
+            }
+            Event::UserEvent(GuiWake::OpenFileTransfer) => {
+                app.open_file_transfer(target);
             }
             #[cfg(windows)]
             Event::UserEvent(GuiWake::SyncHubDpi) => {

@@ -196,6 +196,20 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         fps: 60.0,
         mbps: 38.42,
         link_mode: LinkMode::LanDirect,
+        telemetry: crate::engine::NetworkTelemetry {
+            jitter_ms: 0.4,
+            loss_rate_pct: 0.0,
+            decode_ms: 2.1,
+            rx_total_mbps: 38.9,
+            tx_kbps: 46.0,
+            total_rx_bytes: 186 * 1024 * 1024,
+            total_tx_bytes: 2 * 1024 * 1024,
+            cwnd_kb: 512,
+            mtu: 1280,
+            congestion_delta: 0,
+            session_secs: 642,
+            host_loss_reported: true,
+        },
         display_state: None,
         privacy_state: None,
         monitors: Vec::new(),
@@ -928,11 +942,50 @@ fn ui_snapshot_render() {
         &info,
         |s| {
             s.hud.show_stats = true;
+            s.hud.show_net_overlay = true;
             for v in [2.2, 2.0, 2.4, 1.9, 2.1, 1.8, 2.3, 2.0, 1.9, 1.7, 2.2, 2.6, 2.1, 1.9, 1.8] {
                 s.hud.rtt_history.push_back(v);
             }
+            for m in [14.2, 18.5, 22.0, 31.4, 28.6, 35.1, 38.4, 34.0, 29.2, 33.8, 36.5, 38.4] {
+                s.hud.mbps_history.push_back(m);
+                s.hud.loss_history.push_back(0.0);
+            }
         },
         &out_dir.join("after_session_dark.png"),
+    );
+
+    render_offscreen_session_png(
+        &device,
+        &queue,
+        fmt,
+        1.25,
+        1180.0,
+        740.0,
+        &snap,
+        &info,
+        |s| {
+            s.hud.show_more = true;
+            s.hud.show_net_overlay = true;
+        },
+        &out_dir.join("after_session_more_dark.png"),
+    );
+
+    render_offscreen_session_png(
+        &device,
+        &queue,
+        fmt,
+        1.25,
+        1180.0,
+        740.0,
+        &snap,
+        &info,
+        |s| {
+            s.hud.expanded = false;
+            s.hud.dock_edge = state::HudDockEdge::Right;
+            s.hud.pos = Some(egui::pos2(1130.0, 220.0));
+            s.hud.show_net_overlay = true;
+        },
+        &out_dir.join("after_session_side_orb_dark.png"),
     );
 
     let mut info = info;
@@ -954,9 +1007,112 @@ fn ui_snapshot_render() {
                 .unwrap()
                 .select(Some(2), &dummy_engine(snap.clone()));
             s.hud.show_display = true;
+            s.hud.show_net_overlay = true;
         },
         &out_dir.join("after_session_light.png"),
     );
+}
+
+#[test]
+fn hud_edge_snap_and_stream_health_diagnostics() {
+    let screen = egui::Rect::from_min_max(egui::pos2(0.0, 36.0), egui::pos2(1280.0, 720.0));
+    let bar_sz = egui::vec2(520.0, 42.0);
+
+    // 拖近顶部居中区域自动磁吸回顶部居中 (None, Top)
+    let (pos, edge) = super::hud::snap_hud_to_edge(screen, egui::pos2(400.0, 44.0), bar_sz, 1.0);
+    assert_eq!(pos, None);
+    assert_eq!(edge, state::HudDockEdge::Top);
+
+    // 拖近右侧边缘自动吸附至 Right，收起态可变为侧边悬浮球
+    let (pos, edge) = super::hud::snap_hud_to_edge(screen, egui::pos2(750.0, 260.0), bar_sz, 1.0);
+    assert!(pos.is_some());
+    assert_eq!(edge, state::HudDockEdge::Right);
+
+    // 拖近左侧边缘自动吸附至 Left
+    let (pos, edge) = super::hud::snap_hud_to_edge(screen, egui::pos2(12.0, 240.0), bar_sz, 1.0);
+    assert_eq!(pos, Some(egui::pos2(6.0, 240.0)));
+    assert_eq!(edge, state::HudDockEdge::Left);
+
+    // 屏幕中部保持自由悬浮
+    let (_, edge) = super::hud::snap_hud_to_edge(screen, egui::pos2(300.0, 240.0), bar_sz, 1.0);
+    assert_eq!(edge, state::HudDockEdge::Floating);
+
+    // 常驻网络浮条避让逻辑：宽屏 / 收起态居右上角；窄屏与展开悬浮窗冲突时自动下移或切右下角，绝不遮挡按钮
+    let overlay_sz = egui::vec2(320.0, 28.0);
+    let wide = egui::Rect::from_min_max(egui::pos2(0.0, 36.0), egui::pos2(1920.0, 1080.0));
+    let wide_hud = egui::Rect::from_min_size(egui::pos2(600.0, 44.0), egui::vec2(720.0, 42.0));
+    let p_wide = super::hud::compute_net_overlay_pos(wide, overlay_sz, Some(wide_hud), false, 1.0);
+    assert_eq!(p_wide, egui::pos2(1590.0, 44.0));
+
+    let narrow = egui::Rect::from_min_max(egui::pos2(0.0, 36.0), egui::pos2(1180.0, 740.0));
+    let narrow_hud = egui::Rect::from_min_size(egui::pos2(220.0, 44.0), egui::vec2(740.0, 42.0));
+    let p_below =
+        super::hud::compute_net_overlay_pos(narrow, overlay_sz, Some(narrow_hud), false, 1.0);
+    assert!(!narrow_hud.intersects(egui::Rect::from_min_size(p_below, overlay_sz)));
+    assert_eq!(p_below.y, narrow_hud.bottom() + 8.0);
+
+    let p_bottom =
+        super::hud::compute_net_overlay_pos(narrow, overlay_sz, Some(narrow_hud), true, 1.0);
+    assert_eq!(p_bottom.y, narrow.bottom() - overlay_sz.y - 10.0);
+
+    let orb_hud = egui::Rect::from_min_size(egui::pos2(6.0, 310.0), egui::vec2(40.0, 40.0));
+    let p_orb = super::hud::compute_net_overlay_pos(narrow, overlay_sz, Some(orb_hud), false, 1.0);
+    assert_eq!(p_orb, egui::pos2(narrow.right() - overlay_sz.x - 10.0, narrow.top() + 8.0));
+
+    assert_eq!(super::hud::format_duration_hms(65), "01:05");
+    assert_eq!(super::hud::format_duration_hms(3661), "01:01:01");
+
+    // 实时诊断分级与调画质建议
+    let (_, _, tune_ok) = super::hud::evaluate_stream_health(&LinkMode::P2pDirect, 14.0, 1.2, 0.0, 2.5);
+    assert!(!tune_ok);
+    let (_, msg_loss, tune_loss) =
+        super::hud::evaluate_stream_health(&LinkMode::P2pDirect, 20.0, 2.0, 6.4, 3.0);
+    assert!(tune_loss);
+    assert!(msg_loss.contains("丢包严重"));
+    let (_, msg_frm, tune_frm) =
+        super::hud::evaluate_stream_health(&LinkMode::LanDirect, 2.0, 0.2, 0.0, 34.0);
+    assert!(tune_frm);
+    assert!(msg_frm.contains("帧解码偏慢"));
+    let (_, msg_relay, _) = super::hud::evaluate_stream_health(
+        &LinkMode::MeshRelay {
+            via_peer: "relay".into(),
+        },
+        45.0,
+        2.0,
+        0.0,
+        2.0,
+    );
+    assert!(msg_relay.contains("中继转发"));
+}
+
+#[test]
+fn network_telemetry_math_and_ui_prefs_backwards_compat() {
+    assert_eq!(crate::engine::compute_packet_loss_pct(0, 0), 0.0);
+    assert!((crate::engine::compute_packet_loss_pct(5, 200) - 2.5).abs() < 1e-6);
+    assert_eq!(crate::engine::compute_packet_loss_pct(150, 100), 100.0);
+
+    let j0 = crate::engine::smooth_jitter_ms(0.0, None, 12.0);
+    assert_eq!(j0, 0.0);
+    let j1 = crate::engine::smooth_jitter_ms(j0, Some(12.0), 20.0);
+    assert!((j1 - 2.0).abs() < 1e-6);
+
+    // 旧版 ui_prefs.json（不含新增 HUD 偏好字段）必须零报错反序列化
+    let legacy: state::UiPrefs =
+        serde_json::from_str(r#"{"theme_mode":"Light","accent":"Cyan"}"#).unwrap();
+    assert_eq!(legacy.theme_mode, state::ThemeMode::Light);
+    assert!(!legacy.show_net_overlay);
+    assert!(!legacy.auto_hide_hud_fullscreen);
+    assert!(!legacy.pin_hud);
+    assert!(!legacy.start_hud_collapsed);
+
+    let mut full = legacy;
+    full.show_net_overlay = true;
+    full.auto_hide_hud_fullscreen = true;
+    full.pin_hud = true;
+    full.start_hud_collapsed = true;
+    let json = serde_json::to_string(&full).unwrap();
+    let rt: state::UiPrefs = serde_json::from_str(&json).unwrap();
+    assert!(rt.show_net_overlay && rt.auto_hide_hud_fullscreen && rt.pin_hud && rt.start_hud_collapsed);
 }
 
 fn pollster_block_on<F: std::future::Future>(f: F) -> F::Output {

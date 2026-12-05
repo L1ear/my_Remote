@@ -1,16 +1,15 @@
-//! 远控桌面悬浮控制胶囊（与 ui_preview.html `.hud` 及 `.pop` 1:1 像素级对齐）
+//! 远控桌面悬浮控制胶囊与独立常驻网络状态浮窗（参照 UU 远程交互范式精简重构）
 //!
 //! 特性：
-//! - 42px 高玻璃胶囊顶栏：自由拖拽抓手 + 柔和底遥测簇 + 无描边清爽快捷按钮 + 实心红断开胶囊
-//! - 双形态：收起态超薄半透明胶囊 ↔ 展开态一级直达工具条
-//! - 智能自动淡化（未固定且鼠标移开时平滑降低透明度，悬停平滑高亮）
-//! - 实时串流监控浮层（336px 宽，RTT 延迟面积折线图 + 2×3 核心指标网格，长编码名零截断）
-//! - 分辨率与缩放综合浮层（远端热切分辨率 + 系统 DPI + 本地自由倍率）
+//! - **三形态主悬浮窗**：全屏贴顶极细唤醒条 ↔ 贴顶超薄胶囊 / 贴左右侧悬浮球 ↔ 精简控制中心工具条
+//! - **边缘磁吸与自由拖拽**：拖近顶/左/右边缘自动吸附贴边，双击回到顶部居中；低频控制项收归「更多与工具」面板
+//! - **独立常驻网络监控条**：仿 UU 远程可常驻于右上角（可自由拖拽），实时呈现 `链路 | ms | ms frm | loss | FPS | Mbps`
+//! - **专业级网络与串流诊断面板**：RTT + 码率/丢包双趋势图 + 2×4 核心指标网格 + 自动诊断与一键调画质入口
 //! - 100% 键鼠事件隔离，绝不向远端桌面穿透
 
 use super::display_tabs::TAB_HEIGHT;
 use super::icons::{self, Icon};
-use super::state::UiLocalState;
+use super::state::{HudDockEdge, UiLocalState};
 use super::theme::*;
 use super::widgets::{self, Btn, Lead};
 use crate::config::ScaleMode;
@@ -34,7 +33,12 @@ pub fn render_remote_hud(
     can_pan: bool,
 ) {
     ctx.memory_mut(|m| m.stop_text_input());
-    ui_state.hud.record_rtt(info.rtt_ms);
+    ui_state.hud.record_telemetry(
+        info.rtt_ms,
+        info.mbps,
+        info.telemetry.loss_rate_pct,
+        info.telemetry.decode_ms,
+    );
 
     let screen = ctx.screen_rect();
     let top_inset = if is_fullscreen {
@@ -50,17 +54,27 @@ pub fn render_remote_hud(
     let popover_id = Id::new("remote_hud_stats_popover");
     let display_pop_id = Id::new("remote_hud_display_popover");
     let privacy_pop_id = Id::new("remote_hud_privacy_popover");
+    let more_pop_id = Id::new("remote_hud_more_popover");
+    let net_overlay_id = Id::new("remote_hud_net_overlay");
 
     let last_hud_rect: Option<Rect> = ctx.data(|d| d.get_temp(hud_id.with("rect")));
     let last_pop_rect: Option<Rect> = ctx.data(|d| d.get_temp(popover_id.with("rect")));
     let last_disp_rect: Option<Rect> = ctx.data(|d| d.get_temp(display_pop_id.with("rect")));
     let last_priv_rect: Option<Rect> = ctx.data(|d| d.get_temp(privacy_pop_id.with("rect")));
+    let last_more_rect: Option<Rect> = ctx.data(|d| d.get_temp(more_pop_id.with("rect")));
     let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
 
     let near_hud = pointer_pos
         .zip(last_hud_rect)
-        .map(|(pt, r)| r.expand(12.0).contains(pt))
+        .map(|(pt, r)| r.expand(14.0).contains(pt))
         .unwrap_or(false);
+    let near_top_wake = is_fullscreen
+        && pointer_pos
+            .map(|pt| {
+                pt.y <= work_screen.top() + 18.0
+                    && (pt.x - work_screen.center().x).abs() <= 140.0
+            })
+            .unwrap_or(false);
     let near_pop = ui_state.hud.show_stats
         && pointer_pos
             .zip(last_pop_rect)
@@ -76,457 +90,570 @@ pub fn render_remote_hud(
             .zip(last_priv_rect)
             .map(|(pt, r)| r.expand(10.0).contains(pt))
             .unwrap_or(false);
-
-    let target_opacity = if ui_state.hud.pinned
-        || ui_state.hud.show_stats
-        || ui_state.hud.show_display
-        || ui_state.hud.show_privacy
-        || ui_state.hud.dragging
-        || near_hud
-        || near_pop
-        || near_disp
-        || near_priv
-    {
-        1.0
-    } else if ui_state.hud.expanded {
-        0.88
-    } else {
-        0.42
-    };
-    let opacity = ctx.animate_value_with_time(hud_id.with("opacity"), target_opacity, 0.20);
-
-    let ppp = ctx.pixels_per_point().max(1.0);
-    let hud_size = ui_state.hud.last_size;
-    let computed_pos = compute_hud_pos(work_screen, ui_state.hud.pos, hud_size, ppp);
-    if ui_state.hud.pos.is_some() {
-        ui_state.hud.pos = Some(computed_pos);
-    }
+    let near_more = ui_state.hud.show_more
+        && pointer_pos
+            .zip(last_more_rect)
+            .map(|(pt, r)| r.expand(10.0).contains(pt))
+            .unwrap_or(false);
 
     let (link_short, link_full, link_col) = link_presentation(&info.link_mode);
     let rtt_col = rtt_color(info.rtt_ms);
     let rtt_bars = icons::rtt_level(Some(info.rtt_ms));
+    let ppp = ctx.pixels_per_point().max(1.0);
 
-    let mut hud_rect = Rect::from_min_size(computed_pos, hud_size);
+    // UU 远程同款：全屏自动隐藏悬浮窗（仅保留顶边极细呼吸唤醒条，鼠标贴顶即丝滑呼出）
+    let fullscreen_auto_hidden = is_fullscreen
+        && ui_state.hud.auto_hide_fullscreen
+        && !ui_state.hud.any_popover_open()
+        && !ui_state.hud.dragging
+        && !near_hud
+        && !near_top_wake;
 
-    egui::Area::new(hud_id)
-        .order(Order::Foreground)
-        .fixed_pos(computed_pos)
-        .show(ctx, |ui| {
-            let radius = if ui_state.hud.expanded { 21.0 } else { 15.0 };
-            let glass_fill = glass(if is_light() { 224 } else { 230 });
-            let stroke_col = glass_stroke();
-            let shadow = Shadow {
-                offset: vec2(0.0, 8.0),
-                blur: 24.0,
-                spread: 0.0,
-                color: Color32::from_black_alpha(shadow_alpha((110.0 * opacity) as u8)),
-            };
+    let mut hud_rect = Rect::from_min_size(
+        Pos2::new(work_screen.center().x - 38.0, work_screen.top() + 3.0),
+        vec2(76.0, 5.0),
+    );
 
-            let margin = if ui_state.hud.expanded {
-                Margin {
-                    left: 6.0,
-                    right: 6.0,
-                    top: 6.0,
-                    bottom: 6.0,
+    if fullscreen_auto_hidden {
+        let strip_w = 76.0;
+        let strip_h = 5.0;
+        let sx = snap_px(work_screen.center().x - strip_w * 0.5, ppp);
+        let sy = snap_px(work_screen.top() + 3.0, ppp);
+        let strip_pos = pos2(sx, sy);
+        let strip_col = if info.telemetry.loss_rate_pct >= 3.0 || info.rtt_ms >= 120.0 {
+            RED()
+        } else if info.telemetry.loss_rate_pct >= 1.0 || info.rtt_ms >= 60.0 {
+            AMBER()
+        } else {
+            link_col
+        };
+        egui::Area::new(hud_id)
+            .order(Order::Foreground)
+            .fixed_pos(strip_pos)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(strip_w, strip_h), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(rect, Rounding::same(2.5), alpha(strip_col, 148));
+                hud_rect = rect;
+                if resp.clicked() {
+                    ui_state.hud.expanded = true;
                 }
-            } else {
-                Margin::symmetric(8.0, 4.0)
-            };
+            });
+        ctx.data_mut(|d| d.insert_temp(hud_id.with("rect"), hud_rect));
+    } else {
+        let target_opacity = if ui_state.hud.pinned
+            || ui_state.hud.any_popover_open()
+            || ui_state.hud.dragging
+            || near_hud
+            || near_pop
+            || near_disp
+            || near_priv
+            || near_more
+            || near_top_wake
+        {
+            1.0
+        } else if ui_state.hud.expanded {
+            0.86
+        } else {
+            0.50
+        };
+        let opacity = ctx.animate_value_with_time(hud_id.with("opacity"), target_opacity, 0.18);
 
-            let mut prep = Frame::none()
-                .fill(glass_fill)
-                .stroke(Stroke::new(1.0_f32, stroke_col))
-                .rounding(Rounding::same(radius))
-                .shadow(shadow)
-                .multiply_with_opacity(opacity)
-                .inner_margin(margin)
-                .begin(ui);
+        let hud_size = ui_state.hud.last_size;
+        let computed_pos = compute_hud_pos(
+            work_screen,
+            ui_state.hud.pos,
+            ui_state.hud.dock_edge,
+            ui_state.hud.expanded,
+            hud_size,
+            ppp,
+        );
+        if ui_state.hud.pos.is_some() {
+            ui_state.hud.pos = Some(computed_pos);
+        }
 
-            prep.content_ui.set_opacity(opacity);
-            prep.content_ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+        let side_orb = !ui_state.hud.expanded
+            && matches!(ui_state.hud.dock_edge, HudDockEdge::Left | HudDockEdge::Right);
 
-                // ── 拖拽抓手（双击回正顶部居中） ──
-                let grip_resp = paint_drag_grip(ui, ui_state.hud.dragging);
-                if grip_resp.dragged() {
-                    let base = ui_state.hud.pos.unwrap_or(computed_pos);
-                    let next = base + grip_resp.drag_delta();
-                    ui_state.hud.pos =
-                        Some(clamp_hud_pos(work_screen, next, ui_state.hud.last_size, ppp));
-                    ui_state.hud.dragging = true;
+        let mut dragged_delta: Option<Vec2> = None;
+        let mut drag_stopped = false;
+        let mut reset_pos_req = false;
+
+        egui::Area::new(hud_id)
+            .order(Order::Foreground)
+            .fixed_pos(computed_pos)
+            .show(ctx, |ui| {
+                let radius = if side_orb {
+                    20.0
+                } else if ui_state.hud.expanded {
+                    21.0
                 } else {
-                    ui_state.hud.dragging = false;
-                }
-                if grip_resp.double_clicked() {
-                    ui_state.hud.pos = None;
-                }
-
-                if !ui_state.hud.expanded {
-                    render_collapsed_pill(ui, info, link_short, link_col, rtt_col, ui_state);
+                    13.0
+                };
+                let glass_fill = glass(if is_light() { 226 } else { 232 });
+                let stroke_col = if side_orb {
+                    alpha(link_col, 165)
                 } else {
-                    // 1. 遥测胶囊簇（严格匹配 `.hud .tele`：柔和底 + 光点 + 主机名 + 信号柱 + 绿延迟 + 帧率 + 箭头）
-                    let stats_btn = render_telemetry_cluster(
-                        ui,
+                    glass_stroke()
+                };
+                let shadow = Shadow {
+                    offset: vec2(0.0, 6.0),
+                    blur: if side_orb { 16.0 } else { 22.0 },
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(shadow_alpha((108.0 * opacity) as u8)),
+                };
+
+                let margin = if side_orb {
+                    Margin::same(0.0)
+                } else if ui_state.hud.expanded {
+                    Margin::same(6.0)
+                } else {
+                    Margin::symmetric(6.0, 3.0)
+                };
+
+                let mut prep = Frame::none()
+                    .fill(glass_fill)
+                    .stroke(Stroke::new(1.0_f32, stroke_col))
+                    .rounding(Rounding::same(radius))
+                    .shadow(shadow)
+                    .multiply_with_opacity(opacity)
+                    .inner_margin(margin)
+                    .begin(ui);
+
+                prep.content_ui.set_opacity(opacity);
+
+                if side_orb {
+                    let orb_resp = render_collapsed_side_orb(
+                        &mut prep.content_ui,
                         info,
                         link_col,
                         rtt_col,
-                        rtt_bars,
-                        ui_state.hud.show_stats,
+                        ui_state.hud.dragging,
                     );
-                    if stats_btn.clicked() {
-                        ui_state.hud.show_stats = !ui_state.hud.show_stats;
-                        if ui_state.hud.show_stats {
-                            ui_state.hud.show_display = false;
-                            ui_state.hud.show_privacy = false;
+                    if orb_resp.dragged() {
+                        dragged_delta = Some(orb_resp.drag_delta());
+                    } else if orb_resp.drag_stopped() {
+                        drag_stopped = true;
+                    }
+                    if orb_resp.double_clicked() {
+                        reset_pos_req = true;
+                    } else if orb_resp.clicked() {
+                        ui_state.hud.expanded = true;
+                    }
+                } else if !ui_state.hud.expanded {
+                    let pill_resp = render_collapsed_pill(
+                        &mut prep.content_ui,
+                        info,
+                        link_short,
+                        link_col,
+                        rtt_col,
+                        ui_state.hud.dragging,
+                    );
+                    if pill_resp.dragged() {
+                        dragged_delta = Some(pill_resp.drag_delta());
+                    } else if pill_resp.drag_stopped() {
+                        drag_stopped = true;
+                    }
+                    if pill_resp.double_clicked() {
+                        reset_pos_req = true;
+                    } else if pill_resp.clicked() {
+                        ui_state.hud.expanded = true;
+                    }
+                } else {
+                    prep.content_ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        // ── 拖拽抓手（边缘磁吸，双击回正顶部居中） ──
+                        let grip_resp = paint_drag_grip(ui, ui_state.hud.dragging);
+                        if grip_resp.dragged() {
+                            dragged_delta = Some(grip_resp.drag_delta());
+                        } else if grip_resp.drag_stopped() {
+                            drag_stopped = true;
                         }
-                    }
-                    widgets::tip(stats_btn, "查看实时延迟曲线与串流监控", None);
-
-                    hud_v_divider(ui);
-
-                    // 2. 画质模式（严格匹配 `.hc.q`：青色文字 + 12% 青淡底，无生硬描边）
-                    let (q_lbl, q_bg, q_col, next_mode, q_tip) = match info.color_mode {
-                        ColorMode::BuildToLossless444 => (
-                            "极速 4:4:4",
-                            true,
-                            CYAN(),
-                            ColorMode::Yuv444,
-                            "当前：60fps 硬件 H.264 + 停稳 150ms 4:4:4 锐化（点击切纯无损 4:4:4）",
-                        ),
-                        ColorMode::Yuv444 => (
-                            "纯无损 4:4:4",
-                            true,
-                            ACCENT_TEXT(),
-                            ColorMode::Yuv420,
-                            "当前：全程 100% 像素级无损 4:4:4（点击切极速视频 4:2:0）",
-                        ),
-                        ColorMode::Yuv420 => (
-                            "极速视频",
-                            true,
-                            GREEN(),
-                            ColorMode::BuildToLossless444,
-                            "当前：纯 60fps 硬件 H.264 极速低码率（点击切回 60fps+4:4:4 混合锐化）",
-                        ),
-                    };
-                    let r_qual = hud_chip_btn(ui, Icon::Bolt, Some(q_lbl), q_bg, Some(q_col));
-                    if r_qual.clicked() {
-                        engine.send(EngineCommand::SetColorMode(next_mode));
-                    }
-                    widgets::tip(r_qual, q_tip, None);
-
-                    // 3. 缩放与远端分辨率（匹配 `[⛶ 自适应]`）
-                    let scale_lbl = ui_state.scale_mode.short_label();
-                    let r_disp = hud_chip_btn(
-                        ui,
-                        Icon::Fit,
-                        Some(&scale_lbl),
-                        ui_state.hud.show_display,
-                        if ui_state.hud.show_display {
-                            Some(ACCENT_TEXT())
-                        } else {
-                            None
-                        },
-                    );
-                    if r_disp.clicked() {
-                        ui_state.hud.show_display = !ui_state.hud.show_display;
-                        if ui_state.hud.show_display {
-                            ui_state.hud.show_stats = false;
-                            ui_state.hud.show_privacy = false;
+                        if grip_resp.double_clicked() {
+                            reset_pos_req = true;
                         }
-                    }
-                    widgets::tip(
-                        r_disp,
-                        if info.assisted {
-                            "调整本地画面缩放"
-                        } else {
-                            "切换远端显示器分辨率、系统 DPI 与本地画面缩放"
-                        },
-                        Some(if ui_state.capture_hotkeys {
-                            "Ctrl+Alt+F10"
-                        } else {
-                            "F10"
-                        }),
-                    );
 
-                    // 3.5 画布平移（仅超屏时呈现）
-                    if can_pan {
-                        let pan_lbl = if ui_state.pan_mode { "平移中" } else { "平移" };
-                        let r_pan = hud_chip_btn(
+                        // 1. 遥测胶囊簇（链路光点 + 信号柱 + 延迟 + 丢包提示 + FPS + 展开监控浮层）
+                        let stats_btn = render_telemetry_cluster(
                             ui,
-                            Icon::Pan,
-                            Some(pan_lbl),
-                            ui_state.pan_mode,
-                            if ui_state.pan_mode { Some(AMBER()) } else { None },
+                            info,
+                            link_short,
+                            link_col,
+                            rtt_col,
+                            rtt_bars,
+                            ui_state.hud.show_stats,
                         );
-                        if r_pan.clicked() {
-                            ui_state.pan_mode = !ui_state.pan_mode;
-                            engine.send_input(InputEvent::ReleaseAll);
+                        if stats_btn.clicked() {
+                            let next = !ui_state.hud.show_stats;
+                            ui_state.hud.close_all_popovers();
+                            ui_state.hud.show_stats = next;
                         }
                         widgets::tip(
-                            r_pan,
-                            "开启后可用方向键或鼠标中键拖拽平移放大画布",
-                            Some("ScrollLock"),
+                            stats_btn,
+                            "查看实时网络监控、双曲线与延迟/丢包诊断（支持开启常驻浮条）",
+                            None,
                         );
-                    }
 
-                    // 4. 控制 / 只读切换（严格匹配 `.hc.ctl`：绿指针图标 + 绿字，无杂乱外框）
-                    let (vo_ic, vo_lbl, vo_bg, vo_col) = if info.view_only {
-                        (Icon::Eye, "只读", true, AMBER())
-                    } else {
-                        (Icon::Mouse, "控制", false, GREEN())
-                    };
-                    let r_vo = hud_chip_btn(ui, vo_ic, Some(vo_lbl), vo_bg, Some(vo_col));
-                    if r_vo.clicked() {
-                        let next = !info.view_only;
-                        if next {
-                            engine.send_input(InputEvent::ReleaseAll);
-                        }
-                        engine.send(EngineCommand::SetViewOnly(next));
-                    }
-                    widgets::tip(
-                        r_vo,
-                        if info.view_only {
-                            "当前为纯观看只读模式，点击恢复键鼠控制"
-                        } else {
-                            "当前正在键鼠控制，点击切换为只读观看"
-                        },
-                        None,
-                    );
+                        hud_v_divider(ui);
 
-                    // 5. 释放修饰键（匹配 `[⌨ 释键]`）
-                    let now = ui.input(|i| i.time);
-                    let flashed = now < ui_state.hud.release_flash_until;
-                    let r_rel = hud_chip_btn(
-                        ui,
-                        if flashed { Icon::Check } else { Icon::Keyboard },
-                        Some(if flashed { "已释键" } else { "释键" }),
-                        flashed,
-                        if flashed { Some(GREEN()) } else { None },
-                    );
-                    if r_rel.clicked() {
-                        engine.send_input(InputEvent::ReleaseAll);
-                        ui_state.hud.release_flash_until = now + 0.9;
-                        ui.ctx().request_repaint_after(Duration::from_millis(950));
-                    }
-                    widgets::tip(r_rel, "释放远端所有可能卡住的按键与修饰键", None);
-
-                    // 6. 远端隐私屏保与自动锁屏（`[👁 隐私]`，支持 Windows 与 macOS 被控端）及 Windows 原生 `[🔑 CAD]`
-                    let host_supports_privacy = matches!(
-                        info.host_os,
-                        PlatformOs::Windows | PlatformOs::MacOs
-                    ) || info
-                        .privacy_state
-                        .as_ref()
-                        .is_some_and(|p| p.supports_privacy_curtain || p.supports_auto_lock);
-                    if host_supports_privacy && !info.view_only && !info.assisted {
-                        let priv_curtain_on = info
-                            .privacy_state
-                            .as_ref()
-                            .is_some_and(|p| p.privacy_curtain_enabled);
-                        let auto_lock_on = info
-                            .privacy_state
-                            .as_ref()
-                            .is_some_and(|p| p.auto_lock_on_disconnect);
-                        let (priv_ic, priv_lbl, priv_bg, priv_col) = if priv_curtain_on {
-                            (Icon::EyeOff, "隐私中", true, Some(GREEN()))
-                        } else if ui_state.hud.show_privacy {
-                            (Icon::ShieldCheck, "隐私", true, Some(ACCENT_TEXT()))
-                        } else if auto_lock_on {
-                            (Icon::Lock, "隐私", false, Some(CYAN()))
-                        } else {
-                            (Icon::Shield, "隐私", false, None)
+                        // 2. 画质模式（1 键循环切换）
+                        let (q_lbl, q_bg, q_col, next_mode, q_tip) = match info.color_mode {
+                            ColorMode::BuildToLossless444 => (
+                                "极速 4:4:4",
+                                true,
+                                CYAN(),
+                                ColorMode::Yuv444,
+                                "当前：60fps 硬件 H.264 + 停稳 150ms 4:4:4 锐化（点击切纯无损 4:4:4）",
+                            ),
+                            ColorMode::Yuv444 => (
+                                "纯无损 4:4:4",
+                                true,
+                                ACCENT_TEXT(),
+                                ColorMode::Yuv420,
+                                "当前：全程 100% 像素级无损 4:4:4（点击切极速视频 4:2:0）",
+                            ),
+                            ColorMode::Yuv420 => (
+                                "极速视频",
+                                true,
+                                GREEN(),
+                                ColorMode::BuildToLossless444,
+                                "当前：纯 60fps 硬件 H.264 极速低码率（点击切回 60fps+4:4:4 混合锐化）",
+                            ),
                         };
-                        let r_priv = hud_chip_btn(ui, priv_ic, Some(priv_lbl), priv_bg, priv_col);
-                        if r_priv.clicked() {
-                            ui_state.hud.show_privacy = !ui_state.hud.show_privacy;
-                            if ui_state.hud.show_privacy {
-                                ui_state.hud.show_stats = false;
-                                ui_state.hud.show_display = false;
+                        let r_qual = hud_chip_btn(ui, Icon::Bolt, Some(q_lbl), q_bg, Some(q_col));
+                        if r_qual.clicked() {
+                            engine.send(EngineCommand::SetColorMode(next_mode));
+                        }
+                        widgets::tip(r_qual, q_tip, None);
+
+                        // 3. 显示 / 分辨率与码率帧率（点击展开综合显示浮层）
+                        let scale_lbl = ui_state.scale_mode.short_label();
+                        let r_disp = hud_chip_btn(
+                            ui,
+                            Icon::Fit,
+                            Some(&scale_lbl),
+                            ui_state.hud.show_display,
+                            if ui_state.hud.show_display {
+                                Some(ACCENT_TEXT())
+                            } else {
+                                None
+                            },
+                        );
+                        if r_disp.clicked() {
+                            let next = !ui_state.hud.show_display;
+                            ui_state.hud.close_all_popovers();
+                            ui_state.hud.show_display = next;
+                        }
+                        widgets::tip(
+                            r_disp,
+                            if info.assisted {
+                                "调整本地画面缩放"
+                            } else {
+                                "调整目标码率、帧率上限、远端分辨率、DPI 与本地画面缩放"
+                            },
+                            Some(if ui_state.capture_hotkeys {
+                                "Ctrl+Alt+F10"
+                            } else {
+                                "F10"
+                            }),
+                        );
+
+                        // 3.5 画布平移（仅超屏时呈现）
+                        if can_pan {
+                            let pan_lbl = if ui_state.pan_mode { "平移中" } else { "平移" };
+                            let r_pan = hud_chip_btn(
+                                ui,
+                                Icon::Pan,
+                                Some(pan_lbl),
+                                ui_state.pan_mode,
+                                if ui_state.pan_mode { Some(AMBER()) } else { None },
+                            );
+                            if r_pan.clicked() {
+                                ui_state.pan_mode = !ui_state.pan_mode;
+                                engine.send_input(InputEvent::ReleaseAll);
                             }
+                            widgets::tip(
+                                r_pan,
+                                "开启后可用方向键或鼠标中键拖拽平移放大画布",
+                                Some("ScrollLock"),
+                            );
+                        }
+
+                        // 4. 只读态醒目提示（仅处于只读模式时直接露出，一键恢复控制；正常控制态收归「更多」）
+                        if info.view_only {
+                            let r_vo = hud_chip_btn(ui, Icon::Eye, Some("只读"), true, Some(AMBER()));
+                            if r_vo.clicked() {
+                                engine.send(EngineCommand::SetViewOnly(false));
+                            }
+                            widgets::tip(r_vo, "当前为只读观看模式，点击立即恢复键鼠控制", None);
+                        }
+
+                        // 5. 全局快捷键透传开关
+                        if !info.view_only {
+                            let hook_blocked = cfg!(windows)
+                                && ui_state.capture_hotkeys
+                                && !ui_state.win_hook_installed;
+                            let (hk_lbl, hk_bg, hk_col) = if !ui_state.capture_hotkeys {
+                                ("热键关", false, Some(AMBER()))
+                            } else if hook_blocked {
+                                ("热键受限", true, Some(AMBER()))
+                            } else {
+                                ("热键", true, Some(ACCENT_TEXT()))
+                            };
+                            let r_hk = hud_chip_btn(ui, Icon::Keyboard, Some(hk_lbl), hk_bg, hk_col);
+                            if r_hk.clicked() {
+                                ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
+                                engine.send_input(InputEvent::ReleaseAll);
+                            }
+                            let hk_tip = if !ui_state.capture_hotkeys {
+                                "全局热键透传已暂停：系统热键留给本机（点击开启透传）".to_string()
+                            } else if hook_blocked {
+                                let reason = ui_state
+                                    .win_hook_error
+                                    .as_deref()
+                                    .unwrap_or("钩子未能安装");
+                                format!(
+                                    "Windows 底层键盘钩子未生效（{reason}），Alt+Tab 与本机截图热键仍由本机接管；请检查安全软件拦截或以管理员身份运行"
+                                )
+                            } else if cfg!(windows)
+                                && ui_state.win_hook_leaked > 0
+                                && ui_state.win_hook_intercepted == 0
+                            {
+                                "全局热键透传已开启，但按键被本机高权限工具或系统抢占（建议以管理员身份运行 Lucidesk，或在 PixPin 中忽略本程序）".to_string()
+                            } else if cfg!(windows) {
+                                format!(
+                                    "全局热键透传已开启（底层钩子就绪，已拦截 {} 次）：F1~F12 / Win / Alt+Tab / 贴图热键直达远端（点击暂停）",
+                                    ui_state.win_hook_intercepted
+                                )
+                            } else {
+                                "全局热键透传已开启：F1~F12 / Win / Alt+Tab 直达远端（点击暂停）"
+                                    .to_string()
+                            };
+                            widgets::tip(r_hk, &hk_tip, Some("Ctrl+Alt+Pause"));
+                        }
+
+                        // 6. 文件传输直达（对齐 UU 远程工具前置）
+                        if info.file_transfer.is_some() && !info.view_only && !info.assisted {
+                            let r_ft = hud_chip_btn(ui, Icon::Copy, Some("文件"), false, None);
+                            if r_ft.clicked() {
+                                ui_state.request_open_file_transfer = true;
+                            }
+                            widgets::tip(r_ft, "打开双向文件传输窗口（拖拽上传/下载）", None);
+                        }
+
+                        // 7. 远端隐私屏保与自动锁屏
+                        let host_supports_privacy = matches!(
+                            info.host_os,
+                            PlatformOs::Windows | PlatformOs::MacOs
+                        ) || info
+                            .privacy_state
+                            .as_ref()
+                            .is_some_and(|p| p.supports_privacy_curtain || p.supports_auto_lock);
+                        if host_supports_privacy && !info.view_only && !info.assisted {
+                            let priv_curtain_on = info
+                                .privacy_state
+                                .as_ref()
+                                .is_some_and(|p| p.privacy_curtain_enabled);
+                            let auto_lock_on = info
+                                .privacy_state
+                                .as_ref()
+                                .is_some_and(|p| p.auto_lock_on_disconnect);
+                            let (priv_ic, priv_lbl, priv_bg, priv_col) = if priv_curtain_on {
+                                (Icon::EyeOff, "隐私中", true, Some(GREEN()))
+                            } else if ui_state.hud.show_privacy {
+                                (Icon::ShieldCheck, "隐私", true, Some(ACCENT_TEXT()))
+                            } else if auto_lock_on {
+                                (Icon::Lock, "隐私", false, Some(CYAN()))
+                            } else {
+                                (Icon::Shield, "隐私", false, None)
+                            };
+                            let r_priv =
+                                hud_chip_btn(ui, priv_ic, Some(priv_lbl), priv_bg, priv_col);
+                            if r_priv.clicked() {
+                                let next = !ui_state.hud.show_privacy;
+                                ui_state.hud.close_all_popovers();
+                                ui_state.hud.show_privacy = next;
+                            }
+                            widgets::tip(
+                                r_priv,
+                                "远端隐私屏保（隐藏被控物理屏幕）与断开自动锁屏",
+                                None,
+                            );
+                        }
+
+                        // 8. 更多与工具（UU 远程同款：收拢释键 / CAD / 只读 / 常驻网络状态 / 全屏自动隐藏 / 固定亮度）
+                        let now = ui.input(|i| i.time);
+                        let flashed = now < ui_state.hud.release_flash_until;
+                        let more_active = ui_state.hud.show_more || flashed;
+                        let r_more = hud_chip_btn(
+                            ui,
+                            if flashed { Icon::Check } else { Icon::Sliders },
+                            Some(if flashed { "已释键" } else { "更多" }),
+                            more_active,
+                            if flashed {
+                                Some(GREEN())
+                            } else if ui_state.hud.show_more {
+                                Some(ACCENT_TEXT())
+                            } else {
+                                None
+                            },
+                        );
+                        if r_more.clicked() {
+                            let next = !ui_state.hud.show_more;
+                            ui_state.hud.close_all_popovers();
+                            ui_state.hud.show_more = next;
                         }
                         widgets::tip(
-                            r_priv,
-                            "远端隐私屏保（隐藏被控物理屏幕）与断开自动锁屏",
+                            r_more,
+                            "控制与工具：常驻网络监控、全屏隐藏悬浮窗、释键、CAD 与只读切换",
                             None,
                         );
-                    }
 
-                    if info.host_os == PlatformOs::Windows && !info.view_only && !info.assisted {
-                        let r_cad = hud_chip_btn(ui, Icon::Key, Some("CAD"), false, None);
-                        if r_cad.clicked() {
-                            engine.send(EngineCommand::SendSecureAttentionSequence);
-                        }
-                        widgets::tip(
-                            r_cad,
-                            "发送 Ctrl+Alt+Del（用于 Windows 锁屏解锁或安全界面）",
-                            None,
-                        );
-                    }
-
-                    // 6.5 全局快捷键透传开关（清晰区分开启/暂停/受限态，悬停展示钩子实时诊断）
-                    if !info.view_only {
-                        let hook_blocked = cfg!(windows)
-                            && ui_state.capture_hotkeys
-                            && !ui_state.win_hook_installed;
-                        let (hk_lbl, hk_bg, hk_col) = if !ui_state.capture_hotkeys {
-                            ("热键关", false, Some(AMBER()))
-                        } else if hook_blocked {
-                            ("热键受限", true, Some(AMBER()))
+                        // 9. 全屏 & 收起图标按钮
+                        let fs_ic = if is_fullscreen {
+                            Icon::ExitFullscreen
                         } else {
-                            ("热键", true, Some(ACCENT_TEXT()))
+                            Icon::Fullscreen
                         };
-                        let r_hk = hud_chip_btn(ui, Icon::Keyboard, Some(hk_lbl), hk_bg, hk_col);
-                        if r_hk.clicked() {
-                            ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
-                            engine.send_input(InputEvent::ReleaseAll);
+                        let r_fs = hud_chip_btn(
+                            ui,
+                            fs_ic,
+                            None,
+                            is_fullscreen,
+                            if is_fullscreen { Some(ACCENT_TEXT()) } else { None },
+                        );
+                        if r_fs.clicked() {
+                            ui_state.request_toggle_fullscreen = true;
                         }
-                        let hk_tip = if !ui_state.capture_hotkeys {
-                            "全局热键透传已暂停：系统热键留给本机（点击开启透传）".to_string()
-                        } else if hook_blocked {
-                            let reason = ui_state
-                                .win_hook_error
-                                .as_deref()
-                                .unwrap_or("钩子未能安装");
-                            format!(
-                                "Windows 底层键盘钩子未生效（{reason}），Alt+Tab 与本机截图热键仍由本机接管；请检查安全软件拦截或以管理员身份运行"
-                            )
-                        } else if cfg!(windows)
-                            && ui_state.win_hook_leaked > 0
-                            && ui_state.win_hook_intercepted == 0
+                        widgets::tip(
+                            r_fs,
+                            if is_fullscreen { "退出全屏" } else { "无边框全屏" },
+                            Some(if ui_state.capture_hotkeys {
+                                "Ctrl+Alt+F11"
+                            } else {
+                                "F11"
+                            }),
+                        );
+
+                        let r_min = hud_chip_btn(ui, Icon::ChevronUp, None, false, None);
+                        if r_min.clicked() {
+                            ui_state.hud.expanded = false;
+                            ui_state.hud.close_all_popovers();
+                        }
+                        widgets::tip(r_min, "收起为极简贴边胶囊 / 悬浮球", None);
+
+                        hud_v_divider(ui);
+
+                        // 10. 实心红断开胶囊
+                        if Btn::danger_solid("断开")
+                            .icon(Icon::Power)
+                            .pill()
+                            .height(30.0)
+                            .size(12.0)
+                            .show(ui)
+                            .on_hover_text("结束本次远控会话并返回设备中心")
+                            .clicked()
                         {
-                            "全局热键透传已开启，但按键被本机高权限工具或系统抢占（建议以管理员身份运行 Lucidesk，或在 PixPin 中忽略本程序）".to_string()
-                        } else if cfg!(windows) {
-                            format!(
-                                "全局热键透传已开启（底层钩子就绪，已拦截 {} 次）：F1~F12 / Win / Alt+Tab / 贴图热键直达远端（点击暂停）",
-                                ui_state.win_hook_intercepted
-                            )
-                        } else {
-                            "全局热键透传已开启：F1~F12 / Win / Alt+Tab 直达远端（点击暂停）"
-                                .to_string()
-                        };
-                        widgets::tip(r_hk, &hk_tip, Some("Ctrl+Alt+Pause"));
-                    }
+                            ui_state.request_exit_fullscreen = true;
+                            engine.send(EngineCommand::CancelOrDisconnect);
+                        }
+                    });
+                }
 
-                    // 7. 三个紧凑 30×30 图标按钮（全屏 / 固定亮度 / 收起，严格匹配 `.hc.ic`）
-                    let fs_ic = if is_fullscreen {
-                        Icon::ExitFullscreen
-                    } else {
-                        Icon::Fullscreen
-                    };
-                    let r_fs = hud_chip_btn(
-                        ui,
-                        fs_ic,
-                        None,
-                        is_fullscreen,
-                        if is_fullscreen { Some(ACCENT_TEXT()) } else { None },
+                if let Some(tabs) = ui_state
+                    .display_tabs
+                    .as_ref()
+                    .filter(|tabs| ui_state.hud.expanded && is_fullscreen && tabs.visible(info))
+                {
+                    let width = tabs.strip_width(info, screen.width().min(390.0) - 24.0);
+                    let (rect, _) = prep
+                        .content_ui
+                        .allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::hover());
+                    tabs.render(
+                        &mut prep.content_ui,
+                        rect,
+                        info,
+                        &mut ui_state.display_tab_action,
                     );
-                    if r_fs.clicked() {
-                        ui_state.request_toggle_fullscreen = true;
-                    }
-                    widgets::tip(
-                        r_fs,
-                        if is_fullscreen { "退出全屏" } else { "无边框全屏" },
-                        Some(if ui_state.capture_hotkeys {
-                            "Ctrl+Alt+F11"
-                        } else {
-                            "F11"
-                        }),
+                }
+
+                hud_rect = prep.end(ui).rect;
+
+                if !side_orb {
+                    let sheen_r = Rect::from_min_max(
+                        Pos2::new(hud_rect.left() + radius, hud_rect.top() + 0.8),
+                        Pos2::new(hud_rect.right() - radius, hud_rect.top() + 1.6),
                     );
-
-                    let r_pin = hud_chip_btn(
-                        ui,
-                        Icon::Pin,
-                        None,
-                        ui_state.hud.pinned,
-                        if ui_state.hud.pinned {
-                            Some(ACCENT_TEXT())
-                        } else {
-                            None
-                        },
+                    ui.painter().rect_filled(
+                        sheen_r,
+                        Rounding::same(1.0),
+                        super::theme::sheen((22.0 * opacity) as u8),
                     );
-                    if r_pin.clicked() {
-                        ui_state.hud.pinned = !ui_state.hud.pinned;
-                    }
-                    widgets::tip(
-                        r_pin,
-                        if ui_state.hud.pinned {
-                            "已固定亮度（点击恢复自动淡出）"
-                        } else {
-                            "固定悬浮窗亮度"
-                        },
-                        None,
-                    );
-
-                    let r_min = hud_chip_btn(ui, Icon::ChevronUp, None, false, None);
-                    if r_min.clicked() {
-                        ui_state.hud.expanded = false;
-                        ui_state.hud.show_stats = false;
-                        ui_state.hud.show_display = false;
-                        ui_state.hud.show_privacy = false;
-                    }
-                    widgets::tip(r_min, "收起为极简状态胶囊", None);
-
-                    hud_v_divider(ui);
-
-                    // 8. 实心红断开胶囊（严格匹配 `.hc.end`：30px 高实心红 + 纯白文字）
-                    if Btn::danger_solid("断开")
-                        .icon(Icon::Power)
-                        .pill()
-                        .height(30.0)
-                        .size(12.0)
-                        .show(ui)
-                        .on_hover_text("结束本次远控会话并返回设备中心")
-                        .clicked()
-                    {
-                        ui_state.request_exit_fullscreen = true;
-                        engine.send(EngineCommand::CancelOrDisconnect);
-                    }
                 }
             });
 
-            if let Some(tabs) = ui_state
-                .display_tabs
-                .as_ref()
-                .filter(|tabs| is_fullscreen && tabs.visible(info))
-            {
-                let width = tabs.strip_width(info, screen.width().min(390.0) - 24.0);
-                let (rect, _) = prep
-                    .content_ui
-                    .allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::hover());
-                tabs.render(
-                    &mut prep.content_ui,
-                    rect,
-                    info,
-                    &mut ui_state.display_tab_action,
-                );
-            }
+        if reset_pos_req {
+            ui_state.hud.pos = None;
+            ui_state.hud.dock_edge = HudDockEdge::Top;
+            ui_state.hud.dragging = false;
+        } else if let Some(delta) = dragged_delta {
+            let base = ui_state.hud.pos.unwrap_or(computed_pos);
+            let next = clamp_hud_pos(work_screen, base + delta, hud_rect.size(), ppp);
+            ui_state.hud.pos = Some(next);
+            ui_state.hud.dock_edge = HudDockEdge::Floating;
+            ui_state.hud.dragging = true;
+        } else if drag_stopped || ui_state.hud.dragging {
+            let cur = ui_state.hud.pos.unwrap_or(computed_pos);
+            let (snapped_pos, edge) =
+                snap_hud_to_edge(work_screen, cur, hud_rect.size(), ppp);
+            ui_state.hud.pos = snapped_pos;
+            ui_state.hud.dock_edge = edge;
+            ui_state.hud.dragging = false;
+        }
 
-            hud_rect = prep.end(ui).rect;
-
-            let sheen_r = Rect::from_min_max(
-                Pos2::new(hud_rect.left() + radius, hud_rect.top() + 0.8),
-                Pos2::new(hud_rect.right() - radius, hud_rect.top() + 1.6),
-            );
-            ui.painter().rect_filled(
-                sheen_r,
-                Rounding::same(1.0),
-                super::theme::sheen((22.0 * opacity) as u8),
-            );
-        });
-
-    let measured = hud_rect.size();
-    if (measured - ui_state.hud.last_size).length() > 1.5 {
-        ui_state.hud.last_size = measured;
-        ctx.request_repaint();
+        let measured = hud_rect.size();
+        if (measured - ui_state.hud.last_size).length() > 1.5 {
+            ui_state.hud.last_size = measured;
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(hud_id.with("rect"), hud_rect));
     }
-    ctx.data_mut(|d| d.insert_temp(hud_id.with("rect"), hud_rect));
 
-    if ui_state.hud.expanded && ui_state.hud.show_stats {
+    // 独立常驻网络与性能状态浮条（UU 远程同款：即使主悬浮窗收起或全屏自动隐藏，仍可常驻监控！）
+    let mut net_overlay_rect: Option<Rect> = None;
+    if ui_state.hud.show_net_overlay {
+        let visible_hud_rect = (!fullscreen_auto_hidden).then_some(hud_rect);
+        let avoid_below_right = ui_state.hud.show_more
+            || ui_state.hud.show_privacy
+            || (ui_state.hud.show_display && work_screen.width() < 1120.0);
+        net_overlay_rect = Some(render_always_on_net_overlay(
+            ctx,
+            net_overlay_id,
+            work_screen,
+            visible_hud_rect,
+            avoid_below_right,
+            info,
+            link_short,
+            link_col,
+            rtt_col,
+            ui_state,
+            ppp,
+        ));
+    }
+
+    // 实时网络与性能监控浮层（主悬浮窗展开 或 通过常驻网络浮条点击均可打开）
+    if ui_state.hud.show_stats {
+        let anchor = if ui_state.hud.expanded && !fullscreen_auto_hidden {
+            hud_rect
+        } else {
+            net_overlay_rect.unwrap_or(hud_rect)
+        };
         render_stats_popover(
             ctx,
             popover_id,
             work_screen,
-            hud_rect,
+            anchor,
             info,
             link_full,
             link_col,
@@ -560,11 +687,20 @@ pub fn render_remote_hud(
         );
     }
 
+    if ui_state.hud.expanded && ui_state.hud.show_more {
+        render_more_popover(
+            ctx,
+            more_pop_id,
+            work_screen,
+            hud_rect,
+            info,
+            ui_state,
+            engine,
+        );
+    }
+
     if let Some(prog) = &info.clipboard_transfer {
-        let popover_open = ui_state.hud.expanded
-            && (ui_state.hud.show_stats
-                || ui_state.hud.show_display
-                || ui_state.hud.show_privacy);
+        let popover_open = ui_state.hud.any_popover_open();
         render_clipboard_progress_pill(ctx, work_screen, hud_rect, prog, popover_open, ppp);
     }
 
@@ -863,21 +999,73 @@ fn snap_px(v: f32, ppp: f32) -> f32 {
     (v * ppp).round() / ppp
 }
 
-fn compute_hud_pos(screen: Rect, custom: Option<Pos2>, size: Vec2, ppp: f32) -> Pos2 {
-    let raw = custom
-        .unwrap_or_else(|| Pos2::new(screen.center().x - size.x * 0.5, screen.top() + 10.0));
+fn compute_hud_pos(
+    screen: Rect,
+    custom: Option<Pos2>,
+    dock_edge: HudDockEdge,
+    expanded: bool,
+    size: Vec2,
+    ppp: f32,
+) -> Pos2 {
+    let top_gap = if expanded { 8.0 } else { 4.0 };
+    let raw = match (custom, dock_edge) {
+        (None, _) => Pos2::new(screen.center().x - size.x * 0.5, screen.top() + top_gap),
+        (Some(p), HudDockEdge::Right) => Pos2::new(screen.right() - size.x - 6.0, p.y),
+        (Some(p), HudDockEdge::Left) => Pos2::new(screen.left() + 6.0, p.y),
+        (Some(p), HudDockEdge::Top) => Pos2::new(p.x, screen.top() + top_gap),
+        (Some(p), HudDockEdge::Floating) => p,
+    };
     clamp_hud_pos(screen, raw, size, ppp)
 }
 
 fn clamp_hud_pos(screen: Rect, pos: Pos2, size: Vec2, ppp: f32) -> Pos2 {
-    let min_x = screen.left() + 8.0;
-    let max_x = (screen.right() - size.x - 8.0).max(min_x);
-    let min_y = screen.top() + 6.0;
-    let max_y = (screen.bottom() - size.y - 8.0).max(min_y);
+    let min_x = screen.left() + 6.0;
+    let max_x = (screen.right() - size.x - 6.0).max(min_x);
+    let min_y = screen.top() + 4.0;
+    let max_y = (screen.bottom() - size.y - 6.0).max(min_y);
     Pos2::new(
         snap_px(pos.x.clamp(min_x, max_x), ppp),
         snap_px(pos.y.clamp(min_y, max_y), ppp),
     )
+}
+
+/// 拖拽松手后的边缘磁吸计算（贴顶自动居中/贴边，贴左/右自动切换侧边悬浮球方位）
+pub(crate) fn snap_hud_to_edge(
+    screen: Rect,
+    pos: Pos2,
+    size: Vec2,
+    ppp: f32,
+) -> (Option<Pos2>, HudDockEdge) {
+    const SNAP_THRESHOLD: f32 = 28.0;
+    const TOP_CENTER_MAGNET: f32 = 72.0;
+
+    let clamped = clamp_hud_pos(screen, pos, size, ppp);
+    if clamped.y <= screen.top() + SNAP_THRESHOLD {
+        let center_dx = ((clamped.x + size.x * 0.5) - screen.center().x).abs();
+        if center_dx <= TOP_CENTER_MAGNET {
+            return (None, HudDockEdge::Top);
+        }
+        return (
+            Some(Pos2::new(clamped.x, snap_px(screen.top() + 4.0, ppp))),
+            HudDockEdge::Top,
+        );
+    }
+    if clamped.x <= screen.left() + SNAP_THRESHOLD {
+        return (
+            Some(Pos2::new(snap_px(screen.left() + 6.0, ppp), clamped.y)),
+            HudDockEdge::Left,
+        );
+    }
+    if clamped.x + size.x >= screen.right() - SNAP_THRESHOLD {
+        return (
+            Some(Pos2::new(
+                snap_px((screen.right() - size.x - 6.0).max(screen.left() + 6.0), ppp),
+                clamped.y,
+            )),
+            HudDockEdge::Right,
+        );
+    }
+    (Some(clamped), HudDockEdge::Floating)
 }
 
 fn paint_drag_grip(ui: &mut Ui, dragging: bool) -> Response {
@@ -903,96 +1091,171 @@ fn paint_drag_grip(ui: &mut Ui, dragging: bool) -> Response {
     } else if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
-    resp.on_hover_text("拖拽自由移动悬浮窗 · 双击回到顶部居中")
+    resp.on_hover_text("拖拽自由移动并自动贴边吸附 · 双击回到顶部居中")
 }
 
+/// 贴左右侧边收起态：UU 远程风格紧凑 40×40 圆形悬浮球（带信号光环与实时延迟）
+fn render_collapsed_side_orb(
+    ui: &mut Ui,
+    info: &ConnectedSessionInfo,
+    link_col: Color32,
+    rtt_col: Color32,
+    dragging: bool,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click_and_drag());
+    let hovered = resp.hovered();
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if hovered {
+            p.circle_filled(rect.center(), 19.0, hl(16));
+        }
+        let ring_col = if info.telemetry.loss_rate_pct >= 3.0 {
+            RED()
+        } else if info.telemetry.loss_rate_pct >= 1.0 {
+            AMBER()
+        } else {
+            link_col
+        };
+        widgets::glow_dot(
+            ui,
+            Pos2::new(rect.center().x, rect.top() + 10.5),
+            3.2,
+            ring_col,
+            false,
+        );
+        let rtt_short = if info.rtt_ms >= 99.5 {
+            format!("{:.0}", info.rtt_ms)
+        } else {
+            format!("{:.0}ms", info.rtt_ms)
+        };
+        widgets::paint_text(
+            p,
+            Pos2::new(rect.center().x, rect.bottom() - 13.5),
+            Align2::CENTER_CENTER,
+            &rtt_short,
+            mono(10.5),
+            if hovered { TEXT_STRONG() } else { rtt_col },
+        );
+    }
+    if dragging {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp.on_hover_text("点击展开控制中心 · 拖拽可贴边停靠 · 双击回到顶部居中")
+}
+
+/// 贴顶 / 悬浮收起态：超薄 22px 胶囊（不遮挡浏览器标签页，整条可直接点击展开或拖拽贴边）
 fn render_collapsed_pill(
     ui: &mut Ui,
     info: &ConnectedSessionInfo,
     link_short: &str,
     link_col: Color32,
     rtt_col: Color32,
-    ui_state: &mut UiLocalState,
-) {
-    let label_str = format!(
-        "{} · {} {:.1}ms · {:.0} FPS",
-        truncate_chars(&info.host_name, 16),
-        link_short,
-        info.rtt_ms,
-        info.fps
-    );
-    let g = ui
-        .painter()
-        .layout_no_wrap(label_str, semibold(12.0), TEXT());
-    let w = 14.0 + g.size().x + 22.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+    dragging: bool,
+) -> Response {
+    let p = ui.painter();
+    let link_g = p.layout_no_wrap(link_short.to_string(), semibold(11.0), link_col);
+    let rtt_g = p.layout_no_wrap(format!("{:.0}ms", info.rtt_ms), mono(11.0), rtt_col);
+    let fps_g = p.layout_no_wrap(format!("{:.0}fps", info.fps), mono(11.0), TEXT_2());
+    let loss_g = (info.telemetry.loss_rate_pct >= 0.5).then(|| {
+        p.layout_no_wrap(
+            format!("{:.1}%", info.telemetry.loss_rate_pct),
+            mono(10.5),
+            loss_color(info.telemetry.loss_rate_pct),
+        )
+    });
+
+    let mut w = 8.0 + 7.0 + 5.0 + link_g.size().x + 6.0 + rtt_g.size().x + 6.0 + fps_g.size().x;
+    if let Some(lg) = &loss_g {
+        w += 6.0 + lg.size().x;
+    }
+    w += 5.0 + 12.0 + 4.0;
+
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click_and_drag());
     let hovered = resp.hovered();
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         if hovered {
-            p.rect_filled(rect, Rounding::same(12.0), hl(14));
+            p.rect_filled(rect, Rounding::same(10.0), hl(14));
         }
-        widgets::glow_dot(
-            ui,
-            Pos2::new(rect.left() + 7.0, rect.center().y),
-            3.2,
-            link_col,
-            false,
-        );
-        p.galley(
-            Pos2::new(rect.left() + 16.0, rect.center().y - g.size().y * 0.5),
-            g,
-            if hovered { TEXT_STRONG() } else { TEXT() },
-        );
+        let cy = rect.center().y;
+        let mut x = rect.left() + 6.0;
+        widgets::glow_dot(ui, Pos2::new(x + 3.0, cy), 3.0, link_col, false);
+        x += 11.0;
+
+        p.galley(Pos2::new(x, cy - link_g.size().y * 0.5), link_g.clone(), link_col);
+        x += link_g.size().x + 6.0;
+
+        p.galley(Pos2::new(x, cy - rtt_g.size().y * 0.5), rtt_g.clone(), rtt_col);
+        x += rtt_g.size().x + 6.0;
+
+        p.galley(Pos2::new(x, cy - fps_g.size().y * 0.5), fps_g.clone(), TEXT_2());
+        x += fps_g.size().x;
+
+        if let Some(lg) = loss_g {
+            x += 6.0;
+            let lc = loss_color(info.telemetry.loss_rate_pct);
+            p.galley(Pos2::new(x, cy - lg.size().y * 0.5), lg.clone(), lc);
+            x += lg.size().x;
+        }
+
         icons::paint(
             p,
-            Rect::from_center_size(
-                Pos2::new(rect.right() - 10.0, rect.center().y),
-                Vec2::splat(12.0),
-            ),
+            Rect::from_center_size(Pos2::new(x + 11.0, cy), Vec2::splat(11.5)),
             Icon::ChevronDown,
             if hovered { rtt_col } else { TEXT_2() },
         );
     }
-    if hovered {
+    if dragging {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    if resp.clicked() {
-        ui_state.hud.expanded = true;
-    }
-    resp.on_hover_text("点击展开完整悬浮控制条");
+    resp.on_hover_text("点击展开控制中心 · 拖拽可贴边变悬浮球 · 双击回顶部居中")
 }
 
-/// 遥测簇（严格匹配 `.hud .tele`：30px 高、15px 圆角、常驻 6% 柔和胶囊底、无外描边）
+/// 精简遥测胶囊簇（链路光点 + 链路简称 + 信号柱 + 延迟 + 异常丢包徽标 + 帧率 + 箭头）
 fn render_telemetry_cluster(
     ui: &mut Ui,
     info: &ConnectedSessionInfo,
+    link_short: &str,
     link_col: Color32,
     rtt_col: Color32,
     rtt_bars: u8,
     stats_open: bool,
 ) -> Response {
     let p = ui.painter();
-    let host_g = widgets::galley_truncated(p, &info.host_name, bold(12.5), TEXT(), 112.0);
+    let link_g = p.layout_no_wrap(link_short.to_string(), semibold(11.5), link_col);
     let rtt_txt = format!("{:.1}ms", info.rtt_ms);
     let rtt_g = p.layout_no_wrap(rtt_txt, mono(11.5), rtt_col);
     let fps_txt = format!("{:.0} FPS", info.fps);
     let fps_g = p.layout_no_wrap(fps_txt, mono(11.5), TEXT_2());
+    let loss_g = (info.telemetry.loss_rate_pct >= 0.5).then(|| {
+        p.layout_no_wrap(
+            format!("{:.1}%", info.telemetry.loss_rate_pct),
+            mono(11.0),
+            loss_color(info.telemetry.loss_rate_pct),
+        )
+    });
 
-    let total_w = 10.0
+    let mut total_w = 10.0
         + 8.0 // dot
-        + 7.0
-        + host_g.size().x
+        + 6.0
+        + link_g.size().x
         + 7.0
         + 14.0 // signal bars
-        + 7.0
+        + 6.0
         + rtt_g.size().x
         + 7.0
         + fps_g.size().x
         + 6.0
         + 13.0 // chevron
         + 10.0;
+    if let Some(lg) = &loss_g {
+        total_w += 7.0 + lg.size().x;
+    }
 
     let (rect, resp) = ui.allocate_exact_size(vec2(total_w, 30.0), Sense::click());
     let hovered = resp.hovered();
@@ -1013,11 +1276,11 @@ fn render_telemetry_cluster(
         let cy = rect.center().y;
         let mut x = rect.left() + 10.0;
 
-        widgets::glow_dot(ui, Pos2::new(x + 4.0, cy), 4.0, link_col, false);
-        x += 15.0;
+        widgets::glow_dot(ui, Pos2::new(x + 4.0, cy), 3.8, link_col, false);
+        x += 14.0;
 
-        p.galley(Pos2::new(x, cy - host_g.size().y * 0.5), host_g.clone(), TEXT());
-        x += host_g.size().x + 7.0;
+        p.galley(Pos2::new(x, cy - link_g.size().y * 0.5), link_g.clone(), link_col);
+        x += link_g.size().x + 7.0;
 
         icons::signal_bars(
             p,
@@ -1026,10 +1289,16 @@ fn render_telemetry_cluster(
             link_col,
             alpha(link_col, 64),
         );
-        x += 21.0;
+        x += 20.0;
 
         p.galley(Pos2::new(x, cy - rtt_g.size().y * 0.5), rtt_g.clone(), rtt_col);
         x += rtt_g.size().x + 7.0;
+
+        if let Some(lg) = loss_g {
+            let lc = loss_color(info.telemetry.loss_rate_pct);
+            p.galley(Pos2::new(x, cy - lg.size().y * 0.5), lg.clone(), lc);
+            x += lg.size().x + 7.0;
+        }
 
         p.galley(Pos2::new(x, cy - fps_g.size().y * 0.5), fps_g.clone(), TEXT_2());
         x += fps_g.size().x + 6.0;
@@ -1134,7 +1403,228 @@ fn hud_v_divider(ui: &mut Ui) {
     );
 }
 
-/// 实时串流监控浮层（严格匹配 ui_preview.html `.pop`：336px 宽 + 56px RTT 折线图 + 2×3 宽裕指标砖块）
+/// 计算常驻网络监控浮条默认停靠坐标：优先右上角；窄窗口若与主悬浮窗冲突，则顺延至主悬浮窗下方或右下角，避免遮挡按钮或浮层
+pub(crate) fn compute_net_overlay_pos(
+    screen: Rect,
+    overlay_size: Vec2,
+    hud_rect: Option<Rect>,
+    avoid_below_right: bool,
+    ppp: f32,
+) -> Pos2 {
+    let top_right = Pos2::new(screen.right() - overlay_size.x - 10.0, screen.top() + 8.0);
+    let top_right_rect = Rect::from_min_size(top_right, overlay_size);
+    let collides_hud = hud_rect
+        .map(|hr| hr.expand(8.0).intersects(top_right_rect))
+        .unwrap_or(false);
+
+    let chosen = if !collides_hud {
+        top_right
+    } else if !avoid_below_right {
+        let below_y = hud_rect.map(|hr| hr.bottom() + 8.0).unwrap_or(screen.top() + 8.0);
+        if below_y + overlay_size.y + 10.0 <= screen.bottom() {
+            Pos2::new(screen.right() - overlay_size.x - 10.0, below_y)
+        } else {
+            Pos2::new(
+                screen.right() - overlay_size.x - 10.0,
+                screen.bottom() - overlay_size.y - 10.0,
+            )
+        }
+    } else {
+        Pos2::new(
+            screen.right() - overlay_size.x - 10.0,
+            screen.bottom() - overlay_size.y - 10.0,
+        )
+    };
+
+    clamp_hud_pos(screen, chosen, overlay_size, ppp)
+}
+
+/// UU 远程同款：独立常驻网络与性能监控浮条（默认右上角，窄屏自动避让主悬浮窗，可自由拖拽，单击展开完整诊断面板）
+#[allow(clippy::too_many_arguments)]
+fn render_always_on_net_overlay(
+    ctx: &egui::Context,
+    overlay_id: Id,
+    screen: Rect,
+    visible_hud_rect: Option<Rect>,
+    avoid_below_right: bool,
+    info: &ConnectedSessionInfo,
+    link_short: &str,
+    link_col: Color32,
+    rtt_col: Color32,
+    ui_state: &mut UiLocalState,
+    ppp: f32,
+) -> Rect {
+    let size = ui_state.hud.net_overlay_size;
+    let default_pos = compute_net_overlay_pos(
+        screen,
+        size,
+        visible_hud_rect,
+        avoid_below_right,
+        ppp,
+    );
+    let pos = clamp_hud_pos(
+        screen,
+        ui_state.hud.net_overlay_pos.unwrap_or(default_pos),
+        size,
+        ppp,
+    );
+    if ui_state.hud.net_overlay_pos.is_some() {
+        ui_state.hud.net_overlay_pos = Some(pos);
+    }
+
+    let mut out_rect = Rect::from_min_size(pos, size);
+    let mut dragged_delta: Option<Vec2> = None;
+    let mut drag_stopped = false;
+    let mut reset_pos = false;
+    let mut clicked = false;
+
+    egui::Area::new(overlay_id)
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let last_rect: Option<Rect> = ctx.data(|d| d.get_temp(overlay_id.with("rect")));
+            let hovered_area = ctx
+                .input(|i| i.pointer.hover_pos())
+                .zip(last_rect)
+                .map(|(pt, r)| r.expand(6.0).contains(pt))
+                .unwrap_or(false);
+            let opacity = if hovered_area || ui_state.hud.net_overlay_dragging || ui_state.hud.show_stats {
+                0.98
+            } else {
+                0.82
+            };
+
+            let mut prep = Frame::none()
+                .fill(glass(if is_light() { 222 } else { 226 }))
+                .stroke(Stroke::new(1.0_f32, glass_stroke()))
+                .rounding(Rounding::same(14.0))
+                .shadow(Shadow {
+                    offset: vec2(0.0, 4.0),
+                    blur: 14.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(shadow_alpha(78)),
+                })
+                .multiply_with_opacity(opacity)
+                .inner_margin(Margin::symmetric(10.0, 4.0))
+                .begin(ui);
+
+            prep.content_ui.set_opacity(opacity);
+            let p = prep.content_ui.painter();
+            let frm_ms = info.telemetry.decode_ms;
+            let loss_pct = info.telemetry.loss_rate_pct;
+            let frm_col = decode_color(frm_ms);
+            let loss_col = loss_color(loss_pct);
+
+            let segs: [(String, Color32, bool); 6] = [
+                (link_short.to_string(), link_col, false),
+                (format!("{:.1}ms", info.rtt_ms), rtt_col, true),
+                (format!("{:.1}ms frm", frm_ms), frm_col, true),
+                (format!("{:.1}% loss", loss_pct), loss_col, true),
+                (format!("{:.0} FPS", info.fps), TEXT(), true),
+                (format_compact_rate(info.mbps), TEXT_2(), true),
+            ];
+            let galleys: Vec<_> = segs
+                .iter()
+                .map(|(txt, col, is_mono)| {
+                    (
+                        p.layout_no_wrap(
+                            txt.clone(),
+                            if *is_mono { mono(11.0) } else { semibold(11.0) },
+                            *col,
+                        ),
+                        *col,
+                    )
+                })
+                .collect();
+            let sep_w = 13.0;
+            let content_w = 12.0
+                + galleys.iter().map(|(g, _)| g.size().x).sum::<f32>()
+                + sep_w * (galleys.len().saturating_sub(1) as f32);
+
+            let (rect, resp) =
+                prep.content_ui
+                    .allocate_exact_size(vec2(content_w, 20.0), Sense::click_and_drag());
+            if prep.content_ui.is_rect_visible(rect) {
+                let cy = rect.center().y;
+                let mut x = rect.left();
+                let dot_col = if loss_pct >= 3.0 || info.rtt_ms >= 120.0 {
+                    RED()
+                } else if loss_pct >= 1.0 || info.rtt_ms >= 60.0 {
+                    AMBER()
+                } else {
+                    link_col
+                };
+                widgets::glow_dot(
+                    &mut prep.content_ui,
+                    Pos2::new(x + 3.5, cy),
+                    3.0,
+                    dot_col,
+                    false,
+                );
+                x += 12.0;
+
+                let p = prep.content_ui.painter();
+                for (i, (g, col)) in galleys.into_iter().enumerate() {
+                    if i > 0 {
+                        let sx = snap_px(x + sep_w * 0.5, ppp);
+                        p.line_segment(
+                            [Pos2::new(sx, cy - 5.0), Pos2::new(sx, cy + 5.0)],
+                            Stroke::new(1.0 / ppp, BORDER()),
+                        );
+                        x += sep_w;
+                    }
+                    let gw = g.size().x;
+                    p.galley(Pos2::new(x, cy - g.size().y * 0.5), g, col);
+                    x += gw;
+                }
+            }
+            if ui_state.hud.net_overlay_dragging {
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            } else if resp.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if resp.dragged() {
+                dragged_delta = Some(resp.drag_delta());
+            } else if resp.drag_stopped() {
+                drag_stopped = true;
+            }
+            if resp.double_clicked() {
+                reset_pos = true;
+            } else if resp.clicked() {
+                clicked = true;
+            }
+            resp.on_hover_text("常驻网络状态 · 点击展开双曲线与诊断面板 · 拖拽移动 · 双击回右上角");
+
+            out_rect = prep.end(ui).rect;
+        });
+
+    if reset_pos {
+        ui_state.hud.net_overlay_pos = None;
+        ui_state.hud.net_overlay_dragging = false;
+    } else if let Some(delta) = dragged_delta {
+        let base = ui_state.hud.net_overlay_pos.unwrap_or(pos);
+        ui_state.hud.net_overlay_pos =
+            Some(clamp_hud_pos(screen, base + delta, out_rect.size(), ppp));
+        ui_state.hud.net_overlay_dragging = true;
+    } else if drag_stopped {
+        ui_state.hud.net_overlay_dragging = false;
+    }
+    if clicked {
+        let next = !ui_state.hud.show_stats;
+        ui_state.hud.close_all_popovers();
+        ui_state.hud.show_stats = next;
+    }
+
+    let measured = out_rect.size();
+    if (measured - ui_state.hud.net_overlay_size).length() > 1.5 {
+        ui_state.hud.net_overlay_size = measured;
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(overlay_id.with("rect"), out_rect));
+    out_rect
+}
+
+/// 实时网络与性能监控浮层（376px 宽：RTT + 码率/丢包双趋势图 + 2×4 核心指标 + 智能诊断与一键调画质）
 #[allow(clippy::too_many_arguments)]
 fn render_stats_popover(
     ctx: &egui::Context,
@@ -1147,13 +1637,21 @@ fn render_stats_popover(
     rtt_col: Color32,
     ui_state: &mut UiLocalState,
 ) {
-    let pop_w = 336.0;
-    let est_h = 268.0;
+    let pop_w = 376.0;
+    let est_h = ctx
+        .data(|d| d.get_temp::<Rect>(popover_id.with("rect")))
+        .map(|r| r.height())
+        .unwrap_or(420.0);
     let place_above = hud_rect.bottom() + 8.0 + est_h > screen.bottom() - 8.0
         && hud_rect.top() - 8.0 - est_h >= screen.top() + 6.0;
     let ppp = ctx.pixels_per_point().max(1.0);
+    let ideal_x = if hud_rect.center().x > screen.center().x + 120.0 {
+        hud_rect.right() - pop_w
+    } else {
+        hud_rect.left()
+    };
     let px = snap_px(
-        hud_rect.left().clamp(
+        ideal_x.clamp(
             screen.left() + 8.0,
             (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
         ),
@@ -1174,7 +1672,7 @@ fn render_stats_popover(
         .order(Order::Foreground)
         .fixed_pos(pos2(px, py))
         .show(ctx, |ui| {
-            let inner_w = pop_w - 28.0; // 308px
+            let inner_w = pop_w - 28.0; // 348px
             let mut prep = Frame::none()
                 .fill(SURFACE())
                 .stroke(Stroke::new(1.0_f32, BORDER_STRONG()))
@@ -1186,70 +1684,462 @@ fn render_stats_popover(
             prep.content_ui.set_width(inner_w);
             prep.content_ui.vertical(|ui| {
                 ui.set_width(inner_w);
-                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.spacing_mut().item_spacing.y = 9.0;
 
-                // 页头：实时串流监控 + 无边框链路状态胶囊 + 右侧关闭
+                // 页头：实时网络监控 + 链路胶囊 + 「常驻显示」快速开关 + 关闭
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
                         if widgets::icon_button(ui, Icon::Close, 22.0, TEXT_3(), false).clicked() {
                             ui_state.hud.show_stats = false;
                         }
+                        if compact_pill_btn(
+                            ui,
+                            if ui_state.hud.show_net_overlay {
+                                "常驻已开"
+                            } else {
+                                "常驻浮条"
+                            },
+                            ui_state.hud.show_net_overlay,
+                            CYAN(),
+                        )
+                        .on_hover_text("在屏幕右上角常驻显示极简网络状态条（仿 UU 远程）")
+                        .clicked()
+                        {
+                            ui_state.hud.show_net_overlay = !ui_state.hud.show_net_overlay;
+                            ui_state.hud.persist_prefs();
+                        }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            widgets::text(ui, "实时串流监控", bold(13.0), TEXT());
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            widgets::text(ui, "网络与性能监控", bold(13.0), TEXT());
                             widgets::badge(ui, Lead::Dot, link_full, link_col);
                         });
                     });
                 });
 
-                // RTT 延迟曲线（`.spark`：56px 高）
-                paint_rtt_sparkline(ui, &ui_state.hud.rtt_history, info.rtt_ms, link_col);
+                // 1. RTT 延迟面积折线图（含当前 / 峰值 / 抖动）
+                paint_rtt_sparkline(
+                    ui,
+                    &ui_state.hud.rtt_history,
+                    info.rtt_ms,
+                    info.telemetry.jitter_ms,
+                    link_col,
+                );
 
-                // 2 列 × 3 行核心指标网格（`.tiles { grid-template-columns: 1fr 1fr; gap: 8px; }`）
-                let gap = 8.0;
+                // 2. 码率 + 丢包联合迷你趋势图
+                paint_bitrate_loss_chart(
+                    ui,
+                    &ui_state.hud.mbps_history,
+                    &ui_state.hud.loss_history,
+                    info.mbps,
+                    info.telemetry.loss_rate_pct,
+                );
+
+                // 3. 2 列 × 4 行核心指标网格（全部为真实 QUIC / 解码测量值）
+                let t = &info.telemetry;
+                let loss_col = loss_color(t.loss_rate_pct);
+                let frm_col = decode_color(t.decode_ms);
+                let gap = 7.0;
                 let tile_w = (inner_w - gap) * 0.5;
+                let target_fps = info
+                    .stream_qualities
+                    .as_ref()
+                    .and_then(|q| q.get(&ui_state.remote_monitor_id.unwrap_or(1)))
+                    .map(|q| format!("上限 {} FPS", q.max_fps))
+                    .unwrap_or_else(|| "VFR 自适应".to_string());
+
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = gap;
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        stat_tile(
+                        stat_tile_rich(
                             ui,
                             tile_w,
-                            "往返延迟",
+                            "网络延迟 (RTT)",
                             &format!("{:.1} ms", info.rtt_ms),
+                            &format!("抖动 ±{:.1}ms", t.jitter_ms),
                             rtt_col,
                             true,
                         );
-                        stat_tile(
+                        stat_tile_rich(
                             ui,
                             tile_w,
-                            "渲染帧率",
+                            "实时丢包 (Loss)",
+                            &format!("{:.1}%", t.loss_rate_pct),
+                            if t.host_loss_reported {
+                                format!("双向 · 拥塞 {}", t.congestion_delta)
+                            } else {
+                                format!("拥塞事件 {}", t.congestion_delta)
+                            }
+                            .as_str(),
+                            loss_col,
+                            true,
+                        );
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        stat_tile_rich(
+                            ui,
+                            tile_w,
+                            "帧解码耗时 (Frm)",
+                            &format!("{:.1} ms", t.decode_ms),
+                            if t.decode_ms < 8.0 {
+                                "硬件/无损顺畅"
+                            } else if t.decode_ms < 20.0 {
+                                "负载正常"
+                            } else {
+                                "解码偏重"
+                            },
+                            frm_col,
+                            true,
+                        );
+                        stat_tile_rich(
+                            ui,
+                            tile_w,
+                            "渲染帧率 (FPS)",
                             &format!("{:.0} FPS", info.fps),
+                            &target_fps,
+                            TEXT(),
+                            true,
+                        );
+                    });
+
+                    let up_str = if t.tx_kbps >= 1000.0 {
+                        format!("↑ {:.2} Mbps", t.tx_kbps / 1000.0)
+                    } else {
+                        format!("↑ {:.0} Kbps", t.tx_kbps)
+                    };
+                    let total_traffic = format_short_bytes(t.total_rx_bytes.saturating_add(t.total_tx_bytes));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        stat_tile_rich(
+                            ui,
+                            tile_w,
+                            "实时速率",
+                            &format!("↓ {:.2} Mbps", info.mbps.max(t.rx_total_mbps)),
+                            &up_str,
+                            TEXT(),
+                            true,
+                        );
+                        stat_tile_rich(
+                            ui,
+                            tile_w,
+                            "累计流量 / 时长",
+                            &total_traffic,
+                            &format_duration_hms(t.session_secs),
                             TEXT(),
                             true,
                         );
                     });
 
                     let res_str = format!("{}×{}", info.desktop_size.0, info.desktop_size.1);
+                    let transport_sub = if t.mtu > 0 {
+                        format!("MTU {} · {}K", t.mtu, t.cwnd_kb)
+                    } else {
+                        info.host_ip.clone()
+                    };
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        stat_tile(
+                        stat_tile_rich(
                             ui,
                             tile_w,
-                            "实时码率",
-                            &format!("{:.2} Mbps", info.mbps),
+                            "编解码管线",
+                            &info.codec_label,
+                            &transport_sub,
+                            TEXT(),
+                            false,
+                        );
+                        stat_tile_rich(
+                            ui,
+                            tile_w,
+                            "远端分辨率 / 缩放",
+                            &res_str,
+                            &ui_state.scale_mode.short_label(),
                             TEXT(),
                             true,
                         );
-                        stat_tile(ui, tile_w, "远端分辨率", &res_str, TEXT(), true);
                     });
+                });
 
-                    let scale_str = ui_state.scale_mode.short_label();
+                // 4. 智能健康诊断条（仿 UU 远程异常排查提示 + 一键跳画质调节）
+                let (sev_col, diag_msg, suggest_tune) = evaluate_stream_health(
+                    &info.link_mode,
+                    info.rtt_ms,
+                    t.jitter_ms,
+                    t.loss_rate_pct,
+                    t.decode_ms,
+                );
+                Frame::none()
+                    .fill(alpha(sev_col, if is_light() { 18 } else { 22 }))
+                    .stroke(Stroke::new(1.0_f32, alpha(sev_col, 72)))
+                    .rounding(Rounding::same(9.0))
+                    .inner_margin(Margin::symmetric(10.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if suggest_tune
+                                    && compact_pill_btn(ui, "调画质", false, sev_col).clicked()
+                                {
+                                    ui_state.hud.close_all_popovers();
+                                    ui_state.hud.show_display = true;
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                                    widgets::glow_dot(ui, dot_r.center(), 3.2, sev_col, false);
+                                    widgets::para(ui, &diag_msg, font(11.0), sev_col);
+                                });
+                            });
+                        });
+                    });
+            });
+
+            pop_rect = prep.end(ui).rect;
+        });
+
+    ctx.data_mut(|d| d.insert_temp(popover_id.with("rect"), pop_rect));
+}
+
+/// UU 远程风格「控制与工具」浮层面板（收纳低频操作与悬浮窗/网络监控持久化偏好）
+#[allow(clippy::too_many_arguments)]
+fn render_more_popover(
+    ctx: &egui::Context,
+    popover_id: Id,
+    screen: Rect,
+    hud_rect: Rect,
+    info: &ConnectedSessionInfo,
+    ui_state: &mut UiLocalState,
+    engine: &EngineHandle,
+) {
+    let pop_w = 348.0;
+    let est_h = ctx
+        .data(|d| d.get_temp::<Rect>(popover_id.with("rect")))
+        .map(|r| r.height())
+        .unwrap_or(360.0);
+    let place_above = hud_rect.bottom() + 8.0 + est_h > screen.bottom() - 8.0
+        && hud_rect.top() - 8.0 - est_h >= screen.top() + 6.0;
+    let ppp = ctx.pixels_per_point().max(1.0);
+    let ideal_x = hud_rect.right() - pop_w;
+    let px = snap_px(
+        ideal_x.clamp(
+            screen.left() + 8.0,
+            (screen.right() - pop_w - 8.0).max(screen.left() + 8.0),
+        ),
+        ppp,
+    );
+    let py = snap_px(
+        if place_above {
+            (hud_rect.top() - est_h - 8.0).max(screen.top() + 6.0)
+        } else {
+            hud_rect.bottom() + 8.0
+        },
+        ppp,
+    );
+
+    let mut pop_rect = Rect::from_min_size(pos2(px, py), vec2(pop_w, est_h));
+
+    egui::Area::new(popover_id)
+        .order(Order::Foreground)
+        .fixed_pos(pos2(px, py))
+        .show(ctx, |ui| {
+            let inner_w = pop_w - 28.0;
+            let mut prep = Frame::none()
+                .fill(SURFACE())
+                .stroke(Stroke::new(1.0_f32, BORDER_STRONG()))
+                .rounding(Rounding::same(14.0))
+                .shadow(modal_shadow())
+                .inner_margin(Margin::same(14.0))
+                .begin(ui);
+
+            prep.content_ui.set_width(inner_w);
+            prep.content_ui.vertical(|ui| {
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 9.0;
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_button(ui, Icon::Close, 22.0, TEXT_3(), false).clicked() {
+                            ui_state.hud.show_more = false;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            widgets::icon_at(ui, Icon::Sliders, 14.0, ACCENT_TEXT());
+                            widgets::text(ui, "控制与悬浮窗设置", bold(13.0), TEXT());
+                        });
+                    });
+                });
+
+                widgets::divider(ui, 1.0);
+
+                // 2×2 快捷操作按钮网格
+                let gap = 7.0;
+                let btn_w = (inner_w - gap) * 0.5;
+                let now = ui.input(|i| i.time);
+                let flashed = now < ui_state.hud.release_flash_until;
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = gap;
+
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        stat_tile(ui, tile_w, "编解码管线", &info.codec_label, TEXT(), false);
-                        stat_tile(ui, tile_w, "本地缩放", &scale_str, TEXT(), false);
+                        if action_grid_btn(
+                            ui,
+                            btn_w,
+                            if flashed { Icon::Check } else { Icon::Keyboard },
+                            if flashed { "已释放全部按键" } else { "释放卡键" },
+                            flashed,
+                            if flashed { GREEN() } else { TEXT() },
+                            true,
+                        )
+                        .on_hover_text("释放远端所有可能卡住的修饰键与按键")
+                        .clicked()
+                        {
+                            engine.send_input(InputEvent::ReleaseAll);
+                            ui_state.hud.release_flash_until = now + 0.9;
+                            ui.ctx().request_repaint_after(Duration::from_millis(950));
+                        }
+
+                        if action_grid_btn(
+                            ui,
+                            btn_w,
+                            if info.view_only { Icon::Eye } else { Icon::Mouse },
+                            if info.view_only { "切回键鼠控制" } else { "切换只读观看" },
+                            info.view_only,
+                            if info.view_only { AMBER() } else { GREEN() },
+                            true,
+                        )
+                        .on_hover_text("在键鼠控制与纯观看只读模式间切换")
+                        .clicked()
+                        {
+                            let next = !info.view_only;
+                            if next {
+                                engine.send_input(InputEvent::ReleaseAll);
+                            }
+                            engine.send(EngineCommand::SetViewOnly(next));
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let can_cad =
+                            info.host_os == PlatformOs::Windows && !info.view_only && !info.assisted;
+                        if action_grid_btn(
+                            ui,
+                            btn_w,
+                            Icon::Key,
+                            "发送 Ctrl+Alt+Del",
+                            false,
+                            if can_cad { TEXT() } else { TEXT_3() },
+                            can_cad,
+                        )
+                        .on_hover_text(if can_cad {
+                            "向远端 Windows 发送安全注意序列 (SAS)"
+                        } else {
+                            "仅支持控制中的 Windows 被控端"
+                        })
+                        .clicked()
+                            && can_cad
+                        {
+                            engine.send(EngineCommand::SendSecureAttentionSequence);
+                            ui_state.hud.show_more = false;
+                        }
+
+                        let can_file =
+                            info.file_transfer.is_some() && !info.view_only && !info.assisted;
+                        if action_grid_btn(
+                            ui,
+                            btn_w,
+                            Icon::Copy,
+                            if can_file { "打开文件传输" } else { "查看网络监控" },
+                            false,
+                            if can_file { ACCENT_TEXT() } else { CYAN() },
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ui_state.hud.show_more = false;
+                            if can_file {
+                                ui_state.request_open_file_transfer = true;
+                            } else {
+                                ui_state.hud.show_stats = true;
+                            }
+                        }
+                    });
+                });
+
+                widgets::divider(ui, 1.0);
+
+                // UU 远程同款悬浮窗与监控持久化开关
+                let mut changed = false;
+                if widgets::toggle_row(
+                    ui,
+                    Icon::Pulse,
+                    "常驻显示网络状态",
+                    Some("右上角常驻显示 链路 / ms / frm / 丢包 / FPS / 码率"),
+                    &mut ui_state.hud.show_net_overlay,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+                if widgets::toggle_row(
+                    ui,
+                    Icon::Fullscreen,
+                    "全屏时自动隐藏悬浮窗",
+                    Some("仅留顶边极细微光条，鼠标移至顶部自动呼出"),
+                    &mut ui_state.hud.auto_hide_fullscreen,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+                if widgets::toggle_row(
+                    ui,
+                    Icon::Pin,
+                    "固定悬浮窗亮度",
+                    Some("鼠标移开后保持高亮不淡化"),
+                    &mut ui_state.hud.pinned,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+                if widgets::toggle_row(
+                    ui,
+                    Icon::ChevronUp,
+                    "新会话默认收起悬浮窗",
+                    Some("连接后以极简贴边胶囊进入，不遮挡顶栏标签"),
+                    &mut ui_state.hud.start_collapsed,
+                )
+                .changed()
+                {
+                    changed = true;
+                }
+                if changed {
+                    ui_state.hud.persist_prefs();
+                }
+
+                widgets::divider(ui, 1.0);
+
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_pill_btn(ui, "复位位置", false, TEXT_2()).clicked() {
+                            ui_state.hud.pos = None;
+                            ui_state.hud.dock_edge = HudDockEdge::Top;
+                            ui_state.hud.net_overlay_pos = None;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            widgets::text(
+                                ui,
+                                "提示：拖动悬浮窗靠边缘松手可自动贴边",
+                                font(10.5),
+                                TEXT_3(),
+                            );
+                        });
                     });
                 });
             });
@@ -1258,6 +2148,47 @@ fn render_stats_popover(
         });
 
     ctx.data_mut(|d| d.insert_temp(popover_id.with("rect"), pop_rect));
+}
+
+fn action_grid_btn(
+    ui: &mut Ui,
+    width: f32,
+    icon: Icon,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 34.0), sense);
+    let hovered = enabled && resp.hovered();
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let (fill, stroke, fg) = if !enabled {
+            (INSET(), BORDER(), TEXT_3())
+        } else if active {
+            (alpha(accent, 28), alpha(accent, 110), accent)
+        } else if hovered {
+            (mix(INSET(), TEXT(), 0.06), BORDER_STRONG(), accent)
+        } else {
+            (INSET(), BORDER(), accent)
+        };
+        p.rect(rect, Rounding::same(9.0), fill, Stroke::new(1.0_f32, stroke));
+        let cy = rect.center().y;
+        let x = rect.left() + 10.0;
+        icons::paint(
+            p,
+            Rect::from_center_size(Pos2::new(x + 7.0, cy), Vec2::splat(14.0)),
+            icon,
+            fg,
+        );
+        let g = widgets::galley_truncated(p, label, semibold(11.5), fg, width - 34.0);
+        p.galley(Pos2::new(x + 20.0, cy - g.size().y * 0.5), g, fg);
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1956,10 +2887,11 @@ fn paint_rtt_sparkline(
     ui: &mut Ui,
     history: &std::collections::VecDeque<f32>,
     cur_rtt: f64,
+    jitter_ms: f64,
     color: Color32,
 ) {
     let w = ui.available_width();
-    let h = 56.0;
+    let h = 60.0;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let p = ui.painter();
 
@@ -1971,7 +2903,7 @@ fn paint_rtt_sparkline(
     );
 
     let plot = Rect::from_min_max(
-        pos2(rect.left() + 2.0, rect.top() + 18.0),
+        pos2(rect.left() + 2.0, rect.top() + 20.0),
         pos2(rect.right() - 2.0, rect.bottom() - 2.0),
     );
 
@@ -1980,7 +2912,12 @@ fn paint_rtt_sparkline(
         .copied()
         .fold(cur_rtt as f32, f32::max)
         .max(0.1);
-    let max_val = (peak * 1.55).max(4.0);
+    let avg = if history.is_empty() {
+        cur_rtt as f32
+    } else {
+        history.iter().copied().sum::<f32>() / history.len() as f32
+    };
+    let max_val = (peak * 1.45).max(4.0);
 
     if history.len() >= 2 {
         let n = history.len();
@@ -2029,14 +2966,123 @@ fn paint_rtt_sparkline(
         p,
         pos2(rect.right() - 8.0, rect.top() + 5.0),
         Align2::RIGHT_TOP,
-        &format!("峰值 {peak:.1}ms"),
-        font(10.5),
+        &format!("均值 {avg:.1} · 峰值 {peak:.1} · ±{jitter_ms:.1}ms"),
+        mono(10.0),
         TEXT_3(),
     );
 }
 
-fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32, is_mono: bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
+fn paint_bitrate_loss_chart(
+    ui: &mut Ui,
+    mbps_history: &std::collections::VecDeque<f32>,
+    loss_history: &std::collections::VecDeque<f32>,
+    cur_mbps: f64,
+    cur_loss_pct: f64,
+) {
+    let w = ui.available_width();
+    let h = 42.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let p = ui.painter();
+
+    p.rect(
+        rect,
+        Rounding::same(9.0),
+        INSET(),
+        Stroke::new(1.0_f32, BORDER()),
+    );
+
+    let plot = Rect::from_min_max(
+        pos2(rect.left() + 2.0, rect.top() + 18.0),
+        pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+    );
+
+    let peak_mbps = mbps_history
+        .iter()
+        .copied()
+        .fold(cur_mbps as f32, f32::max)
+        .max(0.5);
+    let max_mbps = (peak_mbps * 1.35).max(2.0);
+    let col = CYAN();
+
+    if mbps_history.len() >= 2 {
+        let n = mbps_history.len();
+        let pts: Vec<Pos2> = mbps_history
+            .iter()
+            .enumerate()
+            .map(|(i, &val)| {
+                let x = egui::lerp(plot.left()..=plot.right(), i as f32 / (n - 1) as f32);
+                let norm = (val / max_mbps).clamp(0.0, 1.0);
+                let y = egui::lerp(plot.bottom()..=plot.top(), norm);
+                pos2(x, y)
+            })
+            .collect();
+
+        let mut mesh = Mesh::default();
+        let fill_top = alpha(col, 56);
+        let fill_bot = alpha(col, 0);
+        for seg in pts.windows(2) {
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(seg[0], fill_top);
+            mesh.colored_vertex(seg[1], fill_top);
+            mesh.colored_vertex(pos2(seg[0].x, rect.bottom() - 1.0), fill_bot);
+            mesh.colored_vertex(pos2(seg[1].x, rect.bottom() - 1.0), fill_bot);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+        p.add(Shape::mesh(mesh));
+        p.add(Shape::line(pts, Stroke::new(1.4_f32, col)));
+
+        // 在发生丢包的采样点叠画醒目红色竖标，一眼对齐掉帧与丢包时刻
+        for (i, &loss) in loss_history.iter().enumerate() {
+            if loss >= 0.5 && n > 1 {
+                let x = egui::lerp(plot.left()..=plot.right(), i as f32 / (n - 1) as f32);
+                let h_ratio = (loss / 10.0).clamp(0.25, 1.0);
+                let top_y = egui::lerp(plot.bottom()..=plot.top(), h_ratio);
+                p.line_segment(
+                    [pos2(x, plot.bottom()), pos2(x, top_y)],
+                    Stroke::new(2.0_f32, alpha(RED(), 210)),
+                );
+            }
+        }
+    }
+
+    widgets::paint_text(
+        p,
+        pos2(rect.left() + 8.0, rect.top() + 4.0),
+        Align2::LEFT_TOP,
+        "码率 & 丢包趋势",
+        font(10.5),
+        TEXT_3(),
+    );
+    let right_txt = if cur_loss_pct >= 0.5 {
+        format!("峰值 {peak_mbps:.1}M · 丢包 {cur_loss_pct:.1}%")
+    } else {
+        format!("峰值 {peak_mbps:.1} Mbps · 0 丢包")
+    };
+    widgets::paint_text(
+        p,
+        pos2(rect.right() - 8.0, rect.top() + 4.0),
+        Align2::RIGHT_TOP,
+        &right_txt,
+        mono(10.0),
+        if cur_loss_pct >= 1.0 {
+            loss_color(cur_loss_pct)
+        } else {
+            TEXT_3()
+        },
+    );
+}
+
+fn stat_tile_rich(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    value: &str,
+    sub: &str,
+    color: Color32,
+    is_mono: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 50.0), Sense::hover());
     let p = ui.painter();
     p.rect(
         rect,
@@ -2044,18 +3090,20 @@ fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32, 
         INSET(),
         Stroke::new(1.0_f32, BORDER()),
     );
-    widgets::paint_text(
-        p,
-        pos2(rect.left() + 10.0, rect.top() + 6.0),
-        Align2::LEFT_TOP,
-        label,
-        font(10.5),
+    let label_g = p.layout_no_wrap(label.to_string(), font(10.0), TEXT_3());
+    let label_w = label_g.size().x;
+    p.galley(pos2(rect.left() + 9.0, rect.top() + 5.0), label_g, TEXT_3());
+    let sub_max_w = (width - 18.0 - label_w - 6.0).max(52.0);
+    let sub_g = widgets::galley_truncated(p, sub, font(9.5), TEXT_3(), sub_max_w);
+    p.galley(
+        pos2(rect.right() - sub_g.size().x - 9.0, rect.top() + 5.5),
+        sub_g,
         TEXT_3(),
     );
-    let vf = if is_mono { mono(13.0) } else { semibold(12.0) };
-    let vg = widgets::galley_truncated(p, value, vf, color, width - 20.0);
+    let vf = if is_mono { mono(13.0) } else { semibold(11.5) };
+    let vg = widgets::galley_truncated(p, value, vf, color, width - 18.0);
     p.galley(
-        pos2(rect.left() + 10.0, rect.bottom() - vg.size().y - 6.0),
+        pos2(rect.left() + 9.0, rect.bottom() - vg.size().y - 7.0),
         vg,
         color,
     );
@@ -2079,6 +3127,106 @@ fn rtt_color(rtt_ms: f64) -> Color32 {
         AMBER()
     } else {
         RED()
+    }
+}
+
+fn loss_color(loss_pct: f64) -> Color32 {
+    if loss_pct < 0.5 {
+        GREEN()
+    } else if loss_pct < 3.0 {
+        AMBER()
+    } else {
+        RED()
+    }
+}
+
+fn decode_color(decode_ms: f64) -> Color32 {
+    if decode_ms < 8.0 {
+        GREEN()
+    } else if decode_ms < 18.0 {
+        CYAN()
+    } else if decode_ms < 30.0 {
+        AMBER()
+    } else {
+        RED()
+    }
+}
+
+fn format_compact_rate(mbps: f64) -> String {
+    if mbps >= 1.0 {
+        format!("{mbps:.1}M")
+    } else {
+        format!("{:.0}K", (mbps * 1000.0).max(0.0))
+    }
+}
+
+pub(crate) fn format_duration_hms(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// 仿 UU 远程实时网络与编解码健康诊断（结合链路、RTT、抖动、丢包与解码耗时输出可执行建议）
+pub(crate) fn evaluate_stream_health(
+    link_mode: &LinkMode,
+    rtt_ms: f64,
+    jitter_ms: f64,
+    loss_pct: f64,
+    decode_ms: f64,
+) -> (Color32, String, bool) {
+    if loss_pct >= 5.0 {
+        (
+            RED(),
+            format!("丢包严重（{loss_pct:.1}%），被控端上行带宽不足或网络拥堵，建议降低码率/帧率"),
+            true,
+        )
+    } else if rtt_ms >= 150.0 {
+        (
+            RED(),
+            format!("网络延迟过高（{rtt_ms:.0}ms），建议切换更稳网络或调低码率保流畅"),
+            true,
+        )
+    } else if decode_ms >= 30.0 {
+        (
+            RED(),
+            format!("帧解码偏慢（{decode_ms:.1}ms frm），建议降低分辨率或切至极速视频模式"),
+            true,
+        )
+    } else if loss_pct >= 1.0 {
+        (
+            AMBER(),
+            format!("检测到轻微丢包（{loss_pct:.1}%），若画面发糊可适当下调目标码率"),
+            true,
+        )
+    } else if matches!(link_mode, LinkMode::MeshRelay { .. } | LinkMode::CloudRelay { .. }) {
+        (
+            AMBER(),
+            format!("当前为中继转发（{rtt_ms:.0}ms），带宽受中继限制，可放行 UDP 改善直连"),
+            false,
+        )
+    } else if rtt_ms >= 80.0 || jitter_ms >= 20.0 {
+        (
+            AMBER(),
+            format!("网络存在波动（延迟 {rtt_ms:.0}ms · 抖动 ±{jitter_ms:.1}ms），建议优先使用有线/5G Wi-Fi"),
+            true,
+        )
+    } else if decode_ms >= 18.0 {
+        (
+            AMBER(),
+            format!("帧解码负载偏高（{decode_ms:.1}ms frm），如感掉帧可降低远端分辨率"),
+            true,
+        )
+    } else {
+        (
+            GREEN(),
+            "链路与编解码状态极佳 · 零丢包低延迟运行中".to_string(),
+            false,
+        )
     }
 }
 

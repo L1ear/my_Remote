@@ -201,6 +201,21 @@ pub fn render_session_bar(
             draw_seg(&cp, &mut x, &rtt_txt, mono(11.5), rtt_col);
             x += 10.0;
             draw_seg(&cp, &mut x, &fps_txt, mono(11.5), TEXT_2());
+            if info.telemetry.loss_rate_pct >= 0.5 {
+                let loss_col = if info.telemetry.loss_rate_pct >= 3.0 {
+                    RED()
+                } else {
+                    AMBER()
+                };
+                x += 10.0;
+                draw_seg(
+                    &cp,
+                    &mut x,
+                    &format!("{:.1}% loss", info.telemetry.loss_rate_pct),
+                    mono(11.0),
+                    loss_col,
+                );
+            }
             if info.view_only {
                 draw_dot(&cp, &mut x);
                 draw_seg(&cp, &mut x, "只读", semibold(11.0), AMBER());

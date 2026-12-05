@@ -37,6 +37,7 @@ pub enum GuiWake {
     VideoFrame(Option<u32>),
     WebIpc,
     FileTransferUpdated,
+    OpenFileTransfer,
     #[cfg(windows)]
     SyncHubDpi,
     ToggleFullscreen,
@@ -59,8 +60,11 @@ pub struct FrameBufferState {
     pub pending_nv12: Option<(Nv12Frame, Vec<DirtyRect>)>,
     pub period_bytes: u64,
     pub period_frames: u64,
+    pub period_decode_us: u64,
+    pub period_decode_frames: u64,
     pub fps: f64,
     pub mbps: f64,
+    pub decode_ms: f64,
     pub total_frames: u64,
     pub generation: u64,
 }
@@ -147,6 +151,54 @@ pub struct RemoteDisplayStream {
     pub frames: Result<Arc<Mutex<FrameBufferState>>, String>,
 }
 
+/// 实时网络与串流性能监控快照（融合主控 QUIC 传输层、本地帧解码耗时与被控端下行视频丢包遥测）
+#[derive(Debug, Clone, Default)]
+pub struct NetworkTelemetry {
+    /// 平滑 RTT 抖动（ms，EWMA |ΔRTT|）
+    pub jitter_ms: f64,
+    /// 综合 QUIC 实时丢包率（%，取主控上行与被控视频下行的较大值）
+    pub loss_rate_pct: f64,
+    /// 最近一秒窗口内的单帧平均解码耗时（ms，对应 UU 远程的 `ms frm`）
+    pub decode_ms: f64,
+    /// 最近一秒 QUIC UDP 总下行速率（Mbps，含重传/控制开销）
+    pub rx_total_mbps: f64,
+    /// 最近一秒 QUIC UDP 上行速率（Kbps）
+    pub tx_kbps: f64,
+    /// 本次会话累计下行字节数
+    pub total_rx_bytes: u64,
+    /// 本次会话累计上行字节数
+    pub total_tx_bytes: u64,
+    /// QUIC 当前拥塞窗口（KB）
+    pub cwnd_kb: u32,
+    /// QUIC 路径当前 MTU
+    pub mtu: u16,
+    /// 最近一秒 QUIC 拥塞事件增量
+    pub congestion_delta: u64,
+    /// 会话已持续秒数
+    pub session_secs: u64,
+    /// 是否已收到被控端主动回传的下行视频丢包遥测
+    pub host_loss_reported: bool,
+}
+
+pub(crate) fn compute_packet_loss_pct(delta_lost: u64, delta_sent: u64) -> f64 {
+    if delta_sent == 0 {
+        0.0
+    } else {
+        ((delta_lost as f64 / delta_sent as f64) * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+pub(crate) fn smooth_jitter_ms(prev_jitter: f64, prev_rtt: Option<f64>, cur_rtt: f64) -> f64 {
+    match prev_rtt {
+        Some(prev) => {
+            let delta = (cur_rtt - prev).abs();
+            // RFC 3550 风格平滑抖动估计（收敏更快，适合 1Hz HUD 采样）
+            prev_jitter + (delta - prev_jitter) * 0.25
+        }
+        None => 0.0,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectedSessionInfo {
     pub host_name: String,
@@ -161,6 +213,8 @@ pub struct ConnectedSessionInfo {
     pub fps: f64,
     pub mbps: f64,
     pub link_mode: LinkMode,
+    /// 详细网络与编解码实时遥测（抖动、丢包率、帧解码耗时、上下行流量与拥塞状态）
+    pub telemetry: NetworkTelemetry,
     /// 远端主显示器实时分辨率列表与系统 DPI 缩放状态（由被控端控制流推送）
     pub display_state: Option<RemoteDisplayState>,
     /// 远端会话隐私屏保与断开自动锁屏实时状态（由被控端控制流推送）
@@ -1598,6 +1652,9 @@ async fn run_viewer_session_task(
         fb.pending_nv12 = None;
         fb.period_bytes = 0;
         fb.period_frames = 0;
+        fb.period_decode_us = 0;
+        fb.period_decode_frames = 0;
+        fb.decode_ms = 0.0;
         fb.total_frames = 0;
         fb.generation = fb.generation.wrapping_add(1);
     }
@@ -1706,6 +1763,11 @@ async fn run_viewer_session_task(
             fps: 0.0,
             mbps: 0.0,
             link_mode: initial_mode,
+            telemetry: NetworkTelemetry {
+                mtu: conn.stats().path.current_mtu,
+                cwnd_kb: (conn.stats().path.cwnd / 1024).min(u32::MAX as u64) as u32,
+                ..Default::default()
+            },
             display_state: None,
             privacy_state: None,
             monitors: Vec::new(),
@@ -1727,7 +1789,9 @@ async fn run_viewer_session_task(
         Ok::<(), anyhow::Error>(())
     });
 
-    // 控制流接收任务（实时接收远端显示器状态、剪贴板文本与实时鼠标光标形态，并在首包自动对齐记忆偏好）
+    // 控制流接收任务（实时接收远端显示器状态、剪贴板文本、光标形态与下行丢包遥测，并在首包自动对齐记忆偏好）
+    let host_loss_slot: Arc<Mutex<Option<(f64, Instant)>>> = Arc::new(Mutex::new(None));
+    let host_loss_for_recv = host_loss_slot.clone();
     let ctrl_rx_state = state.clone();
     let ctrl_rx_wake = wake.clone();
     let clip_for_recv = clipboard_sync.clone();
@@ -1839,6 +1903,10 @@ async fn run_viewer_session_task(
                         sync.apply_remote_text(text);
                     }
                 }
+                Ok(ControlMsg::HudTelemetry(snap)) => {
+                    let loss_pct = (snap.loss_rate as f64 * 100.0).clamp(0.0, 100.0);
+                    *host_loss_for_recv.lock().unwrap() = Some((loss_pct, Instant::now()));
+                }
                 Ok(ControlMsg::FileTransferAvailable)
                     if !assisted && hello.protocol_version >= DESKTOP_PROTOCOL_VERSION =>
                 {
@@ -1949,28 +2017,77 @@ async fn run_viewer_session_task(
 
     let display_task = drive_display_windows(conn.clone(), display_rx, state.clone(), wake.clone());
 
-    // 每秒遥测更新任务（RTT / FPS / Mbps / P2P 状态）
+    // 每秒遥测更新任务（RTT / 抖动 / 双向 QUIC 丢包 / 帧解码耗时 / 上下行吞吐 / P2P 状态）
     let stat_conn = conn.clone();
     let stat_frames = frames.clone();
     let stat_state = state.clone();
     let stat_wake = wake.clone();
     let stat_ip = target_ip.clone();
     let stat_modes = peer_modes.clone();
+    let stat_host_loss = host_loss_slot;
     let stats_task = tokio::spawn(async move {
+        let session_started = Instant::now();
+        let init_stats = stat_conn.stats();
+        let mut prev_sent_pkts = init_stats.path.sent_packets;
+        let mut prev_lost_pkts = init_stats.path.lost_packets;
+        let mut prev_congestion = init_stats.path.congestion_events;
+        let mut prev_rx_bytes = init_stats.udp_rx.bytes;
+        let mut prev_tx_bytes = init_stats.udp_tx.bytes;
+        let mut prev_rtt_ms: Option<f64> = None;
+        let mut jitter_ms = 0.0;
+        let mut last_decode_ms = 0.0;
         let mut tick = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let secs = tick.elapsed().as_secs_f64().max(0.1);
             tick = Instant::now();
-            let (bytes, pf) = {
+            let (bytes, pf, dec_us, dec_frames) = {
                 let mut fb = stat_frames.lock().unwrap();
                 let b = std::mem::take(&mut fb.period_bytes);
                 let f = std::mem::take(&mut fb.period_frames);
-                (b, f)
+                let du = std::mem::take(&mut fb.period_decode_us);
+                let df = std::mem::take(&mut fb.period_decode_frames);
+                if df > 0 {
+                    fb.decode_ms = (du as f64 / df as f64) / 1000.0;
+                }
+                (b, f, du, df)
             };
+            if dec_frames > 0 {
+                last_decode_ms = (dec_us as f64 / dec_frames as f64) / 1000.0;
+            }
             let rtt_ms = stat_conn.rtt().as_secs_f64() * 1000.0;
+            jitter_ms = smooth_jitter_ms(jitter_ms, prev_rtt_ms, rtt_ms);
+            prev_rtt_ms = Some(rtt_ms);
+
+            let qstats = stat_conn.stats();
+            let delta_sent = qstats.path.sent_packets.saturating_sub(prev_sent_pkts);
+            let delta_lost = qstats.path.lost_packets.saturating_sub(prev_lost_pkts);
+            let congestion_delta = qstats
+                .path
+                .congestion_events
+                .saturating_sub(prev_congestion);
+            let delta_rx_bytes = qstats.udp_rx.bytes.saturating_sub(prev_rx_bytes);
+            let delta_tx_bytes = qstats.udp_tx.bytes.saturating_sub(prev_tx_bytes);
+            prev_sent_pkts = qstats.path.sent_packets;
+            prev_lost_pkts = qstats.path.lost_packets;
+            prev_congestion = qstats.path.congestion_events;
+            prev_rx_bytes = qstats.udp_rx.bytes;
+            prev_tx_bytes = qstats.udp_tx.bytes;
+
+            let viewer_loss_pct = compute_packet_loss_pct(delta_lost, delta_sent);
+            let (host_loss_pct, host_loss_reported) = {
+                let guard = stat_host_loss.lock().unwrap();
+                match *guard {
+                    Some((pct, at)) if at.elapsed() <= Duration::from_secs(4) => (pct, true),
+                    _ => (0.0, false),
+                }
+            };
+            let loss_rate_pct = viewer_loss_pct.max(host_loss_pct);
+
             let fps = pf as f64 / secs;
             let mbps = (bytes as f64 * 8.0) / secs / 1_000_000.0;
+            let rx_total_mbps = (delta_rx_bytes as f64 * 8.0) / secs / 1_000_000.0;
+            let tx_kbps = (delta_tx_bytes as f64 * 8.0) / secs / 1_000.0;
             let mode = stat_modes
                 .lock()
                 .unwrap()
@@ -1984,6 +2101,20 @@ async fn run_viewer_session_task(
                     info.fps = fps;
                     info.mbps = mbps;
                     info.link_mode = mode;
+                    info.telemetry = NetworkTelemetry {
+                        jitter_ms,
+                        loss_rate_pct,
+                        decode_ms: last_decode_ms,
+                        rx_total_mbps,
+                        tx_kbps,
+                        total_rx_bytes: qstats.udp_rx.bytes,
+                        total_tx_bytes: qstats.udp_tx.bytes,
+                        cwnd_kb: (qstats.path.cwnd / 1024).min(u32::MAX as u64) as u32,
+                        mtu: qstats.path.current_mtu,
+                        congestion_delta,
+                        session_secs: session_started.elapsed().as_secs(),
+                        host_loss_reported,
+                    };
                     for frames in info
                         .display_streams
                         .values()
@@ -1994,6 +2125,11 @@ async fn run_viewer_session_task(
                         frames.mbps = std::mem::take(&mut frames.period_bytes) as f64 * 8.0
                             / secs
                             / 1_000_000.0;
+                        let du = std::mem::take(&mut frames.period_decode_us);
+                        let df = std::mem::take(&mut frames.period_decode_frames);
+                        if df > 0 {
+                            frames.decode_ms = (du as f64 / df as f64) / 1000.0;
+                        }
                     }
                 } else {
                     break;
@@ -2283,10 +2419,12 @@ async fn receive_video(
                         h264_decoder = Some(dec);
                     }
 
-                    // 完全在锁外执行 H.264 解码！
+                    // 完全在锁外执行 H.264 解码并计时（驱动 HUD `ms frm` 帧解码耗时监控）！
                     let dec = h264_decoder.as_mut().unwrap();
                     dec.configure_dimensions(enc_w, enc_h)?;
+                    let decode_started = Instant::now();
                     if let Some(nv12) = dec.decode(&encoded.data, packet.timestamp_us)? {
+                        let decode_us = decode_started.elapsed().as_micros() as u64;
                         let mut switched = false;
                         let mut fb = frames.lock().unwrap();
                         if pending_res_switch {
@@ -2322,6 +2460,8 @@ async fn receive_video(
                         fb.pending_nv12 = Some((nv12, merged_hints));
                         fb.period_bytes += pkt_bytes;
                         fb.period_frames += 1;
+                        fb.period_decode_us += decode_us;
+                        fb.period_decode_frames += 1;
                         fb.total_frames += 1;
                         drop(fb);
                         if switched {
@@ -2342,12 +2482,14 @@ async fn receive_video(
                     }
                 }
                 FrameCodec::Lossless444BatchZstd | FrameCodec::Lossless444TileZstd => {
-                    // 完全在锁外执行 rayon 多核并行 + TLS 复用 Zstd 解码（兼容旧包格式）
+                    // 完全在锁外执行 rayon 多核并行 + TLS 复用 Zstd 解码并计时（兼容旧包格式）
+                    let decode_started = Instant::now();
                     let decoded_tiles = if packet.codec == FrameCodec::Lossless444BatchZstd {
                         decode_batch_packet_with_cache(&packet, &mut tile_cache)?.0
                     } else {
                         decode_packet_tiles_parallel(&packet)?
                     };
+                    let decode_us = decode_started.elapsed().as_micros() as u64;
                     let mut switched = false;
                     let mut fb = frames.lock().unwrap();
                     if pending_res_switch && !decoded_tiles.is_empty() {
@@ -2368,6 +2510,8 @@ async fn receive_video(
                     }
                     fb.period_bytes += pkt_bytes;
                     fb.period_frames += 1;
+                    fb.period_decode_us += decode_us;
+                    fb.period_decode_frames += 1;
                     fb.total_frames += 1;
                     drop(fb);
                     if switched {
@@ -3264,6 +3408,7 @@ mod tests {
             fps: 60.0,
             mbps: 8.0,
             link_mode: LinkMode::P2pDirect,
+            telemetry: NetworkTelemetry::default(),
             display_state: None,
             privacy_state: None,
             monitors: Vec::new(),

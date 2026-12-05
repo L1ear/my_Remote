@@ -583,6 +583,56 @@ async fn session(
         Ok::<(), anyhow::Error>(())
     };
 
+    // 每秒向主控端上报被控侧 QUIC 下行视频真实丢包率与发送速率（Stream 0 轻量遥测，非阻塞 try_send 永不堵流）
+    let telem_conn = conn.clone();
+    let telem_tx = ctrl_out_tx.clone();
+    let telem_mode = mode_atomic.clone();
+    let telem_size = active_desktop_size.clone();
+    let telem_host_name = local_hostname();
+    let host_telemetry = async move {
+        let initial = telem_conn.stats();
+        let mut prev_sent = initial.path.sent_packets;
+        let mut prev_lost = initial.path.lost_packets;
+        let mut prev_tx_bytes = initial.udp_tx.bytes;
+        let mut tick = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let secs = tick.elapsed().as_secs_f64().max(0.1);
+            tick = Instant::now();
+            let stats = telem_conn.stats();
+            let delta_sent = stats.path.sent_packets.saturating_sub(prev_sent);
+            let delta_lost = stats.path.lost_packets.saturating_sub(prev_lost);
+            let delta_tx_bytes = stats.udp_tx.bytes.saturating_sub(prev_tx_bytes);
+            prev_sent = stats.path.sent_packets;
+            prev_lost = stats.path.lost_packets;
+            prev_tx_bytes = stats.udp_tx.bytes;
+
+            let loss_rate = if delta_sent > 0 {
+                (delta_lost as f32 / delta_sent as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bitrate_kbps = ((delta_tx_bytes as f64 * 8.0) / secs / 1000.0).round() as u32;
+            let packed = telem_size.load(Ordering::Relaxed);
+            let resolution = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
+            let color_mode = u8_to_color_mode(telem_mode.load(Ordering::Relaxed));
+            let snap = SessionHudSnapshot {
+                peer_name: telem_host_name.clone(),
+                link_mode: LinkMode::P2pDirect,
+                rtt_ms: (telem_conn.rtt().as_secs_f64() * 1000.0) as f32,
+                loss_rate,
+                fps: 0,
+                bitrate_kbps,
+                color_mode,
+                resolution,
+                local_nat: NatType::Unknown(String::new()),
+                remote_nat: NatType::Unknown(String::new()),
+                warnings: Vec::new(),
+            };
+            let _ = telem_tx.try_send(ControlMsg::HudTelemetry(snap));
+        }
+    };
+
     let ctrl_out_for_reader = ctrl_out_tx.clone();
     let control_reader = async move {
         let current_fallback = || -> (u32, u32) {
@@ -927,6 +977,7 @@ async fn session(
     let res = tokio::select! {
         result = control_reader => result,
         result = ctrl_writer => result,
+        _ = host_telemetry => Ok(()),
         result = cursor_watcher => match result {
             Ok(inner) => inner,
             Err(e) => Err(e.into()),
