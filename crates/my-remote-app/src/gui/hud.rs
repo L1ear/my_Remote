@@ -1388,7 +1388,10 @@ fn hud_v_divider(ui: &mut Ui) {
     );
 }
 
-/// 计算右下角纯叠加网络状态 OSD 坐标（固定右下角贴边，绝不与顶部控制条或任何浮层重叠）
+/// 右下角网络 OSD 底部留白（避开远端 Windows 48px 任务栏/系统托盘/时钟区）
+pub(crate) const NET_OVERLAY_BOTTOM_MARGIN: f32 = 56.0;
+
+/// 计算右下角纯叠加网络状态 OSD 坐标（位于远端任务栏上方、贴近右缘，绝不挡时钟/托盘或顶部控制条）
 pub(crate) fn compute_net_overlay_pos(
     screen: Rect,
     overlay_size: Vec2,
@@ -1397,16 +1400,16 @@ pub(crate) fn compute_net_overlay_pos(
     let min_x = screen.left() + 8.0;
     let max_x = (screen.right() - overlay_size.x - 10.0).max(min_x);
     let min_y = screen.top() + 8.0;
-    let max_y = (screen.bottom() - overlay_size.y - 10.0).max(min_y);
+    let max_y = (screen.bottom() - overlay_size.y - NET_OVERLAY_BOTTOM_MARGIN).max(min_y);
     Pos2::new(snap_px(max_x, ppp), snap_px(max_y, ppp))
 }
 
-/// UU 远程同款：右下角纯叠加（OSD）网络与性能监控条
+/// UU 远程同款：右下角任务栏上方超紧凑双行纯叠加（OSD）网络与性能监控角标
 ///
 /// 通过 `ctx.layer_painter` 直接绘制，不创建任何 `egui::Area` 或交互热区：
-/// - 100% 鼠标穿透（点击、拖拽、滚轮直接作用于底层远端画面，绝不拦截操作）
-/// - 轻透暗色半透明底衬 + 高对比等宽指标，叠加在深浅色远端桌面均清晰不挡眼
-/// - 鼠标经过右下角区域时平滑淡出，便于查看和点击底层任务栏/通知区
+/// - 超窄双行微缩排布（仅约 110×30px，横向占地仅为单行长条的 1/3）
+/// - 自动抬高 56px 避开远端系统任务栏、输入法与右下角托盘时钟
+/// - 100% 鼠标穿透（点击、拖拽、滚轮直接作用于底层远端画面），划过自动淡出
 fn render_always_on_net_overlay(
     ctx: &egui::Context,
     overlay_id: Id,
@@ -1419,7 +1422,7 @@ fn render_always_on_net_overlay(
     let frm_ms = info.telemetry.decode_ms;
     let loss_pct = info.telemetry.loss_rate_pct;
 
-    // 独立 OSD 高对比配色（与本地浅/深主题解耦，叠加在任意明暗远端壁纸上均清晰轻透）
+    // 独立 OSD 高对比配色（与本地浅/深主题解耦，叠加在任意明暗远端画面上均清晰轻透）
     let osd_cyan = Color32::from_rgb(103, 214, 255);
     let osd_green = Color32::from_rgb(74, 222, 128);
     let osd_amber = Color32::from_rgb(251, 191, 36);
@@ -1459,36 +1462,54 @@ fn render_always_on_net_overlay(
         osd_red
     };
 
-    let segs: [(String, Color32, bool); 6] = [
-        (link_short.to_string(), osd_link_col, false),
-        (format!("{:.1}ms", info.rtt_ms), osd_rtt_col, true),
-        (format!("{:.1}ms frm", frm_ms), osd_frm_col, true),
-        (format!("{:.1}% loss", loss_pct), osd_loss_col, true),
-        (format!("{:.0} FPS", info.fps), osd_text, true),
-        (format_compact_rate(info.mbps), osd_muted, true),
+    let rtt_txt = if info.rtt_ms < 10.0 {
+        format!("{:.1}ms", info.rtt_ms)
+    } else {
+        format!("{:.0}ms", info.rtt_ms)
+    };
+    let row1: [(String, Color32, egui::FontId); 3] = [
+        (link_short.to_string(), osd_link_col, semibold(9.5)),
+        (rtt_txt, osd_rtt_col, mono(9.5)),
+        (format!("{:.0}fps", info.fps), osd_text, mono(9.5)),
     ];
 
-    let sep_w = 11.0;
-    let pad_x = 9.0;
-    let dot_slot = 11.0;
-    let bar_h = 22.0;
-
-    let mut measured_w = pad_x * 2.0 + dot_slot;
-    let mut widths = Vec::with_capacity(segs.len());
-    for (i, (txt, col, is_mono)) in segs.iter().enumerate() {
-        let g = p.layout_no_wrap(
-            txt.clone(),
-            if *is_mono { mono(10.5) } else { semibold(10.5) },
-            *col,
-        );
-        widths.push(g.size().x);
-        measured_w += g.size().x;
-        if i > 0 {
-            measured_w += sep_w;
-        }
+    let mut row2: Vec<(String, Color32, egui::FontId)> = Vec::with_capacity(3);
+    row2.push((format!("解{:.1}ms", frm_ms), osd_frm_col, mono(9.0)));
+    if loss_pct >= 0.5 {
+        row2.push((format!("丢{:.1}%", loss_pct), osd_loss_col, mono(9.0)));
     }
+    row2.push((format_compact_rate(info.mbps), osd_muted, mono(9.0)));
 
-    let size = vec2(measured_w.ceil(), bar_h);
+    let pad_x = 7.0;
+    let pad_y = 4.0;
+    let gap_x = 6.0;
+    let dot_slot = 9.0;
+    let row_gap = 1.5;
+
+    let measure_row = |items: &[(String, Color32, egui::FontId)]| -> (Vec<f32>, f32, f32) {
+        let mut ws = Vec::with_capacity(items.len());
+        let mut total = 0.0_f32;
+        let mut max_h = 0.0_f32;
+        for (i, (txt, col, f)) in items.iter().enumerate() {
+            let g = p.layout_no_wrap(txt.clone(), f.clone(), *col);
+            ws.push(g.size().x);
+            total += g.size().x;
+            max_h = max_h.max(g.size().y);
+            if i > 0 {
+                total += gap_x;
+            }
+        }
+        (ws, total, max_h)
+    };
+
+    let (r1_ws, r1_w, r1_h) = measure_row(&row1);
+    let (r2_ws, r2_w, r2_h) = measure_row(&row2);
+
+    let content_w = (dot_slot + r1_w).max(r2_w);
+    let size = vec2(
+        (pad_x * 2.0 + content_w).ceil(),
+        (pad_y * 2.0 + r1_h + row_gap + r2_h).ceil(),
+    );
     let pos = compute_net_overlay_pos(screen, size, ppp);
     let rect = Rect::from_min_size(pos, size);
 
@@ -1497,7 +1518,7 @@ fn render_always_on_net_overlay(
         .input(|i| i.pointer.hover_pos())
         .map(|pt| rect.expand(8.0).contains(pt))
         .unwrap_or(false);
-    let target_alpha = if pointer_over { 0.22 } else { 1.0 };
+    let target_alpha = if pointer_over { 0.20 } else { 1.0 };
     let vis = ctx.animate_value_with_time(overlay_id.with("osd_alpha"), target_alpha, 0.14);
 
     let scale_c = |c: Color32, base_a: f32| -> Color32 {
@@ -1509,17 +1530,25 @@ fn render_always_on_net_overlay(
         )
     };
 
-    // 纯叠加轻透底衬（~34% 半透明无边框，像 UU / 游戏内 OSD 一样只做信息叠加不形成弹窗遮挡感）
+    // 纯叠加轻透底衬（~32% 半透明无边框微缩角标，绝不造成弹窗遮挡感）
     let scrim = Color32::from_rgba_unmultiplied(
         8,
         12,
         20,
-        (86.0 * vis).round().clamp(0.0, 255.0) as u8,
+        (82.0 * vis).round().clamp(0.0, 255.0) as u8,
     );
     p.rect_filled(rect, Rounding::same(6.0), scrim);
 
-    let cy = rect.center().y;
-    let mut x = rect.left() + pad_x;
+    let shadow_col = Color32::from_rgba_unmultiplied(
+        0,
+        0,
+        0,
+        (165.0 * vis).round().clamp(0.0, 255.0) as u8,
+    );
+
+    // 第一行（右对齐）：● LAN 1.8ms 60fps
+    let r1_cy = rect.top() + pad_y + r1_h * 0.5;
+    let mut x1 = rect.right() - pad_x - (dot_slot + r1_w);
     let dot_col = if loss_pct >= 3.0 || info.rtt_ms >= 120.0 {
         osd_red
     } else if loss_pct >= 1.0 || info.rtt_ms >= 60.0 {
@@ -1527,39 +1556,37 @@ fn render_always_on_net_overlay(
     } else {
         osd_link_col
     };
-    p.circle_filled(Pos2::new(x + 3.0, cy), 4.4, scale_c(dot_col, 42.0));
-    p.circle_filled(Pos2::new(x + 3.0, cy), 2.3, scale_c(dot_col, 232.0));
-    x += dot_slot;
+    p.circle_filled(Pos2::new(x1 + 2.5, r1_cy), 3.8, scale_c(dot_col, 42.0));
+    p.circle_filled(Pos2::new(x1 + 2.5, r1_cy), 2.1, scale_c(dot_col, 232.0));
+    x1 += dot_slot;
 
-    let sep_col = Color32::from_rgba_unmultiplied(
-        255,
-        255,
-        255,
-        (46.0 * vis).round().clamp(0.0, 255.0) as u8,
-    );
-    let shadow_col = Color32::from_rgba_unmultiplied(
-        0,
-        0,
-        0,
-        (160.0 * vis).round().clamp(0.0, 255.0) as u8,
-    );
-    for (i, ((txt, col, is_mono), gw)) in segs.into_iter().zip(widths).enumerate() {
+    for (i, ((txt, col, f), gw)) in row1.into_iter().zip(r1_ws).enumerate() {
         if i > 0 {
-            let sx = snap_px(x + sep_w * 0.5, ppp);
-            p.line_segment(
-                [Pos2::new(sx, cy - 4.5), Pos2::new(sx, cy + 4.5)],
-                Stroke::new(1.0 / ppp, sep_col),
-            );
-            x += sep_w;
+            x1 += gap_x;
         }
-        let font_id = if is_mono { mono(10.5) } else { semibold(10.5) };
         let fg = scale_c(col, 240.0);
-        let sg = p.layout_no_wrap(txt.clone(), font_id.clone(), shadow_col);
-        let g = p.layout_no_wrap(txt, font_id, fg);
-        let ty = cy - g.size().y * 0.5;
-        p.galley(Pos2::new(x + 0.5, ty + 1.0), sg, shadow_col);
-        p.galley(Pos2::new(x, ty), g, fg);
-        x += gw;
+        let sg = p.layout_no_wrap(txt.clone(), f.clone(), shadow_col);
+        let g = p.layout_no_wrap(txt, f, fg);
+        let ty = r1_cy - g.size().y * 0.5;
+        p.galley(Pos2::new(x1 + 0.5, ty + 0.8), sg, shadow_col);
+        p.galley(Pos2::new(x1, ty), g, fg);
+        x1 += gw;
+    }
+
+    // 第二行（右对齐）：解2.1ms [丢1.2%] 38.4M
+    let r2_cy = rect.top() + pad_y + r1_h + row_gap + r2_h * 0.5;
+    let mut x2 = rect.right() - pad_x - r2_w;
+    for (i, ((txt, col, f), gw)) in row2.into_iter().zip(r2_ws).enumerate() {
+        if i > 0 {
+            x2 += gap_x;
+        }
+        let fg = scale_c(col, 224.0);
+        let sg = p.layout_no_wrap(txt.clone(), f.clone(), shadow_col);
+        let g = p.layout_no_wrap(txt, f, fg);
+        let ty = r2_cy - g.size().y * 0.5;
+        p.galley(Pos2::new(x2 + 0.5, ty + 0.8), sg, shadow_col);
+        p.galley(Pos2::new(x2, ty), g, fg);
+        x2 += gw;
     }
 
     rect

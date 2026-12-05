@@ -1037,17 +1037,23 @@ fn hud_edge_snap_and_stream_health_diagnostics() {
     let (_, edge) = super::hud::snap_hud_to_edge(screen, egui::pos2(300.0, 240.0), bar_sz, 1.0);
     assert_eq!(edge, state::HudDockEdge::Floating);
 
-    // 右下角纯叠加网络 OSD 坐标固定贴近右下角，绝不与顶部悬浮窗或浮层冲突
-    let overlay_sz = egui::vec2(310.0, 22.0);
+    // 右下角纯叠加网络 OSD 坐标固定位于远端任务栏上方（预留 56px 底部净空），绝不遮挡时钟托盘或顶部控制条
+    let overlay_sz = egui::vec2(118.0, 30.0);
     let wide = egui::Rect::from_min_max(egui::pos2(0.0, 36.0), egui::pos2(1920.0, 1080.0));
     assert_eq!(
         super::hud::compute_net_overlay_pos(wide, overlay_sz, 1.0),
-        egui::pos2(1920.0 - 310.0 - 10.0, 1080.0 - 22.0 - 10.0)
+        egui::pos2(
+            1920.0 - 118.0 - 10.0,
+            1080.0 - 30.0 - super::hud::NET_OVERLAY_BOTTOM_MARGIN
+        )
     );
     let narrow = egui::Rect::from_min_max(egui::pos2(0.0, 36.0), egui::pos2(1180.0, 740.0));
     assert_eq!(
         super::hud::compute_net_overlay_pos(narrow, overlay_sz, 1.0),
-        egui::pos2(1180.0 - 310.0 - 10.0, 740.0 - 22.0 - 10.0)
+        egui::pos2(
+            1180.0 - 118.0 - 10.0,
+            740.0 - 30.0 - super::hud::NET_OVERLAY_BOTTOM_MARGIN
+        )
     );
 
     // 验证右下角网络 OSD 为纯叠加绘制，鼠标悬停其上时 100% 穿透（is_pointer_over_area / wants_pointer_input 均为 false）
@@ -1067,7 +1073,7 @@ fn hud_edge_snap_and_stream_health_diagnostics() {
         },
     );
     ui_state.hud.show_net_overlay = true;
-    let osd_probe = egui::pos2(1180.0 - 40.0, 740.0 - 18.0);
+    let osd_probe = egui::pos2(1180.0 - 40.0, 740.0 - super::hud::NET_OVERLAY_BOTTOM_MARGIN - 12.0);
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
