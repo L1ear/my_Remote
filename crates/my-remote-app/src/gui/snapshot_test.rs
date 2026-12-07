@@ -224,6 +224,7 @@ fn mock_connected_info() -> ConnectedSessionInfo {
             primary_is_hdr: false,
             last_notice: None,
         }),
+        supports_secondary_resolution: true,
         monitors: Vec::new(),
         display_streams: Default::default(),
         stream_qualities: Some(Default::default()),
@@ -852,6 +853,69 @@ fn headless_session_virtual_display_and_hdr_popover_smoke_test() {
             }
         }
     }
+
+    // 切到副屏 2 时也能直接在「分辨率与缩放」面板切换 2K/4K 分辨率与管理虚拟屏
+    let mut sec_info = mock_multi_monitor_info();
+    sec_info.desktop_size = (1920, 1080);
+    let ctx = egui::Context::default();
+    theme::configure_fonts(&ctx);
+    theme::configure_theme(&ctx);
+    let mut state = state::UiLocalState::new_session(
+        &snap.config,
+        None,
+        state::AppearanceState {
+            theme_mode: state::ThemeMode::Dark,
+            accent: theme::AccentPreset::Cyan,
+            system_dark: true,
+        },
+    );
+    state.remote_monitor_id = Some(2);
+    state.hud.expanded = true;
+    state.hud.auto_hide_fullscreen = false;
+    state.hud.show_display = true;
+    let mut run_sec = |t: f64| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| {
+                render_session_overlay(
+                    ctx,
+                    &sec_info,
+                    &mut state,
+                    &engine,
+                    false,
+                    Some((2560, 1440)),
+                    PhysicalSize::new(1280, 800),
+                );
+            },
+        )
+    };
+    let _ = run_sec(1.0);
+    let out = run_sec(2.0);
+    fn collect_sec_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(list) => {
+                for s in list {
+                    collect_sec_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut sec_texts = Vec::new();
+    for s in &out.shapes {
+        collect_sec_texts(&s.shape, &mut sec_texts);
+    }
+    assert!(sec_texts.iter().any(|t| t == "屏幕 2 分辨率"));
+    assert!(sec_texts.iter().any(|t| t == "2560×1440"));
+    assert!(sec_texts.iter().any(|t| t == "远端虚拟显示器"));
 }
 
 fn render_offscreen_session_png(

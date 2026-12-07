@@ -15,7 +15,9 @@ pub const FILE_TRANSFER_DESKTOP_PROTOCOL_VERSION: u16 = 13;
 /// v14 adds session virtual display control (exclusive virtual screen, extended virtual screens,
 /// remote driver install) and HDR status reporting.
 pub const VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION: u16 = 14;
-pub const DESKTOP_PROTOCOL_VERSION: u16 = VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION;
+/// v15 adds preferred resolution for newly added virtual extended displays and per-secondary-monitor resolution switching.
+pub const SECONDARY_DISPLAY_CONFIG_PROTOCOL_VERSION: u16 = 15;
+pub const DESKTOP_PROTOCOL_VERSION: u16 = SECONDARY_DISPLAY_CONFIG_PROTOCOL_VERSION;
 /// Two bidirectional streams are reserved for session control and clipboard traffic.
 pub const MAX_ADDITIONAL_DISPLAYS: usize = 14;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
@@ -340,6 +342,11 @@ pub enum VirtualDisplayAction {
     RemoveLastExtendedDisplay,
     /// 关闭所有会话虚拟屏并还原原始物理显示器拓扑
     DisableAll,
+    /// v15+: 动态新增一块虚拟扩展副屏并自动适配指定目标分辨率（如本机 2K/4K）
+    AddExtendedDisplayWithSize {
+        width: Option<u32>,
+        height: Option<u32>,
+    },
 }
 
 /// 系统标准光标形态（主控端直切本机 OS 原生矢量光标，高分屏锐利、零延迟）
@@ -467,6 +474,12 @@ pub enum ControlMsg {
     VirtualDisplayState(RemoteVirtualDisplayState),
     /// v14+: 主控端请求切换/新增/关闭远端虚拟显示器或安装驱动
     VirtualDisplayCommand(VirtualDisplayAction),
+    /// v15+: 主控端请求实时切换指定副屏（`display_id >= 2`，含虚拟扩展副屏与物理副屏）的分辨率
+    SetMonitorResolution {
+        display_id: u32,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// 文件剪贴板清单条目（相对路径统一使用 `/` 分隔，严禁 `..`、盘符或绝对路径）
@@ -686,6 +699,32 @@ mod display_tests {
         let cmd_dec: ControlMsg = bincode::deserialize(&cmd_bytes)?;
         match cmd_dec {
             ControlMsg::VirtualDisplayCommand(got) => assert_eq!(got, cmd),
+            other => anyhow::bail!("unexpected variant: {other:?}"),
+        }
+
+        let sized_ext = VirtualDisplayAction::AddExtendedDisplayWithSize {
+            width: Some(2560),
+            height: Some(1440),
+        };
+        let sized_bytes = bincode::serialize(&ControlMsg::VirtualDisplayCommand(sized_ext))?;
+        match bincode::deserialize::<ControlMsg>(&sized_bytes)? {
+            ControlMsg::VirtualDisplayCommand(got) => assert_eq!(got, sized_ext),
+            other => anyhow::bail!("unexpected variant: {other:?}"),
+        }
+
+        let sec_res = ControlMsg::SetMonitorResolution {
+            display_id: 2,
+            width: 2560,
+            height: 1440,
+        };
+        let sec_bytes = bincode::serialize(&sec_res)?;
+        assert_eq!(u32::from_le_bytes(sec_bytes[0..4].try_into()?), 24);
+        match bincode::deserialize::<ControlMsg>(&sec_bytes)? {
+            ControlMsg::SetMonitorResolution {
+                display_id,
+                width,
+                height,
+            } => assert_eq!((display_id, width, height), (2, 2560, 1440)),
             other => anyhow::bail!("unexpected variant: {other:?}"),
         }
         Ok(())

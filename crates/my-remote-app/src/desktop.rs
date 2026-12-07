@@ -935,7 +935,18 @@ async fn session(
                                 .send(ControlMsg::VirtualDisplayState(vdd_snap))
                                 .await;
                         }
-                        VirtualDisplayAction::AddExtendedDisplay => {
+                        VirtualDisplayAction::AddExtendedDisplay
+                        | VirtualDisplayAction::AddExtendedDisplayWithSize { .. } => {
+                            let req_size = match action {
+                                VirtualDisplayAction::AddExtendedDisplayWithSize {
+                                    width: Some(w),
+                                    height: Some(h),
+                                } if w >= 800 && h >= 600 => Some((w, h)),
+                                _ => {
+                                    let fb = current_fallback();
+                                    (fb.0 >= 1920 && fb.1 >= 1080).then_some(fb)
+                                }
+                            };
                             let vdd_ref = vdd_ctrl_for_ctrl.clone();
                             let disp_ref = display_ctrl_for_ctrl.clone();
                             let cat_ref = display_catalog_for_ctrl.clone();
@@ -944,7 +955,7 @@ async fn session(
                             let fb = current_fallback();
                             let (vdd_snap, disp_snap, mon_list) =
                                 tokio::task::spawn_blocking(move || {
-                                    let _ = vdd_ref.lock().unwrap().add_extended();
+                                    let _ = vdd_ref.lock().unwrap().add_extended(req_size);
                                     let mon_list = monitors::refresh_catalog(&cat_ref);
                                     let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
                                     let vdd_snap = vdd_ref
@@ -1024,6 +1035,52 @@ async fn session(
                                 .send(ControlMsg::VirtualDisplayState(vdd_snap))
                                 .await;
                         }
+                    }
+                }
+                ControlMsg::SetMonitorResolution {
+                    display_id,
+                    width: req_w,
+                    height: req_h,
+                } if trusted_session && display_id >= 2 => {
+                    tracing::info!(
+                        "主控端请求切换副屏 {} 分辨率 -> {}×{}",
+                        display_id,
+                        req_w,
+                        req_h
+                    );
+                    let cat_ref = display_catalog_for_ctrl.clone();
+                    let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                    let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
+                    let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                    let (mon_list_res, vdd_snap) = tokio::task::spawn_blocking(move || {
+                        let res =
+                            monitors::set_monitor_resolution(&cat_ref, display_id, req_w, req_h);
+                        let notice = match &res {
+                            Ok(list) => list
+                                .iter()
+                                .find(|m| m.id == display_id)
+                                .map(|m| format!("屏幕 {display_id} 已切换为 {}×{}", m.width, m.height)),
+                            Err(e) => Some(format!("切换屏幕 {display_id} 分辨率失败: {e:#}")),
+                        };
+                        let vdd_snap = {
+                            let mut guard = vdd_ref.lock().unwrap();
+                            if notice.is_some() {
+                                guard.set_notice(notice);
+                            }
+                            guard.snapshot(auto_flag, hdr_ref.load(Ordering::Relaxed))
+                        };
+                        (res, vdd_snap)
+                    })
+                    .await?;
+                    if let Ok(mon_list) = mon_list_res {
+                        let _ = ctrl_out_for_reader
+                            .send(ControlMsg::MonitorList(mon_list))
+                            .await;
+                    }
+                    if client_supports_v14 {
+                        let _ = ctrl_out_for_reader
+                            .send(ControlMsg::VirtualDisplayState(vdd_snap))
+                            .await;
                     }
                 }
                 _ => {}

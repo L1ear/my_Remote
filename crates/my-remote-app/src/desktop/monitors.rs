@@ -128,6 +128,39 @@ pub(super) fn refresh_catalog(catalog: &DisplayCatalog) -> Vec<RemoteMonitor> {
     list
 }
 
+/// 实时切换指定副屏 (`display_id >= 2`，含虚拟扩展副屏与物理副屏) 的分辨率并返回最新副屏列表
+pub(super) fn set_monitor_resolution(
+    catalog: &DisplayCatalog,
+    display_id: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<RemoteMonitor>> {
+    let source = catalog
+        .read()
+        .unwrap()
+        .iter()
+        .find(|(m, _)| m.id == display_id)
+        .map(|(_, s)| *s)
+        .context("目标副屏不在当前显示器列表中")?;
+    match source {
+        #[cfg(windows)]
+        DisplaySource::Windows(dev_name) => {
+            my_remote_media::display_control::set_device_resolution_by_name(
+                &dev_name, width, height,
+            )?;
+            std::thread::sleep(Duration::from_millis(120));
+            Ok(refresh_catalog(catalog))
+        }
+        #[cfg(not(windows))]
+        _ => {
+            let _ = (width, height);
+            anyhow::bail!("当前远端平台暂不支持动态切换副屏分辨率")
+        }
+        #[cfg(all(windows, test))]
+        DisplaySource::Synthetic => Ok(refresh_catalog(catalog)),
+    }
+}
+
 pub(super) type InputArea = Arc<Mutex<Option<DisplayInputArea>>>;
 pub(super) type DisplayInputs = Arc<Mutex<HashMap<u32, InputArea>>>;
 

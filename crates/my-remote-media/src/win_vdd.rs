@@ -735,7 +735,7 @@ mod imp {
             Ok(())
         }
 
-        pub fn add_extended(&mut self) -> Result<()> {
+        pub fn add_extended(&mut self, preferred_size: Option<(u32, u32)>) -> Result<()> {
             if !query_driver_status().is_ready() {
                 let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
                 self.last_notice = Some(msg.to_string());
@@ -751,17 +751,34 @@ mod imp {
 
             let before_desktops = count_active_unique_desktops();
             let before_targets = list_available_parsec_targets();
+            let before_secondary: HashSet<[u16; 32]> = crate::dxgi::additional_displays()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(dev, _, _)| dev)
+                .collect();
             let guard = VirtualDisplayGuard::plug_in()?;
 
             let deadline = Instant::now() + Duration::from_millis(2800);
             let mut nudged_extend = false;
+            let mut new_secondary_dev: Option<[u16; 32]> = None;
             while Instant::now() < deadline {
+                if let Ok(cur_list) = crate::dxgi::additional_displays() {
+                    if let Some((dev, _, _)) =
+                        cur_list.into_iter().find(|(d, _, _)| !before_secondary.contains(d))
+                    {
+                        new_secondary_dev = Some(dev);
+                        break;
+                    }
+                }
                 let cur_desktops = count_active_unique_desktops();
-                if cur_desktops > before_desktops {
+                if cur_desktops > before_desktops && new_secondary_dev.is_some() {
                     break;
                 }
                 // 若 Windows 默认把新虚拟屏设成“复制”或“未激活”，主动切到扩展模式
-                if !nudged_extend && deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(2100) {
+                if !nudged_extend
+                    && deadline.saturating_duration_since(Instant::now())
+                        < Duration::from_millis(2100)
+                {
                     let cur_targets = list_available_parsec_targets();
                     if cur_targets.len() > before_targets.len() || !cur_targets.is_empty() {
                         ensure_extend_topology();
@@ -772,12 +789,36 @@ mod imp {
             }
             std::thread::sleep(Duration::from_millis(120));
 
+            // 若指定了目标分辨率（如主控端本机 2K/4K），自动将新挂载的 Parsec 虚拟副屏从出厂 1080p 升至匹配分辨率
+            let mut applied_res: Option<(u32, u32)> = None;
+            if let (Some(dev), Some((tw, th))) = (new_secondary_dev, preferred_size) {
+                if tw >= 800 && th >= 600 {
+                    match crate::display_control::set_device_resolution_by_name(&dev, tw, th) {
+                        Ok(mode) => {
+                            applied_res = Some((mode.width, mode.height));
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "自动设置新虚拟副屏目标分辨率 {tw}×{th} 失败（保留默认模式）: {e:#}"
+                            );
+                        }
+                    }
+                }
+            }
+
             self.guards.push(guard);
             let total = self.guards.len();
+            let res_note = applied_res
+                .map(|(w, h)| format!("（{w}×{h}）"))
+                .unwrap_or_default();
             self.last_notice = Some(format!(
-                "已新增虚拟扩展副屏（当前已挂载 {total} 块虚拟屏，可在顶部标签切换或右键独立开窗）"
+                "已新增虚拟扩展副屏{res_note}（当前共 {total} 块虚拟屏，顶部标签可切换或在副屏调整分辨率）"
             ));
-            tracing::info!("已新增 Parsec 虚拟扩展副屏 (total_guards={total})");
+            tracing::info!(
+                "已新增 Parsec 虚拟扩展副屏 (total_guards={total}, applied={:?})",
+                applied_res
+            );
             Ok(())
         }
 
@@ -922,7 +963,7 @@ mod imp {
             bail!("当前远端平台不支持虚拟显示器")
         }
 
-        pub fn add_extended(&mut self) -> Result<()> {
+        pub fn add_extended(&mut self, _preferred_size: Option<(u32, u32)>) -> Result<()> {
             bail!("当前远端平台不支持虚拟显示器")
         }
 

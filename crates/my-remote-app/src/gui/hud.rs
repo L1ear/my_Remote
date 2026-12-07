@@ -2369,8 +2369,68 @@ fn render_display_popover(
                             }
                         }
                     });
-                    if show_remote_settings {
+                    if show_remote_settings
+                        || (!info.assisted
+                            && ui_state.remote_monitor_id.is_some()
+                            && info.supports_secondary_resolution)
+                    {
                         widgets::divider(ui, 1.0);
+                    }
+                }
+
+                if let Some(sec_id) = ui_state.remote_monitor_id {
+                    if !info.assisted && info.supports_secondary_resolution {
+                        let (cur_w, cur_h) = info.desktop_size;
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some((mw, mh)) = local_monitor_px {
+                                    let label = format!("适配本机 {mw}×{mh}");
+                                    let already = cur_w == mw && cur_h == mh;
+                                    if compact_pill_btn(ui, &label, already, ACCENT_TEXT())
+                                        .clicked()
+                                        && !already
+                                    {
+                                        engine.send(
+                                            EngineCommand::SetSecondaryDisplayResolution {
+                                                display_id: sec_id,
+                                                width: mw,
+                                                height: mh,
+                                            },
+                                        );
+                                    }
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    widgets::text(
+                                        ui,
+                                        &format!("屏幕 {sec_id} 分辨率"),
+                                        semibold(12.0),
+                                        TEXT_2(),
+                                    );
+                                });
+                            });
+                        });
+
+                        const SEC_PRESETS: &[(u32, u32, &str)] = &[
+                            (3840, 2160, "3840×2160"),
+                            (2560, 1600, "2560×1600"),
+                            (2560, 1440, "2560×1440"),
+                            (1920, 1200, "1920×1200"),
+                            (1920, 1080, "1920×1080"),
+                            (1600, 900, "1600×900"),
+                        ];
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                            for &(pw, ph, lbl) in SEC_PRESETS {
+                                let active = cur_w == pw && cur_h == ph;
+                                if compact_pill_btn(ui, lbl, active, CYAN()).clicked() && !active {
+                                    engine.send(EngineCommand::SetSecondaryDisplayResolution {
+                                        display_id: sec_id,
+                                        width: pw,
+                                        height: ph,
+                                    });
+                                }
+                            }
+                        });
                     }
                 }
 
@@ -2542,7 +2602,7 @@ fn render_display_popover(
                         });
                 }
 
-                if show_remote_settings {
+                if !info.assisted {
                     if let Some(vdd) = info.virtual_display_state.as_ref().filter(|v| v.supported) {
                         widgets::divider(ui, 1.0);
                         let (vdd_badge, vdd_col) = if vdd.driver_installing {
@@ -2664,12 +2724,15 @@ fn render_display_popover(
                                     );
                                     if r_add.clicked() {
                                         engine.send(EngineCommand::VirtualDisplayCommand(
-                                            VirtualDisplayAction::AddExtendedDisplay,
+                                            VirtualDisplayAction::AddExtendedDisplayWithSize {
+                                                width: local_monitor_px.map(|(w, _)| w),
+                                                height: local_monitor_px.map(|(_, h)| h),
+                                            },
                                         ));
                                     }
                                     widgets::tip(
                                         r_add,
-                                        "保留主屏不变，动态新增一块虚拟扩展副屏（顶部多屏标签可切换或右键独立开窗）",
+                                        "保留主屏不变，动态新增一块虚拟扩展副屏并自动适配本机分辨率（顶部多屏标签可切换或右键独立开窗）",
                                         None,
                                     );
                                 });

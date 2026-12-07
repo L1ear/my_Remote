@@ -666,6 +666,199 @@ impl PlatformDisplayBackend {
 }
 
 #[cfg(windows)]
+fn device_name_to_wide_z(device_name: &[u16; 32]) -> Vec<u16> {
+    let len = device_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(device_name.len());
+    let mut out = device_name[..len].to_vec();
+    out.push(0);
+    out
+}
+
+/// 查询指定 Windows GDI 显示器（如 `\\.\DISPLAY2`）所有可用分辨率模式（支持副屏与虚拟扩展屏）
+#[cfg(windows)]
+pub fn query_device_modes_by_name(device_name: &[u16; 32]) -> Vec<DisplayModeInfo> {
+    use std::collections::BTreeMap;
+    use windows::Win32::Graphics::Gdi::*;
+
+    let wide = device_name_to_wide_z(device_name);
+    let dev = windows::core::PCWSTR(wide.as_ptr());
+    unsafe {
+        let mut cur_dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let has_cur = EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &mut cur_dm).as_bool();
+        let cur_orient = if has_cur {
+            cur_dm.Anonymous1.Anonymous2.dmDisplayOrientation.0
+        } else {
+            0
+        };
+
+        let mut by_res: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut idx = 0u32;
+        loop {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsW(dev, ENUM_DISPLAY_SETTINGS_MODE(idx), &mut dm).as_bool() {
+                break;
+            }
+            idx += 1;
+            if dm.dmBitsPerPel < 24
+                || dm.dmPelsWidth < 800
+                || dm.dmPelsHeight < 600
+                || dm.dmPelsWidth > 7680
+                || dm.dmPelsHeight > 4320
+            {
+                continue;
+            }
+            if has_cur && dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 != cur_orient {
+                continue;
+            }
+            let hz = dm.dmDisplayFrequency.max(30);
+            let entry = by_res.entry((dm.dmPelsWidth, dm.dmPelsHeight)).or_insert(0);
+            if hz > *entry {
+                *entry = hz;
+            }
+        }
+        if has_cur && cur_dm.dmPelsWidth > 0 && cur_dm.dmPelsHeight > 0 {
+            let hz = cur_dm.dmDisplayFrequency.max(30);
+            by_res
+                .entry((cur_dm.dmPelsWidth, cur_dm.dmPelsHeight))
+                .and_modify(|h| *h = (*h).max(hz))
+                .or_insert(hz);
+        }
+
+        let mut modes: Vec<DisplayModeInfo> = by_res
+            .into_iter()
+            .map(|((width, height), refresh_hz)| DisplayModeInfo {
+                width,
+                height,
+                refresh_hz,
+            })
+            .collect();
+        modes.sort_by(|a, b| {
+            let area_a = u64::from(a.width) * u64::from(a.height);
+            let area_b = u64::from(b.width) * u64::from(b.height);
+            area_b.cmp(&area_a).then_with(|| b.width.cmp(&a.width))
+        });
+        modes
+    }
+}
+
+/// 实时切换指定 Windows GDI 显示器（如虚拟扩展副屏 `\\.\DISPLAY2`）的分辨率（不写永久注册表）
+#[cfg(windows)]
+pub fn set_device_resolution_by_name(
+    device_name: &[u16; 32],
+    target_w: u32,
+    target_h: u32,
+) -> anyhow::Result<DisplayModeInfo> {
+    use windows::Win32::Graphics::Gdi::*;
+
+    let modes = query_device_modes_by_name(device_name);
+    let (chosen, _) = pick_best_mode(&modes, target_w, target_h)
+        .ok_or_else(|| anyhow::anyhow!("未找到目标显示器可用的分辨率模式"))?;
+
+    let wide = device_name_to_wide_z(device_name);
+    let dev = windows::core::PCWSTR(wide.as_ptr());
+    unsafe {
+        let mut cur_dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        anyhow::ensure!(
+            EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &mut cur_dm).as_bool(),
+            "无法读取目标显示器当前模式"
+        );
+        if cur_dm.dmPelsWidth == chosen.width && cur_dm.dmPelsHeight == chosen.height {
+            return Ok(DisplayModeInfo {
+                width: chosen.width,
+                height: chosen.height,
+                refresh_hz: cur_dm.dmDisplayFrequency.max(chosen.refresh_hz),
+            });
+        }
+        let cur_orient = cur_dm.Anonymous1.Anonymous2.dmDisplayOrientation.0;
+
+        let mut best: Option<DEVMODEW> = None;
+        let mut idx = 0u32;
+        loop {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsW(dev, ENUM_DISPLAY_SETTINGS_MODE(idx), &mut dm).as_bool() {
+                break;
+            }
+            idx += 1;
+            if dm.dmBitsPerPel < 24
+                || dm.dmPelsWidth != chosen.width
+                || dm.dmPelsHeight != chosen.height
+                || dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 != cur_orient
+            {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(prev) => {
+                    let d_new = dm.dmDisplayFrequency.abs_diff(chosen.refresh_hz);
+                    let d_prev = prev.dmDisplayFrequency.abs_diff(chosen.refresh_hz);
+                    d_new < d_prev
+                        || (d_new == d_prev && dm.dmDisplayFrequency > prev.dmDisplayFrequency)
+                }
+            };
+            if better {
+                best = Some(dm);
+            }
+        }
+
+        let mut target = best.unwrap_or(cur_dm);
+        target.dmPelsWidth = chosen.width;
+        target.dmPelsHeight = chosen.height;
+        target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        if best.is_some() && target.dmDisplayFrequency > 0 {
+            target.dmFields |= DM_DISPLAYFREQUENCY;
+        }
+
+        // 先用 CDS_UPDATEREGISTRY=0 动态应用到指定副屏
+        let mut res = ChangeDisplaySettingsExW(dev, Some(&target), None, CDS_TYPE(0), None);
+        if res != DISP_CHANGE_SUCCESSFUL && (target.dmFields.0 & DM_DISPLAYFREQUENCY.0) != 0 {
+            target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+            res = ChangeDisplaySettingsExW(dev, Some(&target), None, CDS_TYPE(0), None);
+        }
+        if res != DISP_CHANGE_SUCCESSFUL {
+            let clean_dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                dmPelsWidth: chosen.width,
+                dmPelsHeight: chosen.height,
+                dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
+                ..Default::default()
+            };
+            res = ChangeDisplaySettingsExW(dev, Some(&clean_dm), None, CDS_TYPE(0), None);
+        }
+        anyhow::ensure!(
+            res == DISP_CHANGE_SUCCESSFUL,
+            "切换副屏分辨率失败 (ChangeDisplaySettingsExW={})",
+            res.0
+        );
+        let applied_hz = target.dmDisplayFrequency.max(chosen.refresh_hz);
+        tracing::info!(
+            "已实时切换 Windows 副屏分辨率 -> {}×{} @ {}Hz",
+            chosen.width,
+            chosen.height,
+            applied_hz
+        );
+        Ok(DisplayModeInfo {
+            width: chosen.width,
+            height: chosen.height,
+            refresh_hz: applied_hz,
+        })
+    }
+}
+
+#[cfg(windows)]
 fn find_primary_device_name() -> Option<Vec<u16>> {
     use windows::Win32::Graphics::Gdi::*;
     unsafe {

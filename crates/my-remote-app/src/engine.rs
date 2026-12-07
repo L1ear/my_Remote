@@ -221,6 +221,8 @@ pub struct ConnectedSessionInfo {
     pub privacy_state: Option<RemotePrivacyState>,
     /// 远端会话虚拟显示器与 HDR 状态（由 v14+ 被控端控制流实时推送）
     pub virtual_display_state: Option<RemoteVirtualDisplayState>,
+    /// 被控端是否协商了 v15+ 副屏分辨率与带目标尺寸虚拟副屏控制
+    pub supports_secondary_resolution: bool,
     pub monitors: Vec<RemoteMonitor>,
     pub display_streams: HashMap<u32, RemoteDisplayStream>,
     /// Present when the peer negotiated per-display stream quality controls.
@@ -351,6 +353,12 @@ pub enum EngineCommand {
     RestoreRemoteDisplay,
     /// 控制远端 Windows 虚拟显示器（独占虚拟主屏 / 新增扩展虚拟副屏 / 关闭恢复 / 远程安装驱动）
     VirtualDisplayCommand(VirtualDisplayAction),
+    /// 实时切换指定远端副屏 (`display_id >= 2`，含虚拟扩展副屏与物理副屏) 的分辨率
+    SetSecondaryDisplayResolution {
+        display_id: u32,
+        width: u32,
+        height: u32,
+    },
     /// 发送 Windows 原生 Ctrl+Alt+Del 安全注意序列 (SAS，用于锁屏/登录页解锁)
     SendSecureAttentionSequence,
     /// 实时切换本次远控会话的隐私屏保遮挡或断开自动锁屏开关
@@ -1775,6 +1783,8 @@ async fn run_viewer_session_task(
             display_state: None,
             privacy_state: None,
             virtual_display_state: None,
+            supports_secondary_resolution: !assisted
+                && hello.protocol_version >= SECONDARY_DISPLAY_CONFIG_PROTOCOL_VERSION,
             monitors: Vec::new(),
             display_streams: HashMap::new(),
             stream_qualities: (hello.protocol_version >= STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION)
@@ -2901,9 +2911,40 @@ async fn engine_loop(
                     }
                     EngineCommand::VirtualDisplayCommand(action) => {
                         if let Some(sess) = &rt.active_session {
+                            let supports_v15 = matches!(
+                                &rt.state.lock().unwrap().session_status,
+                                SessionStatus::Connected(info) if info.supports_secondary_resolution
+                            );
+                            let wire_action = match action {
+                                VirtualDisplayAction::AddExtendedDisplayWithSize { .. }
+                                    if !supports_v15 =>
+                                {
+                                    VirtualDisplayAction::AddExtendedDisplay
+                                }
+                                other => other,
+                            };
                             let _ = sess
                                 .ctrl_tx
-                                .try_send(ControlMsg::VirtualDisplayCommand(action));
+                                .try_send(ControlMsg::VirtualDisplayCommand(wire_action));
+                        }
+                    }
+                    EngineCommand::SetSecondaryDisplayResolution {
+                        display_id,
+                        width,
+                        height,
+                    } => {
+                        if let Some(sess) = &rt.active_session {
+                            let supports_v15 = matches!(
+                                &rt.state.lock().unwrap().session_status,
+                                SessionStatus::Connected(info) if info.supports_secondary_resolution
+                            );
+                            if supports_v15 && display_id >= 2 {
+                                let _ = sess.ctrl_tx.try_send(ControlMsg::SetMonitorResolution {
+                                    display_id,
+                                    width,
+                                    height,
+                                });
+                            }
                         }
                     }
                     EngineCommand::SendSecureAttentionSequence => {
@@ -3392,7 +3433,7 @@ mod tests {
             display_height: 0,
             active_color_mode: ColorMode::BuildToLossless444,
         };
-        for version in [10, 11, 12, 13, 14] {
+        for version in [10, 11, 12, 13, 14, 15] {
             welcome.reason = Some(format!(
                 "桌面协议版本不匹配 (主控端=v{DESKTOP_PROTOCOL_VERSION}, 被控端=v{version}，请同步升级两端程序)"
             ));
@@ -3439,6 +3480,7 @@ mod tests {
             display_state: None,
             privacy_state: None,
             virtual_display_state: None,
+            supports_secondary_resolution: true,
             monitors: Vec::new(),
             display_streams: HashMap::new(),
             stream_qualities: None,
