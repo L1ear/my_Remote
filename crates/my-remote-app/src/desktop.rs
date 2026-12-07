@@ -462,6 +462,11 @@ async fn session(
     let auto_vdd_for_video = auto_vdd_active.clone();
     let auto_vdd_for_ctrl = auto_vdd_active.clone();
     let auto_vdd_for_watcher = auto_vdd_active.clone();
+    let primary_capture_warning: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(capture.capture_health_warning()));
+    let primary_capture_warning_for_video = primary_capture_warning.clone();
+    let primary_capture_warning_for_ctrl = primary_capture_warning.clone();
+    let primary_capture_warning_for_watcher = primary_capture_warning.clone();
     let vdd_ctrl = Arc::new(std::sync::Mutex::new(VirtualDisplaySessionController::new()));
     let vdd_ctrl_for_ctrl = vdd_ctrl.clone();
     let vdd_ctrl_for_watcher = vdd_ctrl.clone();
@@ -602,9 +607,13 @@ async fn session(
             let _ = ctrl_out_tx.try_send(ControlMsg::PrivacyState(initial_priv));
         }
         if client_supports_v14 {
-            let initial_vdd = vdd_ctrl.lock().unwrap().snapshot(
-                auto_vdd_active.load(Ordering::Relaxed),
-                primary_is_hdr.load(Ordering::Relaxed),
+            let initial_warn = primary_capture_warning.lock().unwrap().clone();
+            let initial_vdd = enrich_vdd_snapshot(
+                vdd_ctrl.lock().unwrap().snapshot(
+                    auto_vdd_active.load(Ordering::Relaxed),
+                    primary_is_hdr.load(Ordering::Relaxed),
+                ),
+                initial_warn,
             );
             let _ = ctrl_out_tx.try_send(ControlMsg::VirtualDisplayState(initial_vdd));
         }
@@ -828,9 +837,13 @@ async fn session(
                     return Ok(());
                 }
                 ControlMsg::QueryVirtualDisplayState if client_supports_v14 => {
-                    let snap = vdd_ctrl_for_ctrl.lock().unwrap().snapshot(
-                        auto_vdd_for_ctrl.load(Ordering::Relaxed),
-                        primary_is_hdr_for_ctrl.load(Ordering::Relaxed),
+                    let cur_warn = primary_capture_warning_for_ctrl.lock().unwrap().clone();
+                    let snap = enrich_vdd_snapshot(
+                        vdd_ctrl_for_ctrl.lock().unwrap().snapshot(
+                            auto_vdd_for_ctrl.load(Ordering::Relaxed),
+                            primary_is_hdr_for_ctrl.load(Ordering::Relaxed),
+                        ),
+                        cur_warn,
                     );
                     let _ = ctrl_out_for_reader
                         .send(ControlMsg::VirtualDisplayState(snap))
@@ -840,20 +853,22 @@ async fn session(
                     tracing::info!("主控端请求虚拟显示器操作: {:?}", action);
                     match action {
                         VirtualDisplayAction::InstallDriver => {
-                            let already_busy = {
+                            let (already_busy, is_repair, was_exclusive) = {
                                 let mut guard = vdd_ctrl_for_ctrl.lock().unwrap();
                                 let cur = guard.snapshot(
                                     auto_vdd_for_ctrl.load(Ordering::Relaxed),
                                     primary_is_hdr_for_ctrl.load(Ordering::Relaxed),
                                 );
                                 if cur.driver_installing {
-                                    true
+                                    (true, cur.driver_ready, guard.is_exclusive())
                                 } else {
-                                    guard.set_installing(
-                                        true,
-                                        Some("正在远端下载验签并安装虚拟显示器驱动...".to_string()),
-                                    );
-                                    false
+                                    let msg = if cur.driver_ready {
+                                        "正在写入 2K/4K 预置、绑定物理显卡并完整重载虚拟屏驱动..."
+                                    } else {
+                                        "正在远端下载验签并安装虚拟显示器驱动..."
+                                    };
+                                    guard.set_installing(true, Some(msg.to_string()));
+                                    (false, cur.driver_ready, guard.is_exclusive())
                                 }
                             };
                             if !already_busy {
@@ -866,33 +881,124 @@ async fn session(
                                     .await;
 
                                 let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                                let disp_ref = display_ctrl_for_ctrl.clone();
+                                let cat_ref = display_catalog_for_ctrl.clone();
+                                let priv_ref = privacy_ctrl_for_ctrl.clone();
                                 let tx_ref = ctrl_out_for_reader.clone();
                                 let auto_ref = auto_vdd_for_ctrl.clone();
                                 let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                                let warn_ref = primary_capture_warning_for_ctrl.clone();
+                                let size_ref = active_size_for_ctrl.clone();
+                                let idr_ref = force_idr_ctrl.clone();
+                                let epoch_ref = display_epoch_for_ctrl.clone();
                                 tokio::spawn(async move {
                                     let res = crate::vdd_installer::install_driver().await;
-                                    let done_snap = {
-                                        let mut guard = vdd_ref.lock().unwrap();
-                                        match res {
-                                            Ok(minor) => guard.set_installing(
-                                                false,
-                                                Some(format!(
-                                                    "虚拟显示器驱动已就绪 (v0.{minor})，现在可直接启用虚拟屏"
-                                                )),
-                                            ),
-                                            Err(e) => guard.set_installing(
-                                                false,
-                                                Some(format!("安装虚拟显示器驱动失败: {e:#}")),
-                                            ),
+                                    match res {
+                                        Ok(minor) => {
+                                            let packed = size_ref.load(Ordering::Relaxed);
+                                            let fb = (
+                                                (packed >> 32) as u32,
+                                                (packed & 0xFFFF_FFFF) as u32,
+                                            );
+                                            let vdd_post = vdd_ref.clone();
+                                            let disp_post = disp_ref.clone();
+                                            let auto_post = auto_ref.clone();
+                                            let (disp_snap, mon_list) =
+                                                tokio::task::spawn_blocking(move || {
+                                                    {
+                                                        let mut guard = vdd_post.lock().unwrap();
+                                                        guard.prune_stale_guards();
+                                                        if was_exclusive {
+                                                            let _ = guard.enable_exclusive(
+                                                                auto_post.load(Ordering::Relaxed),
+                                                                None,
+                                                            );
+                                                        }
+                                                    }
+                                                    // 等待无头自动兜底或新挂载的虚拟屏在 PnP 重载后完成输出枚举，确保最新 2K/4K 模式表立即可见
+                                                    #[cfg(windows)]
+                                                    {
+                                                        let deadline = Instant::now()
+                                                            + Duration::from_millis(2400);
+                                                        while Instant::now() < deadline
+                                                            && !my_remote_media::dxgi::has_attached_primary_output()
+                                                        {
+                                                            std::thread::sleep(Duration::from_millis(
+                                                                120,
+                                                            ));
+                                                        }
+                                                    }
+                                                    std::thread::sleep(Duration::from_millis(220));
+                                                    priv_ref.lock().unwrap().refresh_curtain_now();
+                                                    let mon_list = monitors::refresh_catalog(&cat_ref);
+                                                    let disp_snap =
+                                                        disp_post.lock().unwrap().snapshot(fb);
+                                                    (disp_snap, mon_list)
+                                                })
+                                                .await
+                                                .unwrap_or_else(|_| {
+                                                    (
+                                                        disp_ref.lock().unwrap().snapshot(fb),
+                                                        Vec::new(),
+                                                    )
+                                                });
+                                            idr_ref.store(true, Ordering::Relaxed);
+                                            epoch_ref.fetch_add(1, Ordering::Relaxed);
+                                            let cur_warn = warn_ref.lock().unwrap().clone();
+                                            let done_snap = {
+                                                let mut guard = vdd_ref.lock().unwrap();
+                                                let msg = if is_repair {
+                                                    format!(
+                                                        "虚拟屏驱动已重载完成 (v0.{minor})，2K/4K 预置与物理显卡绑定已生效"
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "虚拟显示器驱动已就绪 (v0.{minor})，现在可直接启用虚拟屏"
+                                                    )
+                                                };
+                                                guard.set_installing(false, Some(msg));
+                                                enrich_vdd_snapshot(
+                                                    guard.snapshot(
+                                                        auto_ref.load(Ordering::Relaxed),
+                                                        hdr_ref.load(Ordering::Relaxed),
+                                                    ),
+                                                    cur_warn,
+                                                )
+                                            };
+                                            if !mon_list.is_empty() {
+                                                let _ = tx_ref
+                                                    .send(ControlMsg::MonitorList(mon_list))
+                                                    .await;
+                                            }
+                                            let _ = tx_ref
+                                                .send(ControlMsg::DisplayState(disp_snap))
+                                                .await;
+                                            let _ = tx_ref
+                                                .send(ControlMsg::VirtualDisplayState(done_snap))
+                                                .await;
                                         }
-                                        guard.snapshot(
-                                            auto_ref.load(Ordering::Relaxed),
-                                            hdr_ref.load(Ordering::Relaxed),
-                                        )
-                                    };
-                                    let _ = tx_ref
-                                        .send(ControlMsg::VirtualDisplayState(done_snap))
-                                        .await;
+                                        Err(e) => {
+                                            let done_snap = {
+                                                let mut guard = vdd_ref.lock().unwrap();
+                                                let prefix = if is_repair {
+                                                    "修复/重载虚拟显示器驱动失败"
+                                                } else {
+                                                    "安装虚拟显示器驱动失败"
+                                                };
+                                                guard.set_installing(
+                                                    false,
+                                                    Some(format!("{prefix}: {e:#}")),
+                                                );
+                                                guard.snapshot(
+                                                    auto_ref.load(Ordering::Relaxed),
+                                                    hdr_ref.load(Ordering::Relaxed),
+                                                )
+                                            };
+                                            let _ = tx_ref
+                                                .send(ControlMsg::VirtualDisplayState(done_snap))
+                                                .await;
+                                        }
+                                    }
                                 });
                             }
                         }
@@ -937,10 +1043,12 @@ async fn session(
                                 })
                             {
                                 vdd_snap.last_notice = Some(
-                                    "当前虚拟屏仅暴露单一分辨率，建议在远端开启 Windows 系统服务或以管理员权限重装虚拟屏驱动以解锁 2K/4K 与 GPU 硬件加速"
+                                    "当前虚拟屏仅暴露单一分辨率，请点击「修复/重载驱动」写入 2K/4K 预置并绑定物理显卡"
                                         .to_string(),
                                 );
                             }
+                            let cur_warn = primary_capture_warning_for_ctrl.lock().unwrap().clone();
+                            let vdd_snap = enrich_vdd_snapshot(vdd_snap, cur_warn);
                             force_idr_ctrl.store(true, Ordering::Relaxed);
                             display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
                             let _ = ctrl_out_for_reader
@@ -1124,6 +1232,7 @@ async fn session(
             .privacy_curtain_active;
         let mut last_hdr_flag = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
         let mut last_auto_vdd_flag = auto_vdd_for_watcher.load(Ordering::Relaxed);
+        let mut last_capture_warn = primary_capture_warning_for_watcher.lock().unwrap().clone();
         let mut tick_count = 0u32;
         while !stop_for_cursor.load(Ordering::Relaxed) && !ctrl_out_tx.is_closed() {
             if local_abort_for_watcher.load(Ordering::Relaxed) {
@@ -1176,13 +1285,21 @@ async fn session(
             if client_supports_v14 && tick_count % 15 == 0 {
                 let cur_hdr = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
                 let cur_auto_vdd = auto_vdd_for_watcher.load(Ordering::Relaxed);
-                if cur_hdr != last_hdr_flag || cur_auto_vdd != last_auto_vdd_flag {
+                let cur_warn = primary_capture_warning_for_watcher.lock().unwrap().clone();
+                if cur_hdr != last_hdr_flag
+                    || cur_auto_vdd != last_auto_vdd_flag
+                    || cur_warn != last_capture_warn
+                {
                     last_hdr_flag = cur_hdr;
                     last_auto_vdd_flag = cur_auto_vdd;
-                    let vdd_snap = vdd_ctrl_for_watcher
-                        .lock()
-                        .unwrap()
-                        .snapshot(cur_auto_vdd, cur_hdr);
+                    last_capture_warn = cur_warn.clone();
+                    let vdd_snap = enrich_vdd_snapshot(
+                        vdd_ctrl_for_watcher
+                            .lock()
+                            .unwrap()
+                            .snapshot(cur_auto_vdd, cur_hdr),
+                        cur_warn,
+                    );
                     let _ = ctrl_out_tx.blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
                 }
             }
@@ -1340,6 +1457,7 @@ async fn session(
                 display_epoch: display_epoch_for_video,
                 primary_is_hdr: primary_is_hdr_for_video,
                 auto_vdd_active: auto_vdd_for_video,
+                capture_warning: primary_capture_warning_for_video,
             }).await
         } => result,
         _ = conn.closed() => Ok(()),
@@ -1555,6 +1673,34 @@ struct VideoSettings {
     baked_cursors: BakedCursorMap,
 }
 
+fn enrich_vdd_snapshot(
+    mut snap: RemoteVirtualDisplayState,
+    capture_warn: Option<String>,
+) -> RemoteVirtualDisplayState {
+    if snap.driver_installing {
+        return snap;
+    }
+    if let Some(warn) = capture_warn {
+        snap.last_notice = Some(warn);
+        return snap;
+    }
+    if snap.driver_ready && snap.mode != VirtualDisplayMode::Off {
+        let cfg = my_remote_media::win_vdd::inspect_parsec_vdd_config(None);
+        if !cfg.is_fully_configured()
+            && snap
+                .last_notice
+                .as_deref()
+                .is_none_or(|n| !n.contains("修复/重载驱动"))
+        {
+            snap.last_notice = Some(
+                "提示：虚拟屏尚未完成 2K/4K 预置与物理显卡绑定，请点击「修复/重载驱动」解锁高分辨率与流畅帧率"
+                    .to_string(),
+            );
+        }
+    }
+    snap
+}
+
 enum VideoOutput {
     Primary {
         force_idr: Arc<AtomicBool>,
@@ -1562,6 +1708,7 @@ enum VideoOutput {
         display_epoch: Arc<AtomicU64>,
         primary_is_hdr: Arc<AtomicBool>,
         auto_vdd_active: Arc<AtomicBool>,
+        capture_warning: Arc<std::sync::Mutex<Option<String>>>,
     },
     Secondary {
         display_id: u32,
@@ -1727,6 +1874,7 @@ async fn video(
             };
 
         let mut last_area = None;
+        let mut last_capture_warning = capture.capture_health_warning();
         while !tx.is_closed() {
             let cur_mode = u8_to_color_mode(mode_atomic.load(Ordering::Relaxed));
             if cur_mode != last_mode {
@@ -1781,11 +1929,19 @@ async fn video(
             if let VideoOutput::Primary {
                 primary_is_hdr,
                 auto_vdd_active,
+                capture_warning,
                 ..
             } = &output
             {
                 primary_is_hdr.store(capture.is_hdr_active(), Ordering::Relaxed);
                 auto_vdd_active.store(capture.is_auto_virtual_display_active(), Ordering::Relaxed);
+                let cur_warn = capture.capture_health_warning();
+                if cur_warn != last_capture_warning {
+                    last_capture_warning = cur_warn.clone();
+                    if let Ok(mut guard) = capture_warning.lock() {
+                        *guard = cur_warn;
+                    }
+                }
             }
             if let VideoOutput::Secondary { area, .. } = &output {
                 let current_area = capture.input_area();

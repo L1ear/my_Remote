@@ -40,6 +40,25 @@ impl VirtualDisplayDriverStatus {
     }
 }
 
+/// Parsec VDD 注册表配置版本号（递增以触发旧版未完整重载设备的远端主机自动执行一次真实的 Disable/Enable 重载）
+pub const LUCIDESK_VDD_CONFIG_REV: u32 = 2;
+
+/// 只读诊断：检查当前主机 Parsec VDD 的 2K/4K 预置表与物理 GPU 绑定状态（无需管理员权限即可读取）
+#[derive(Debug, Clone, Default)]
+pub struct ParsecVddConfigStatus {
+    pub presets_ok: bool,
+    pub gpu_binding_ok: bool,
+    pub config_rev_ok: bool,
+    pub preferred_gpu_vendor: Option<u32>,
+    pub preferred_gpu_name: Option<String>,
+}
+
+impl ParsecVddConfigStatus {
+    pub fn is_fully_configured(&self) -> bool {
+        self.presets_ok && self.gpu_binding_ok && self.config_rev_ok
+    }
+}
+
 /// 按 `parsec-vdd.h` 约定编码 `VDD_IOCTL_REMOVE` 的 16-bit 大端索引负载
 #[inline]
 pub fn encode_remove_index_be(display_index: u32) -> [u8; 2] {
@@ -106,8 +125,9 @@ pub fn is_virtual_display_descriptor(text: &str) -> bool {
 mod imp {
     use super::{
         build_parsec_vdd_preset_modes, encode_remove_index_be, is_virtual_display_descriptor,
-        VirtualDisplayDriverStatus, MAX_SESSION_VIRTUAL_DISPLAYS, VDD_IOCTL_ADD, VDD_IOCTL_REMOVE,
-        VDD_IOCTL_UPDATE, VDD_IOCTL_VERSION,
+        ParsecVddConfigStatus, VirtualDisplayDriverStatus, LUCIDESK_VDD_CONFIG_REV,
+        MAX_SESSION_VIRTUAL_DISPLAYS, VDD_IOCTL_ADD, VDD_IOCTL_REMOVE, VDD_IOCTL_UPDATE,
+        VDD_IOCTL_VERSION,
     };
     use anyhow::{bail, Context, Result};
     use my_remote_proto::{RemoteVirtualDisplayState, VirtualDisplayMode};
@@ -123,10 +143,9 @@ mod imp {
         SetupDiCallClassInstaller, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo,
         SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
         SetupDiGetDeviceRegistryPropertyW, SetupDiSetClassInstallParamsW, DICS_DISABLE,
-        DICS_ENABLE, DICS_FLAG_GLOBAL, DICS_PROPCHANGE, DIF_PROPERTYCHANGE,
-        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SPDRP_HARDWAREID, SP_CLASSINSTALL_HEADER,
-        SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
-        SP_PROPCHANGE_PARAMS,
+        DICS_ENABLE, DICS_FLAG_GLOBAL, DIF_PROPERTYCHANGE, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+        SPDRP_HARDWAREID, SP_CLASSINSTALL_HEADER, SP_DEVICE_INTERFACE_DATA,
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SP_PROPCHANGE_PARAMS,
     };
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
@@ -354,12 +373,12 @@ mod imp {
         Ok(())
     }
 
-    /// 检测本机首选物理硬件 GPU 的 PCI Vendor ID（忽略 Microsoft Basic Render Driver / WARP 软件适配器）：
+    /// 检测本机首选物理硬件 GPU 的 PCI Vendor ID 与名称（忽略 Microsoft Basic Render Driver / WARP 软件适配器）：
     /// 优先显存最大的独立/核显硬件适配器，用于将 ParsecVDA v0.45 显式绑定到真实 GPU，防止无头主机回退至软渲染 (9 FPS + 锁定 1080p)。
-    pub fn detect_preferred_hardware_gpu_vendor_id() -> Option<u32> {
+    pub fn detect_preferred_hardware_gpu_info() -> Option<(u32, String)> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-            let mut best: Option<(u32, u64, u8)> = None;
+            let mut best: Option<(u32, String, u64, u8)> = None;
             for idx in 0.. {
                 let adapter = match factory.EnumAdapters1(idx) {
                     Ok(a) => a,
@@ -375,6 +394,7 @@ mod imp {
                 {
                     continue;
                 }
+                let name = utf16_z_to_string(&desc.Description);
                 let vram = desc.DedicatedVideoMemory as u64;
                 let vendor_rank: u8 = match desc.VendorId {
                     0x10DE => 3, // NVIDIA
@@ -382,17 +402,134 @@ mod imp {
                     0x8086 => 1, // Intel
                     _ => 0,
                 };
-                let better = match best {
+                let better = match &best {
                     None => true,
-                    Some((_, best_vram, best_rank)) => {
-                        vram > best_vram || (vram == best_vram && vendor_rank > best_rank)
+                    Some((_, _, best_vram, best_rank)) => {
+                        vram > *best_vram || (vram == *best_vram && vendor_rank > *best_rank)
                     }
                 };
                 if better {
-                    best = Some((desc.VendorId, vram, vendor_rank));
+                    best = Some((desc.VendorId, name, vram, vendor_rank));
                 }
             }
-            best.map(|(vid, _, _)| vid)
+            best.map(|(vid, name, _, _)| (vid, name))
+        }
+    }
+
+    pub fn detect_preferred_hardware_gpu_vendor_id() -> Option<u32> {
+        detect_preferred_hardware_gpu_info().map(|(vid, _)| vid)
+    }
+
+    /// 只读检查 `HKLM\SOFTWARE\Parsec\vdd` 与 `ParsecVDA\Parameters` 是否已就绪（非管理员进程亦可调用）
+    pub fn inspect_parsec_vdd_config(preferred: Option<(u32, u32)>) -> ParsecVddConfigStatus {
+        let presets = build_parsec_vdd_preset_modes(preferred);
+        let gpu_info = detect_preferred_hardware_gpu_info();
+        let preferred_vendor = gpu_info.as_ref().map(|(v, _)| *v);
+        let preferred_gpu_name = gpu_info.map(|(_, n)| n);
+
+        let mut presets_ok = true;
+        let mut existing_modes: Vec<(u32, u32)> = Vec::with_capacity(5);
+        for slot in 0..5 {
+            let sub_w = to_wide_z(&format!(r"SOFTWARE\Parsec\vdd\{slot}"));
+            let mut hkey = HKEY::default();
+            let opened = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(sub_w.as_ptr()),
+                    Some(0),
+                    KEY_READ,
+                    &mut hkey,
+                )
+            };
+            if opened.is_err() {
+                presets_ok = false;
+                break;
+            }
+            let w = read_reg_dword(hkey, "width");
+            let h = read_reg_dword(hkey, "height");
+            let hz = read_reg_dword(hkey, "hz");
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            match (w, h, hz) {
+                (Some(w), Some(h), Some(hz)) if w >= 800 && h >= 600 && hz >= 60 => {
+                    existing_modes.push((w, h));
+                }
+                _ => {
+                    presets_ok = false;
+                    break;
+                }
+            }
+        }
+        if presets_ok {
+            presets_ok = presets
+                .iter()
+                .all(|&(w, h, _)| existing_modes.contains(&(w, h)));
+        }
+
+        let config_rev_ok = {
+            let root_w = to_wide_z(r"SOFTWARE\Parsec\vdd");
+            let mut hkey = HKEY::default();
+            let opened = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(root_w.as_ptr()),
+                    Some(0),
+                    KEY_READ,
+                    &mut hkey,
+                )
+            };
+            if opened.is_ok() {
+                let rev = read_reg_dword(hkey, "LucideskConfigRev").unwrap_or(0);
+                unsafe {
+                    let _ = RegCloseKey(hkey);
+                }
+                rev >= LUCIDESK_VDD_CONFIG_REV
+            } else {
+                false
+            }
+        };
+
+        let params_w = to_wide_z(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ParsecVDA\Parameters",
+        );
+        let mut gpu_binding_ok = true;
+        {
+            let mut hkey = HKEY::default();
+            let opened = unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(params_w.as_ptr()),
+                    Some(0),
+                    KEY_READ,
+                    &mut hkey,
+                )
+            };
+            if opened.is_ok() {
+                let disable_change = read_reg_dword(hkey, "DisablePreferredRenderAdapterChange");
+                let cur_vendor = read_reg_dword(hkey, "PreferredRenderAdapterVendorId");
+                unsafe {
+                    let _ = RegCloseKey(hkey);
+                }
+                if disable_change != Some(0) {
+                    gpu_binding_ok = false;
+                }
+                if let Some(vid) = preferred_vendor {
+                    if cur_vendor != Some(vid) {
+                        gpu_binding_ok = false;
+                    }
+                }
+            } else {
+                gpu_binding_ok = false;
+            }
+        }
+
+        ParsecVddConfigStatus {
+            presets_ok,
+            gpu_binding_ok,
+            config_rev_ok,
+            preferred_gpu_vendor: preferred_vendor,
+            preferred_gpu_name,
         }
     }
 
@@ -496,7 +633,10 @@ mod imp {
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 let hwid = String::from_utf16_lossy(&wide).to_ascii_lowercase();
-                if !(hwid.contains("root\\parsec\\vda") || hwid.contains("parsec\\vda")) {
+                if !(hwid.contains("root\\parsec\\vda")
+                    || hwid.contains("parsec\\vda")
+                    || hwid.contains("parsec"))
+                {
                     continue;
                 }
 
@@ -520,12 +660,16 @@ mod imp {
                     Ok(())
                 };
 
-                if apply_state(DICS_PROPCHANGE).is_ok() {
-                    restarted = true;
-                    break;
-                }
+                // UMDF 2 驱动 (WUDFHost.exe / ParsecVDA) 必须完整执行 Disable -> Enable 才会真正卸载 mm.dll 并重新读取
+                // HKLM\SOFTWARE\Parsec\vdd 与 PreferredRenderAdapterVendorId（单纯 DICS_PROPCHANGE 不会重启 UMDF 宿主）！
                 if apply_state(DICS_DISABLE).is_ok() {
-                    std::thread::sleep(Duration::from_millis(260));
+                    std::thread::sleep(Duration::from_millis(500));
+                    if apply_state(DICS_ENABLE).is_ok() {
+                        restarted = true;
+                        break;
+                    }
+                    // 即使启用初次返回异常，再次重试一次确保绝不残留禁用态
+                    std::thread::sleep(Duration::from_millis(300));
                     if apply_state(DICS_ENABLE).is_ok() {
                         restarted = true;
                         break;
@@ -536,12 +680,12 @@ mod imp {
             let _ = SetupDiDestroyDeviceInfoList(dev_info);
             anyhow::ensure!(restarted, "未找到或未能重启 ParsecVDA 设备节点");
 
-            let deadline = Instant::now() + Duration::from_millis(2500);
+            let deadline = Instant::now() + Duration::from_millis(4000);
             while Instant::now() < deadline {
                 if query_driver_status().is_ready() {
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(120));
             }
             Ok(())
         }
@@ -550,95 +694,29 @@ mod imp {
     /// 预写入 Parsec VDD v0.45 注册表高分预置表 (`HKLM\SOFTWARE\Parsec\vdd\{0..4}`) 与物理 GPU 绑定参数
     /// (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ParsecVDA\Parameters`)：
     /// - 解决 ParsecVDA 默认未配置注册表或无头主机误绑 Microsoft Basic Render Driver 时仅暴露 1080p 与 9 FPS 软渲染问题；
-    /// - 若配置已完整就绪，直接零开销跳过；若发生变更且 `allow_restart == true`，自动静默重载 ParsecVDA 设备节点使其免重启生效。
+    /// - 若配置已完整就绪且未要求强制重载，直接零开销跳过；否则写入注册表并执行完整 `Disable -> Enable` 重载使其免重启生效。
     pub fn configure_parsec_vdd_driver(
         preferred: Option<(u32, u32)>,
         allow_restart: bool,
     ) -> Result<bool> {
+        configure_parsec_vdd_driver_force(preferred, allow_restart, false)
+    }
+
+    pub fn configure_parsec_vdd_driver_force(
+        preferred: Option<(u32, u32)>,
+        allow_restart: bool,
+        force_restart: bool,
+    ) -> Result<bool> {
         let presets = build_parsec_vdd_preset_modes(preferred);
-        let preferred_vendor = detect_preferred_hardware_gpu_vendor_id();
+        let status = inspect_parsec_vdd_config(preferred);
+        let preferred_vendor = status.preferred_gpu_vendor;
 
-        // 1. 快速只读检查：若所有期望分辨率槽位和 GPU 绑定参数都已就绪，无需写注册表也无需重载驱动
-        let mut presets_match = true;
-        let mut existing_modes: Vec<(u32, u32)> = Vec::with_capacity(5);
-        for slot in 0..5 {
-            let sub_w = to_wide_z(&format!(r"SOFTWARE\Parsec\vdd\{slot}"));
-            let mut hkey = HKEY::default();
-            let opened = unsafe {
-                RegOpenKeyExW(
-                    HKEY_LOCAL_MACHINE,
-                    PCWSTR(sub_w.as_ptr()),
-                    Some(0),
-                    KEY_READ,
-                    &mut hkey,
-                )
-            };
-            if opened.is_err() {
-                presets_match = false;
-                break;
-            }
-            let w = read_reg_dword(hkey, "width");
-            let h = read_reg_dword(hkey, "height");
-            let hz = read_reg_dword(hkey, "hz");
-            unsafe {
-                let _ = RegCloseKey(hkey);
-            }
-            match (w, h, hz) {
-                (Some(w), Some(h), Some(hz)) if w >= 800 && h >= 600 && hz >= 60 => {
-                    existing_modes.push((w, h));
-                }
-                _ => {
-                    presets_match = false;
-                    break;
-                }
-            }
-        }
-        if presets_match {
-            presets_match = presets
-                .iter()
-                .all(|&(w, h, _)| existing_modes.contains(&(w, h)));
-        }
-
-        let params_path =
-            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ParsecVDA\Parameters";
-        let params_w = to_wide_z(params_path);
-        let mut gpu_params_match = true;
-        {
-            let mut hkey = HKEY::default();
-            let opened = unsafe {
-                RegOpenKeyExW(
-                    HKEY_LOCAL_MACHINE,
-                    PCWSTR(params_w.as_ptr()),
-                    Some(0),
-                    KEY_READ,
-                    &mut hkey,
-                )
-            };
-            if opened.is_ok() {
-                let disable_change = read_reg_dword(hkey, "DisablePreferredRenderAdapterChange");
-                let cur_vendor = read_reg_dword(hkey, "PreferredRenderAdapterVendorId");
-                unsafe {
-                    let _ = RegCloseKey(hkey);
-                }
-                if disable_change != Some(0) {
-                    gpu_params_match = false;
-                }
-                if let Some(vid) = preferred_vendor {
-                    if cur_vendor != Some(vid) {
-                        gpu_params_match = false;
-                    }
-                }
-            } else {
-                gpu_params_match = false;
-            }
-        }
-
-        if presets_match && gpu_params_match {
+        if status.is_fully_configured() && !force_restart {
             return Ok(false);
         }
 
         // 2. 写入 5 组高分预置分辨率到 HKLM\SOFTWARE\Parsec\vdd\{0..4}
-        if !presets_match {
+        if !status.presets_ok {
             for (slot, &(w, h, hz)) in presets.iter().enumerate() {
                 let sub_w = to_wide_z(&format!(r"SOFTWARE\Parsec\vdd\{slot}"));
                 let mut hkey = HKEY::default();
@@ -672,7 +750,10 @@ mod imp {
         }
 
         // 3. 绑定物理硬件 GPU，避免无头主机 ParsecVDA 回退到 Microsoft Basic Render Driver
-        if !gpu_params_match {
+        let params_w = to_wide_z(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ParsecVDA\Parameters",
+        );
+        if !status.gpu_binding_ok {
             let mut hkey = HKEY::default();
             let err = unsafe {
                 RegCreateKeyExW(
@@ -703,21 +784,54 @@ mod imp {
         }
 
         tracing::info!(
-            "已更新 Parsec VDD 高分预置表与硬件 GPU 绑定 (vendor={:?}, presets={:?})",
+            "已更新 Parsec VDD 高分预置表与硬件 GPU 绑定 (gpu={:?}, vendor={:?}, presets={:?})",
+            status.preferred_gpu_name,
             preferred_vendor.map(|v| format!("0x{v:04X}")),
             presets
         );
 
-        // 4. 在没有活跃 Parsec 虚拟屏时静默重载设备节点，使新分辨率表与物理 GPU 绑定免重启立即生效
+        // 4. 完整执行 Disable -> Enable 重载 ParsecVDA，使其真正卸载并重新加载高分预置与硬件 GPU 绑定
+        let mut restarted = false;
         if allow_restart {
-            if let Err(e) = restart_parsec_vda_device() {
-                tracing::debug!("重载 ParsecVDA 设备节点未完成（后续重新挂载时生效）: {e:#}");
-            } else {
-                tracing::info!("已静默重载 ParsecVDA 虚拟显示适配器，高分预置与硬件 GPU 绑定已立即生效");
-                return Ok(true);
+            match restart_parsec_vda_device() {
+                Ok(()) => {
+                    tracing::info!("已通过 Disable/Enable 完整重载 ParsecVDA 虚拟显示适配器，高分预置与物理 GPU 绑定已立即生效");
+                    restarted = true;
+                }
+                Err(e) => {
+                    tracing::warn!("重载 ParsecVDA 设备节点未完成（请以管理员/系统服务运行或重启电脑后生效）: {e:#}");
+                    if force_restart {
+                        return Err(e);
+                    }
+                }
             }
         }
-        Ok(false)
+
+        // 仅在真实完成重载（或原驱动尚未运行）后写入 LucideskConfigRev，确保后续不会跳过重载
+        if restarted || !query_driver_status().is_ready() {
+            let root_w = to_wide_z(r"SOFTWARE\Parsec\vdd");
+            let mut hkey = HKEY::default();
+            let err = unsafe {
+                RegCreateKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(root_w.as_ptr()),
+                    Some(0),
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_WRITE | KEY_READ,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            };
+            if err.is_ok() {
+                let _ = write_reg_dword(hkey, "LucideskConfigRev", LUCIDESK_VDD_CONFIG_REV);
+                unsafe {
+                    let _ = RegCloseKey(hkey);
+                }
+            }
+        }
+        Ok(restarted)
     }
 
     /// RAII 虚拟显示器守卫：挂载一块 Parsec 虚拟屏并持续心跳保活，Drop 时自动安全拔除
@@ -725,6 +839,7 @@ mod imp {
         handle_raw: isize,
         display_index: u32,
         stop: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
         heartbeat: Option<JoinHandle<()>>,
     }
 
@@ -748,17 +863,28 @@ mod imp {
 
             let handle_raw = handle.0 as isize;
             let stop = Arc::new(AtomicBool::new(false));
+            let alive = Arc::new(AtomicBool::new(true));
             let stop_bg = stop.clone();
+            let alive_bg = alive.clone();
             let heartbeat = std::thread::Builder::new()
                 .name("lucidesk-vdd-keepalive".to_string())
                 .spawn(move || {
                     let h = HANDLE(handle_raw as *mut c_void);
+                    let mut consecutive_fails = 0u32;
                     while !stop_bg.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(80));
+                        std::thread::sleep(Duration::from_millis(100));
                         if stop_bg.load(Ordering::Relaxed) {
                             break;
                         }
-                        let _ = vdd_io_control(h, VDD_IOCTL_UPDATE, &[]);
+                        if vdd_io_control(h, VDD_IOCTL_UPDATE, &[]).is_some() {
+                            consecutive_fails = 0;
+                        } else {
+                            consecutive_fails = consecutive_fails.saturating_add(1);
+                            if consecutive_fails >= 3 {
+                                alive_bg.store(false, Ordering::Relaxed);
+                                break;
+                            }
+                        }
                     }
                 })
                 .ok();
@@ -772,12 +898,17 @@ mod imp {
                 handle_raw,
                 display_index,
                 stop,
+                alive,
                 heartbeat,
             })
         }
 
         pub fn display_index(&self) -> u32 {
             self.display_index
+        }
+
+        pub fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::Relaxed)
         }
     }
 
@@ -1076,6 +1207,18 @@ mod imp {
             self.last_notice = notice;
         }
 
+        pub fn is_exclusive(&self) -> bool {
+            self.exclusive_mode
+        }
+
+        /// 清理因驱动重载/热插拔而失效的旧虚拟显示器句柄守卫
+        pub fn prune_stale_guards(&mut self) {
+            self.guards.retain(|g| g.is_alive());
+            if self.guards.is_empty() {
+                self.exclusive_mode = false;
+            }
+        }
+
         pub fn snapshot(
             &self,
             auto_fallback_active: bool,
@@ -1123,6 +1266,7 @@ mod imp {
             auto_fallback_active: bool,
             preferred_size: Option<(u32, u32)>,
         ) -> Result<()> {
+            self.prune_stale_guards();
             if !query_driver_status().is_ready() {
                 let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
                 self.last_notice = Some(msg.to_string());
@@ -1133,15 +1277,22 @@ mod imp {
                 return Ok(());
             }
 
-            let non_parsec_active = count_active_non_parsec_paths();
-            if auto_fallback_active && non_parsec_active == 0 && self.guards.is_empty() {
-                self.last_notice = Some("当前已处于无头虚拟屏兜底模式（无活动物理屏）".to_string());
-                return Ok(());
+            let can_restart = self.guards.is_empty() && list_available_parsec_targets().is_empty();
+            let config_write_err = configure_parsec_vdd_driver(preferred_size, can_restart).err();
+            if let Some(ref e) = config_write_err {
+                tracing::warn!("预配置 Parsec VDD 注册表/重载未成功: {e:#}");
             }
 
-            let can_restart = self.guards.is_empty() && list_available_parsec_targets().is_empty();
-            if let Err(e) = configure_parsec_vdd_driver(preferred_size, can_restart) {
-                tracing::debug!("预配置 Parsec VDD 注册表未写入（可能非管理员进程）: {e:#}");
+            let non_parsec_active = count_active_non_parsec_paths();
+            if auto_fallback_active && non_parsec_active == 0 && self.guards.is_empty() {
+                let cfg_diag = inspect_parsec_vdd_config(preferred_size);
+                self.last_notice = Some(if !cfg_diag.is_fully_configured() {
+                    "当前处于无头虚拟屏兜底模式，且虚拟屏尚未写入 2K/4K 与物理显卡绑定，请点击「修复/重载驱动」"
+                        .to_string()
+                } else {
+                    "当前已处于无头虚拟屏兜底模式（无活动物理屏）".to_string()
+                });
+                return Ok(());
             }
 
             // 快照当前活动物理屏拓扑，供关闭虚拟屏或断开连接时精确还原
@@ -1233,6 +1384,7 @@ mod imp {
         }
 
         pub fn add_extended(&mut self, preferred_size: Option<(u32, u32)>) -> Result<()> {
+            self.prune_stale_guards();
             if !query_driver_status().is_ready() {
                 let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
                 self.last_notice = Some(msg.to_string());
@@ -1411,7 +1563,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{VirtualDisplayDriverStatus, MAX_SESSION_VIRTUAL_DISPLAYS};
+    use super::{ParsecVddConfigStatus, VirtualDisplayDriverStatus, MAX_SESSION_VIRTUAL_DISPLAYS};
     use anyhow::{bail, Result};
     use my_remote_proto::{RemoteVirtualDisplayState, VirtualDisplayMode};
 
@@ -1419,8 +1571,16 @@ mod imp {
         VirtualDisplayDriverStatus::Unsupported
     }
 
+    pub fn detect_preferred_hardware_gpu_info() -> Option<(u32, String)> {
+        None
+    }
+
     pub fn detect_preferred_hardware_gpu_vendor_id() -> Option<u32> {
         None
+    }
+
+    pub fn inspect_parsec_vdd_config(_preferred: Option<(u32, u32)>) -> ParsecVddConfigStatus {
+        ParsecVddConfigStatus::default()
     }
 
     pub fn is_virtual_display_device_name(_device_name: &[u16; 32]) -> bool {
@@ -1430,6 +1590,14 @@ mod imp {
     pub fn configure_parsec_vdd_driver(
         _preferred: Option<(u32, u32)>,
         _allow_restart: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    pub fn configure_parsec_vdd_driver_force(
+        _preferred: Option<(u32, u32)>,
+        _allow_restart: bool,
+        _force_restart: bool,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -1444,6 +1612,10 @@ mod imp {
         pub fn display_index(&self) -> u32 {
             0
         }
+
+        pub fn is_alive(&self) -> bool {
+            false
+        }
     }
 
     pub struct VirtualDisplaySessionController;
@@ -1456,6 +1628,12 @@ mod imp {
         pub fn set_installing(&mut self, _installing: bool, _notice: Option<String>) {}
 
         pub fn set_notice(&mut self, _notice: Option<String>) {}
+
+        pub fn is_exclusive(&self) -> bool {
+            false
+        }
+
+        pub fn prune_stale_guards(&mut self) {}
 
         pub fn snapshot(
             &self,
@@ -1499,9 +1677,10 @@ mod imp {
 }
 
 pub use imp::{
-    configure_parsec_vdd_driver, detect_preferred_hardware_gpu_vendor_id,
-    is_virtual_display_device_name, query_driver_status, VirtualDisplayGuard,
-    VirtualDisplaySessionController,
+    configure_parsec_vdd_driver, configure_parsec_vdd_driver_force,
+    detect_preferred_hardware_gpu_info, detect_preferred_hardware_gpu_vendor_id,
+    inspect_parsec_vdd_config, is_virtual_display_device_name, query_driver_status,
+    VirtualDisplayGuard, VirtualDisplaySessionController,
 };
 
 #[cfg(test)]
@@ -1575,5 +1754,28 @@ mod tests {
             assert_eq!(auto_hdr.mode, VirtualDisplayMode::AutoFallback);
             assert_eq!(auto_hdr.virtual_count, 1);
         }
+    }
+
+    #[test]
+    fn parsec_vdd_config_status_requires_presets_gpu_and_rev() {
+        let mut st = ParsecVddConfigStatus {
+            presets_ok: true,
+            gpu_binding_ok: true,
+            config_rev_ok: true,
+            preferred_gpu_vendor: Some(0x10DE),
+            preferred_gpu_name: Some("NVIDIA GeForce RTX".to_string()),
+        };
+        assert!(st.is_fully_configured());
+
+        st.config_rev_ok = false;
+        assert!(!st.is_fully_configured());
+
+        st.config_rev_ok = true;
+        st.gpu_binding_ok = false;
+        assert!(!st.is_fully_configured());
+
+        st.gpu_binding_ok = true;
+        st.presets_ok = false;
+        assert!(!st.is_fully_configured());
     }
 }

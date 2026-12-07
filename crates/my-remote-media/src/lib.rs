@@ -76,6 +76,11 @@ pub trait ScreenCapturer: Send {
     fn baked_cursor_state(&self) -> Option<((i32, i32, i32, i32), bool)> {
         None
     }
+
+    /// 若当前采集正处于降级状态（如运行在软渲染器 WARP 或 GDI 兜底模式），返回面向用户的诊断提示；正常 60fps 硬件采集返回 `None`。
+    fn capture_health_warning(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 跨平台合成 2K 代码编辑器测试源（用于无显示器 CI 与 P2P 4:4:4 链路压测）

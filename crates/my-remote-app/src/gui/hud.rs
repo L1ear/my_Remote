@@ -2755,18 +2755,55 @@ fn render_display_popover(
                                         ));
                                     }
                                 }
+
+                                if vdd.can_install_driver {
+                                    ui.add_enabled_ui(!vdd.driver_installing, |ui| {
+                                        let label = if vdd.driver_installing {
+                                            "重载驱动中..."
+                                        } else {
+                                            "修复/重载驱动"
+                                        };
+                                        let r_fix = compact_pill_btn(
+                                            ui,
+                                            label,
+                                            vdd.driver_installing,
+                                            ACCENT_TEXT(),
+                                        );
+                                        if r_fix.clicked() {
+                                            engine.send(EngineCommand::VirtualDisplayCommand(
+                                                VirtualDisplayAction::InstallDriver,
+                                            ));
+                                        }
+                                        widgets::tip(
+                                            r_fix,
+                                            "向远端写入 2K/4K 预置分辨率、绑定物理独立显卡并完整重载 ParsecVDA 驱动（免重启解决卡顿与 1080p 限制）",
+                                            None,
+                                        );
+                                    });
+                                }
                             });
                         }
 
                         if let Some(notice) = &vdd.last_notice {
+                            let is_warn = notice.starts_with('⚠');
+                            let border_col = if is_warn {
+                                alpha(AMBER(), 110)
+                            } else {
+                                alpha(CYAN(), 75)
+                            };
                             Frame::none()
                                 .fill(INSET())
-                                .stroke(Stroke::new(1.0_f32, alpha(CYAN(), 75)))
+                                .stroke(Stroke::new(1.0_f32, border_col))
                                 .rounding(Rounding::same(8.0))
                                 .inner_margin(Margin::symmetric(9.0, 6.0))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    widgets::para(ui, notice, font(11.0), TEXT_2());
+                                    widgets::para(
+                                        ui,
+                                        notice,
+                                        font(11.0),
+                                        if is_warn { AMBER() } else { TEXT_2() },
+                                    );
                                 });
                         }
                     }
