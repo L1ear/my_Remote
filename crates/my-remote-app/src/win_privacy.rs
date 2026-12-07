@@ -310,9 +310,14 @@ impl SessionPrivacyController {
             match imp::CurtainRuntime::start(self.local_abort_flag.clone()) {
                 Ok((rt, mon_count)) => {
                     self.privacy_curtain_enabled = true;
-                    self.last_notice = Some(format!(
-                        "已在 {mon_count} 块物理屏幕开启隐私遮挡（现场按 Ctrl+Alt+End 可立即结束并锁屏）"
-                    ));
+                    self.last_notice = Some(if mon_count > 0 {
+                        format!(
+                            "已在 {mon_count} 块物理屏幕开启隐私遮挡（现场按 Ctrl+Alt+End 可立即结束并锁屏）"
+                        )
+                    } else {
+                        "当前仅使用虚拟显示器（无活动物理屏），本地键鼠防误触保护已生效（现场按 Ctrl+Alt+End 可立即结束并锁屏）"
+                            .to_string()
+                    });
                     self.curtain_runtime = Some(rt);
                 }
                 Err(e) => {
@@ -396,6 +401,15 @@ impl SessionPrivacyController {
     pub fn arm_immediate_lock_on_exit(&mut self) {
         if self.supports_auto_lock {
             self.force_lock_now = true;
+        }
+    }
+
+    /// 显示器拓扑发生主动切换（如启用/关闭独占虚拟屏、新增/移除虚拟副屏）后立即同步遮罩窗口，
+    /// 确保虚拟屏瞬间免于 `WDA_EXCLUDEFROMCAPTURE` 遮罩开销，且物理屏恢复时立即无缝复盖。
+    pub fn refresh_curtain_now(&self) {
+        #[cfg(windows)]
+        if let Some(rt) = &self.curtain_runtime {
+            rt.refresh_now();
         }
     }
 
@@ -520,7 +534,8 @@ mod imp {
         EnumDisplayMonitors, FillRect, GetMonitorInfoW, RoundRect, SelectObject, SetBkMode,
         SetTextColor, UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
         DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, HDC,
-        HGDIOBJ, HMONITOR, MONITORINFO, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+        HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+        TRANSPARENT,
     };
     use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -549,9 +564,11 @@ mod imp {
     };
 
     const CURTAIN_CLASS_NAME: PCWSTR = w!("Lucidesk_PrivacyCurtain_v1");
+    const LISTENER_CLASS_NAME: PCWSTR = w!("Lucidesk_PrivacyDisplayListener_v1");
     const DESKTOP_INTERACTIVE_ACCESS: u32 = 0x01FF;
     const TIMER_ID_WATCHDOG: usize = 1;
     const WM_PREPARE_LOCK: u32 = WM_USER + 42;
+    const WM_REFRESH_CURTAIN: u32 = WM_USER + 43;
     const WTS_SESSIONSTATE_LOCK_VAL: i32 = 0x0000_0000;
 
     #[repr(C)]
@@ -735,41 +752,55 @@ mod imp {
         }
     }
 
+    struct MonitorEnumAcc {
+        physical_rects: Vec<RECT>,
+        total_monitors: usize,
+    }
+
     unsafe extern "system" fn enum_monitors_proc(
         hmon: HMONITOR,
         _hdc: HDC,
         _clip: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let out = &mut *(data.0 as *mut Vec<RECT>);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            let r = mi.rcMonitor;
+        let acc = &mut *(data.0 as *mut MonitorEnumAcc);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()).as_bool() {
+            let r = mi.monitorInfo.rcMonitor;
             if r.right > r.left && r.bottom > r.top {
-                out.push(r);
+                acc.total_monitors += 1;
+                // 虚拟显示器（如 ParsecVDA / GameViewer / OrayIddDriver）无真实物理屏幕面板，
+                // 跳过其 WDA_EXCLUDEFROMCAPTURE 顶层遮罩窗，彻底消除 DWM 双通道合成导致 9 FPS 卡顿与软光标双指针！
+                if my_remote_media::win_vdd::is_virtual_display_device_name(&mi.szDevice) {
+                    return BOOL(1);
+                }
+                acc.physical_rects.push(r);
             }
         }
         BOOL(1)
     }
 
     fn enumerate_monitor_rects() -> Vec<RECT> {
-        let mut rects: Vec<RECT> = Vec::with_capacity(4);
+        let mut acc = MonitorEnumAcc {
+            physical_rects: Vec::with_capacity(4),
+            total_monitors: 0,
+        };
         unsafe {
             let _ = EnumDisplayMonitors(
                 None,
                 None,
                 Some(enum_monitors_proc),
-                LPARAM((&mut rects as *mut Vec<RECT>) as isize),
+                LPARAM((&mut acc as *mut MonitorEnumAcc) as isize),
             );
-            if rects.is_empty() {
+            // 仅在 EnumDisplayMonitors 完全未返回任何显示器时兜底虚拟桌面坐标；
+            // 若检测到活动显示器且全部为虚拟显示器（如「仅用虚拟屏」模式），返回空列表，不创建任何遮罩窗。
+            if acc.total_monitors == 0 && acc.physical_rects.is_empty() {
                 let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
                 let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
                 let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800);
                 let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600);
-                rects.push(RECT {
+                acc.physical_rects.push(RECT {
                     left: x,
                     top: y,
                     right: x + w,
@@ -777,7 +808,7 @@ mod imp {
                 });
             }
         }
-        rects
+        acc.physical_rects
     }
 
     unsafe fn paint_curtain_card(hdc: HDC, rc: RECT) {
@@ -976,6 +1007,18 @@ mod imp {
         }
     }
 
+    unsafe extern "system" fn listener_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
+            let _ = PostThreadMessageW(GetCurrentThreadId(), WM_REFRESH_CURTAIN, WPARAM(0), LPARAM(0));
+        }
+        DefWindowProcW(hwnd, msg, w_param, l_param)
+    }
+
     fn ensure_curtain_class_registered(hinst: HINSTANCE) {
         static REGISTER_ONCE: Once = Once::new();
         REGISTER_ONCE.call_once(|| unsafe {
@@ -986,7 +1029,33 @@ mod imp {
                 ..Default::default()
             };
             let _ = RegisterClassW(&wc);
+            let lwc = WNDCLASSW {
+                lpfnWndProc: Some(listener_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: LISTENER_CLASS_NAME,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&lwc);
         });
+    }
+
+    unsafe fn build_display_listener_window(hinst: HINSTANCE) -> Option<HWND> {
+        // 不可见、非分层、非置顶的轻量顶层消息窗口，零 DWM 合成开销，用于在纯虚拟屏模式下毫秒级响应 WM_DISPLAYCHANGE
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            LISTENER_CLASS_NAME,
+            w!("Lucidesk Privacy Display Listener"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+        .ok()
     }
 
     unsafe fn build_curtain_windows(hinst: HINSTANCE, rects: &[RECT]) -> Result<Vec<HWND>> {
@@ -1091,11 +1160,15 @@ mod imp {
                     let hmod = GetModuleHandleW(None).ok();
                     let hinst = hmod.map(|m| HINSTANCE(m.0)).unwrap_or_default();
                     ensure_curtain_class_registered(hinst);
+                    let listener_hwnd = build_display_listener_window(hinst);
 
                     let mut cur_rects = enumerate_monitor_rects();
                     let mut hwnds = match build_curtain_windows(hinst, &cur_rects) {
                         Ok(list) => list,
                         Err(e) => {
+                            if let Some(lh) = listener_hwnd {
+                                let _ = DestroyWindow(lh);
+                            }
                             if let Ok(mut slot) = hook_state_slot().write() {
                                 *slot = None;
                             }
@@ -1130,6 +1203,7 @@ mod imp {
                         if msg.message == WM_TIMER
                             || msg.message == WM_DISPLAYCHANGE
                             || msg.message == WM_DPICHANGED
+                            || msg.message == WM_REFRESH_CURTAIN
                         {
                             let secure = is_input_desktop_winlogon();
                             covering_thread.store(!secure, Ordering::Relaxed);
@@ -1149,7 +1223,7 @@ mod imp {
                                         hwnds = new_hwnds;
                                         cur_rects = latest_rects;
                                     }
-                                } else {
+                                } else if !hwnds.is_empty() {
                                     for &h in &hwnds {
                                         let _ = SetWindowPos(
                                             h,
@@ -1189,6 +1263,9 @@ mod imp {
                     for h in hwnds {
                         let _ = DestroyWindow(h);
                     }
+                    if let Some(lh) = listener_hwnd {
+                        let _ = DestroyWindow(lh);
+                    }
                 })
                 .map_err(|e| anyhow!("启动隐私屏保线程失败: {e}"))?;
 
@@ -1216,6 +1293,13 @@ mod imp {
         pub(super) fn prepare_for_system_lock(&self) {
             unsafe {
                 let _ = PostThreadMessageW(self.thread_id, WM_PREPARE_LOCK, WPARAM(0), LPARAM(0));
+            }
+        }
+
+        pub(super) fn refresh_now(&self) {
+            unsafe {
+                let _ =
+                    PostThreadMessageW(self.thread_id, WM_REFRESH_CURTAIN, WPARAM(0), LPARAM(0));
             }
         }
 

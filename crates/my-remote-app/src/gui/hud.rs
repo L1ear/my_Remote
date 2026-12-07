@@ -917,8 +917,8 @@ fn apply_remote_cursor(
             ctx.set_cursor_icon(standard_cursor_to_egui(*kind));
         }
         ResolvedCursor::Hidden => {
-            if info.host_os == PlatformOs::MacOs {
-                // 兼容尚未升级的旧版 macOS 被控端（避免 macOS 打字自动隐藏本地光标误把控制端指针藏没）
+            if info.host_os == PlatformOs::MacOs || !ui_state.focused || info.view_only {
+                // 兼容尚未升级的旧版 macOS 被控端，并避免未聚焦/仅观看状态下本地指针在画布上消失
                 ctx.set_cursor_icon(CursorIcon::Default);
             } else {
                 ctx.set_cursor_icon(CursorIcon::None);

@@ -352,6 +352,7 @@ mod tests {
                             max_fps: 15,
                         }).0,
                     ]),
+                    baked_cursors: Arc::new(Mutex::new(HashMap::new())),
                 };
                 let stop = tokio_util::sync::CancellationToken::new();
                 let files = file_transfer::Server::for_test(stop.clone());

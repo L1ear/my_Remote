@@ -31,8 +31,8 @@ use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SendNotifyMessageW, HWND_BROADCAST, SC_MONITORPOWER, SM_CXSCREEN,
-    SM_CYSCREEN, WM_SYSCOMMAND,
+    GetCursorInfo, GetSystemMetrics, SendNotifyMessageW, CURSORINFO, CURSOR_SHOWING,
+    HWND_BROADCAST, SC_MONITORPOWER, SM_CXSCREEN, SM_CYSCREEN, WM_SYSCOMMAND,
 };
 
 const LINEAR_TO_SRGB_LUT_MAX: usize = 16_384;
@@ -265,6 +265,94 @@ fn create_staging_texture(
     staging.context("staging texture missing")
 }
 
+/// 基于 `DXGI_OUTDUPL_FRAME_INFO` 的软件光标烘焙检测状态机：
+/// - 物理硬件光标正常时，`LastMouseUpdateTime != 0 && PointerPosition.Visible == true`，
+///   光标不在桌面像素中，返回 `false`（控制端渲染 0ms 本机原生指针）；
+/// - 当 IddCx 虚拟屏（如 ParsecVDA）或软渲染器启用软件光标时，Windows 直接把指针画入桌面纹理，
+///   此时 `PointerPosition.Visible` 恒为 `false`，但系统光标 (`CURSOR_SHOWING`) 在当前输出矩形内移动并伴随 `LastPresentTime != 0`；
+///   自动切入 `baked = true`，通知控制端隐藏重复本地指针，彻底消除双指针重叠！
+#[derive(Debug, Default)]
+pub(crate) struct BakedCursorDetector {
+    is_virtual_or_software: bool,
+    hw_pointer_visible: bool,
+    ever_saw_hw_pointer: bool,
+    last_cursor_pos: Option<(i32, i32)>,
+    sw_cursor_move_hits: u8,
+    baked: bool,
+}
+
+impl BakedCursorDetector {
+    pub(crate) fn new(is_virtual_or_software: bool) -> Self {
+        Self {
+            is_virtual_or_software,
+            ..Default::default()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_baked(&self) -> bool {
+        self.baked
+    }
+
+    pub(crate) fn on_frame(
+        &mut self,
+        last_present_time: i64,
+        last_mouse_update_time: i64,
+        pointer_visible: bool,
+        os_cursor_in_output: Option<(i32, i32)>,
+    ) -> bool {
+        if last_mouse_update_time != 0 {
+            self.hw_pointer_visible = pointer_visible;
+            if pointer_visible {
+                self.ever_saw_hw_pointer = true;
+                self.sw_cursor_move_hits = 0;
+                self.baked = false;
+                return false;
+            }
+        }
+        if !self.hw_pointer_visible && last_present_time != 0 {
+            if let Some(pos) = os_cursor_in_output {
+                if self.last_cursor_pos.is_some_and(|prev| prev != pos) {
+                    self.sw_cursor_move_hits = self.sw_cursor_move_hits.saturating_add(1);
+                }
+                self.last_cursor_pos = Some(pos);
+                let threshold = if self.is_virtual_or_software && !self.ever_saw_hw_pointer {
+                    1
+                } else {
+                    2
+                };
+                if self.sw_cursor_move_hits >= threshold {
+                    self.baked = true;
+                }
+            }
+        }
+        self.baked
+    }
+}
+
+fn query_os_cursor_in_rect(rect: RECT) -> Option<(i32, i32)> {
+    unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_err() {
+            return None;
+        }
+        let showing = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+        if !showing {
+            return None;
+        }
+        let x = ci.ptScreenPos.x;
+        let y = ci.ptScreenPos.y;
+        if x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom {
+            Some((x, y))
+        } else {
+            None
+        }
+    }
+}
+
 struct DxgiCore {
     device: ID3D11Device,
     duplication: IDXGIOutputDuplication,
@@ -279,6 +367,7 @@ struct DxgiCore {
     width: u32,
     height: u32,
     rotation: DXGI_MODE_ROTATION,
+    cursor_detector: BakedCursorDetector,
     first: bool,
 }
 
@@ -587,6 +676,35 @@ impl DxgiCore {
             .context("未发现可用的目标显示器")?;
         let rect = desc.DesktopCoordinates;
         unsafe {
+            let (adapter_name, is_software_adapter) = adapter
+                .GetDesc1()
+                .ok()
+                .map(|ad| {
+                    let len = ad
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(ad.Description.len());
+                    let name = String::from_utf16_lossy(&ad.Description[..len]);
+                    let sw = (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
+                        || ad.VendorId == 0x1414;
+                    (name, sw)
+                })
+                .unwrap_or_else(|| ("Unknown".to_string(), false));
+            let is_virtual_output = win_vdd::is_virtual_display_device_name(&desc.DeviceName);
+            if is_software_adapter {
+                tracing::warn!(
+                    "DXGI 采集输出正运行在软件渲染适配器 [{}] (virtual={})，帧率与延迟可能受限；建议以管理员/系统服务运行以自动绑定物理 GPU",
+                    adapter_name,
+                    is_virtual_output
+                );
+            } else {
+                tracing::info!(
+                    "DXGI 桌面采集已绑定渲染适配器: {} (virtual={})",
+                    adapter_name,
+                    is_virtual_output
+                );
+            }
             let mut device = None;
             let mut context = None;
             D3D11CreateDevice(
@@ -690,8 +808,38 @@ impl DxgiCore {
                 width,
                 height,
                 rotation: mode.Rotation,
+                cursor_detector: BakedCursorDetector::new(is_virtual_output || is_software_adapter),
                 first: true,
             });
+        }
+    }
+
+    fn update_pointer_baking_state(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
+        let prev = self.cursor_detector.is_baked();
+        let os_pos = if info.LastMouseUpdateTime == 0 || !info.PointerPosition.Visible.as_bool() {
+            if info.LastPresentTime != 0 {
+                query_os_cursor_in_rect(self.rect)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let now = self.cursor_detector.on_frame(
+            info.LastPresentTime,
+            info.LastMouseUpdateTime,
+            info.PointerPosition.Visible.as_bool(),
+            os_pos,
+        );
+        if now != prev {
+            tracing::info!(
+                "DXGI 输出光标合成状态切换: baked_in_frame={} (rect={}..{},{}..{})",
+                now,
+                self.rect.left,
+                self.rect.right,
+                self.rect.top,
+                self.rect.bottom
+            );
         }
     }
 
@@ -1014,6 +1162,7 @@ impl DxgiCapturer {
                 && win_vdd::query_driver_status().is_ready()
             {
                 tracing::info!("未检测到活动物理显示器，正在自动挂载 Parsec 虚拟显示器以防止黑屏...");
+                let _ = win_vdd::configure_parsec_vdd_driver(None, true);
                 match VirtualDisplayGuard::plug_in() {
                     Ok(guard) => {
                         vdd_guard = Some(guard);
@@ -1215,6 +1364,7 @@ impl DxgiCapturer {
                             tracing::info!(
                                 "会话期间检测到物理显示器断开或关闭，正在无缝挂载 Parsec 虚拟显示器..."
                             );
+                            let _ = win_vdd::configure_parsec_vdd_driver(None, true);
                             match VirtualDisplayGuard::plug_in() {
                                 Ok(guard) => {
                                     self.vdd_guard = Some(guard);
@@ -1329,6 +1479,7 @@ impl DxgiCapturer {
         let mut mode_changed = false;
         let result = {
             let core = self.dxgi.as_mut().expect("dxgi checked above");
+            core.update_pointer_baking_state(&info);
             if !core.first && info.LastPresentTime == 0 {
                 Ok(None)
             } else {
@@ -1428,6 +1579,19 @@ impl ScreenCapturer for DxgiCapturer {
 
     fn is_auto_virtual_display_active(&self) -> bool {
         self.vdd_guard.is_some()
+    }
+
+    fn baked_cursor_state(&self) -> Option<((i32, i32, i32, i32), bool)> {
+        let core = self.dxgi.as_ref()?;
+        Some((
+            (
+                core.rect.left,
+                core.rect.top,
+                core.rect.right,
+                core.rect.bottom,
+            ),
+            core.cursor_detector.is_baked(),
+        ))
     }
 }
 
@@ -1541,6 +1705,33 @@ mod tests {
             out_hdr[0] < out_hdr[1],
             "蓝通道应保持低于绿通道，实测 {out_hdr:?}"
         );
+    }
+
+    #[test]
+    fn baked_cursor_detector_distinguishes_hw_cursor_from_baked_vdd_cursor() {
+        // 1. 虚拟显示器（软件光标烘焙进桌面图像）：LastMouseUpdateTime=0, PointerPosition.Visible=false，
+        //    光标在输出矩形内移动并触发桌面刷新后立即识别为 baked=true
+        let mut vdd = BakedCursorDetector::new(true);
+        assert!(!vdd.on_frame(100, 0, false, Some((500, 400))));
+        assert!(vdd.on_frame(200, 0, false, Some((520, 410))));
+        assert!(vdd.is_baked());
+        // 若后续驱动切回硬件光标，立即解除抑制恢复 0ms 本地指针
+        assert!(!vdd.on_frame(0, 300, true, Some((530, 420))));
+        assert!(!vdd.is_baked());
+
+        // 2. 正常物理屏（硬件光标）：LastMouseUpdateTime!=0 && PointerPosition.Visible=true 永不误判
+        let mut phys = BakedCursorDetector::new(false);
+        assert!(!phys.on_frame(0, 100, true, Some((100, 100))));
+        assert!(!phys.on_frame(150, 0, false, Some((120, 110))));
+        assert!(!phys.on_frame(200, 210, true, Some((140, 120))));
+        assert!(!phys.is_baked());
+
+        // 3. 物理屏触发软件光标（如系统指针轨迹 / WDA 软合成）：连续 2 次移动刷新且无硬件指针可见才判定 baked
+        let mut phys_sw = BakedCursorDetector::new(false);
+        assert!(!phys_sw.on_frame(100, 0, false, Some((300, 300))));
+        assert!(!phys_sw.on_frame(200, 0, false, Some((310, 305))));
+        assert!(phys_sw.on_frame(300, 0, false, Some((320, 315))));
+        assert!(phys_sw.is_baked());
     }
 
     #[test]

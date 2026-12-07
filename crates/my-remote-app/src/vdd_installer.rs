@@ -83,8 +83,46 @@ mod imp {
         hex
     }
 
+    fn build_elevated_install_script(installer_path: &Path) -> String {
+        let mut lines = Vec::new();
+        lines.push("@echo off".to_string());
+        // 1. 预置 5 组高分分辨率表到 HKLM\SOFTWARE\Parsec\vdd\{0..4}，确保 ParsecVDA 安装首启即支持 4K/2K/16:10/1080p
+        for (slot, (w, h, hz)) in win_vdd::build_parsec_vdd_preset_modes(None)
+            .into_iter()
+            .enumerate()
+        {
+            let key = format!(r"HKLM\SOFTWARE\Parsec\vdd\{slot}");
+            lines.push(format!(r#"reg add "{key}" /v width /t REG_DWORD /d {w} /f >nul 2>&1"#));
+            lines.push(format!(r#"reg add "{key}" /v height /t REG_DWORD /d {h} /f >nul 2>&1"#));
+            lines.push(format!(r#"reg add "{key}" /v hz /t REG_DWORD /d {hz} /f >nul 2>&1"#));
+        }
+        // 2. 静默安装 WHQL 官方签名 Parsec VDD 驱动
+        lines.push(format!(r#""{}" /S"#, installer_path.display()));
+        lines.push("set INSTALL_RC=%ERRORLEVEL%".to_string());
+        // 3. 绑定真实物理硬件 GPU，避免无头主机 ParsecVDA 回退到 Microsoft Basic Render Driver
+        let params_key =
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ParsecVDA\Parameters";
+        lines.push(format!(
+            r#"reg add "{params_key}" /v DisablePreferredRenderAdapterChange /t REG_DWORD /d 0 /f >nul 2>&1"#
+        ));
+        if let Some(vid) = win_vdd::detect_preferred_hardware_gpu_vendor_id() {
+            lines.push(format!(
+                r#"reg add "{params_key}" /v PreferredRenderAdapterVendorId /t REG_DWORD /d {vid} /f >nul 2>&1"#
+            ));
+        }
+        // 4. 重载 ParsecVDA 设备节点，确保新写入的高分预置与物理 GPU 绑定免重启立即生效
+        lines.push(
+            r#"powershell -NoProfile -WindowStyle Hidden -Command "$d = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -like 'ROOT\PARSEC\VDA*' }; if ($d) { $d | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300; $d | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue }" >nul 2>&1"#
+                .to_string(),
+        );
+        lines.push("exit /b %INSTALL_RC%".to_string());
+        lines.join("\r\n")
+    }
+
     pub async fn install_driver() -> Result<u32> {
         if let VirtualDisplayDriverStatus::Ready { minor_version } = win_vdd::query_driver_status() {
+            let _ = tokio::task::spawn_blocking(|| win_vdd::configure_parsec_vdd_driver(None, true))
+                .await;
             return Ok(minor_version);
         }
 
@@ -117,10 +155,24 @@ mod imp {
         std::fs::create_dir_all(&stage_dir).context("创建临时安装目录失败")?;
         let installer_path = stage_dir.join("parsec-vdd-0.45.0.0.exe");
         std::fs::write(&installer_path, &bytes).context("写入临时驱动安装包失败")?;
+        let script_path = stage_dir.join("install-parsec-vdd.cmd");
+        let script_body = build_elevated_install_script(&installer_path);
+        std::fs::write(&script_path, script_body).context("写入临时驱动配置脚本失败")?;
 
         let run_path = installer_path.clone();
+        let run_script = script_path.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<u32> {
-            run_elevated_and_wait(&run_path, "/S", 60_000)?;
+            if crate::engine::is_process_elevated() {
+                let _ = win_vdd::configure_parsec_vdd_driver(None, false);
+                run_elevated_and_wait(&run_path, "/S", 60_000)?;
+                let _ = win_vdd::configure_parsec_vdd_driver(None, true);
+            } else {
+                let cmd_exe = PathBuf::from(
+                    std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string()),
+                );
+                let args = format!(r#"/C "{}""#, run_script.display());
+                run_elevated_and_wait(&cmd_exe, &args, 60_000)?;
+            }
             let deadline = Instant::now() + Duration::from_secs(12);
             while Instant::now() < deadline {
                 if let VirtualDisplayDriverStatus::Ready { minor_version } =
@@ -135,6 +187,7 @@ mod imp {
         .await?;
 
         let _ = std::fs::remove_file(&installer_path);
+        let _ = std::fs::remove_file(&script_path);
         res
     }
 

@@ -70,6 +70,12 @@ pub trait ScreenCapturer: Send {
     fn is_auto_virtual_display_active(&self) -> bool {
         false
     }
+
+    /// 当前采集输出的鼠标指针是否已被操作系统直接烘焙到桌面帧像素中（常见于无硬件光标的 IddCx 虚拟屏或软渲染器）。
+    /// 返回 `Some(((left, top, right, bottom), baked))` 供被控端自动抑制重复本地指针。
+    fn baked_cursor_state(&self) -> Option<((i32, i32, i32, i32), bool)> {
+        None
+    }
 }
 
 /// 跨平台合成 2K 代码编辑器测试源（用于无显示器 CI 与 P2P 4:4:4 链路压测）

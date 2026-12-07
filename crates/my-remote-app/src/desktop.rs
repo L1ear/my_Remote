@@ -544,11 +544,15 @@ async fn session(
     } else {
         Arc::from([])
     };
+    let baked_cursors: BakedCursorMap =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let baked_cursors_for_watcher = baked_cursors.clone();
     let video_settings = VideoSettings {
         mode: mode_atomic.clone(),
         last_input_us: last_input_us.clone(),
         left_button_down: left_button_down.clone(),
         quality_by_display: quality_by_display.clone(),
+        baked_cursors,
     };
     let secondary_video = video_settings.clone();
     {
@@ -899,15 +903,19 @@ async fn session(
                             let vdd_ref = vdd_ctrl_for_ctrl.clone();
                             let disp_ref = display_ctrl_for_ctrl.clone();
                             let cat_ref = display_catalog_for_ctrl.clone();
+                            let priv_ref = privacy_ctrl_for_ctrl.clone();
                             let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
                             let fb = current_fallback();
-                            let (vdd_snap, disp_snap, mon_list) =
+                            let req_size = req_w.zip(req_h);
+                            let (mut vdd_snap, disp_snap, mon_list) =
                                 tokio::task::spawn_blocking(move || {
                                     let ok = {
                                         let mut guard = vdd_ref.lock().unwrap();
-                                        guard.enable_exclusive(auto_flag).is_ok()
+                                        guard.enable_exclusive(auto_flag, req_size).is_ok()
                                     };
+                                    // 切入独占虚拟屏后立刻刷新隐私屏保，撤除可能残留的遮罩窗
+                                    priv_ref.lock().unwrap().refresh_curtain_now();
                                     let disp_snap = if ok && req_w.is_some() && req_h.is_some() {
                                         disp_ref.lock().unwrap().apply_config(
                                             req_w, req_h, None, None, None, fb,
@@ -923,6 +931,16 @@ async fn session(
                                     (vdd_snap, disp_snap, mon_list)
                                 })
                                 .await?;
+                            if disp_snap.available_modes.len() <= 1
+                                && req_size.is_some_and(|(w, h)| {
+                                    w != disp_snap.current_width || h != disp_snap.current_height
+                                })
+                            {
+                                vdd_snap.last_notice = Some(
+                                    "当前虚拟屏仅暴露单一分辨率，建议在远端开启 Windows 系统服务或以管理员权限重装虚拟屏驱动以解锁 2K/4K 与 GPU 硬件加速"
+                                        .to_string(),
+                                );
+                            }
                             force_idr_ctrl.store(true, Ordering::Relaxed);
                             display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
                             let _ = ctrl_out_for_reader
@@ -950,12 +968,14 @@ async fn session(
                             let vdd_ref = vdd_ctrl_for_ctrl.clone();
                             let disp_ref = display_ctrl_for_ctrl.clone();
                             let cat_ref = display_catalog_for_ctrl.clone();
+                            let priv_ref = privacy_ctrl_for_ctrl.clone();
                             let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
                             let fb = current_fallback();
                             let (vdd_snap, disp_snap, mon_list) =
                                 tokio::task::spawn_blocking(move || {
                                     let _ = vdd_ref.lock().unwrap().add_extended(req_size);
+                                    priv_ref.lock().unwrap().refresh_curtain_now();
                                     let mon_list = monitors::refresh_catalog(&cat_ref);
                                     let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
                                     let vdd_snap = vdd_ref
@@ -979,12 +999,14 @@ async fn session(
                             let vdd_ref = vdd_ctrl_for_ctrl.clone();
                             let disp_ref = display_ctrl_for_ctrl.clone();
                             let cat_ref = display_catalog_for_ctrl.clone();
+                            let priv_ref = privacy_ctrl_for_ctrl.clone();
                             let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
                             let fb = current_fallback();
                             let (vdd_snap, disp_snap, mon_list) =
                                 tokio::task::spawn_blocking(move || {
                                     let _ = vdd_ref.lock().unwrap().remove_last_extended();
+                                    priv_ref.lock().unwrap().refresh_curtain_now();
                                     let mon_list = monitors::refresh_catalog(&cat_ref);
                                     let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
                                     let vdd_snap = vdd_ref
@@ -1008,12 +1030,14 @@ async fn session(
                             let vdd_ref = vdd_ctrl_for_ctrl.clone();
                             let disp_ref = display_ctrl_for_ctrl.clone();
                             let cat_ref = display_catalog_for_ctrl.clone();
+                            let priv_ref = privacy_ctrl_for_ctrl.clone();
                             let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
                             let fb = current_fallback();
                             let (vdd_snap, disp_snap, mon_list) =
                                 tokio::task::spawn_blocking(move || {
                                     let _ = vdd_ref.lock().unwrap().disable_all(false);
+                                    priv_ref.lock().unwrap().refresh_curtain_now();
                                     let mon_list = monitors::refresh_catalog(&cat_ref);
                                     let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
                                     let vdd_snap = vdd_ref
@@ -1092,6 +1116,7 @@ async fn session(
     let cursor_watcher = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut monitor = CursorMonitor::new();
         let mut seen_display_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
+        let mut suppressing_baked_cursor = false;
         let mut last_priv_active = privacy_ctrl_for_watcher
             .lock()
             .unwrap()
@@ -1113,12 +1138,31 @@ async fn session(
                 seen_display_epoch = cur_epoch;
                 monitor.invalidate_for_display_change();
             }
-            if let Some(update) = monitor.poll_change() {
-                if ctrl_out_tx
-                    .blocking_send(ControlMsg::CursorShape(update))
-                    .is_err()
-                {
-                    break;
+            let baked_now = is_current_cursor_baked(&baked_cursors_for_watcher);
+            if baked_now {
+                if !suppressing_baked_cursor {
+                    suppressing_baked_cursor = true;
+                    if ctrl_out_tx
+                        .blocking_send(ControlMsg::CursorShape(
+                            my_remote_proto::CursorShapeUpdate::Hidden,
+                        ))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            } else {
+                if suppressing_baked_cursor {
+                    suppressing_baked_cursor = false;
+                    monitor.invalidate_for_display_change();
+                }
+                if let Some(update) = monitor.poll_change() {
+                    if ctrl_out_tx
+                        .blocking_send(ControlMsg::CursorShape(update))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
             tick_count = tick_count.wrapping_add(1);
@@ -1307,8 +1351,9 @@ async fn session(
         task.abort();
     }
     drop(clipboard_sync);
-    // 先在隐私遮罩仍覆盖物理屏幕期间卸载会话虚拟屏并恢复原始物理显示器拓扑，再还原原始分辨率与 DPI 缩放，最后执行锁屏确认并撤除遮罩
+    // 先在隐私遮罩仍覆盖物理屏幕期间卸载会话虚拟屏并恢复原始物理显示器拓扑，再刷新隐私遮罩并还原原始分辨率与 DPI 缩放，最后执行锁屏确认并撤除遮罩
     let _ = tokio::task::spawn_blocking(move || drop(vdd_ctrl)).await;
+    privacy_ctrl.lock().unwrap().refresh_curtain_now();
     let _ = tokio::task::spawn_blocking(move || drop(display_ctrl)).await;
     let priv_cleanup = privacy_ctrl.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -1458,12 +1503,56 @@ fn take_next_mature_refine_chunk(
     (chunk, any_remaining, more_mature)
 }
 
+type BakedCursorMap = Arc<std::sync::Mutex<std::collections::HashMap<u32, ((i32, i32, i32, i32), bool)>>>;
+
+struct BakedCursorEntryGuard {
+    map: BakedCursorMap,
+    display_id: u32,
+}
+
+impl Drop for BakedCursorEntryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.display_id);
+        }
+    }
+}
+
+fn is_current_cursor_baked(map: &BakedCursorMap) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let Ok(guard) = map.lock() else {
+            return false;
+        };
+        if guard.is_empty() || !guard.values().any(|&(_, baked)| baked) {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            guard.values().any(|&((l, t, r, b), baked)| {
+                baked && pt.x >= l && pt.x < r && pt.y >= t && pt.y < b
+            })
+        } else {
+            guard.len() == 1 && guard.values().next().is_some_and(|&(_, baked)| baked)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = map;
+        false
+    }
+}
+
 #[derive(Clone)]
 struct VideoSettings {
     mode: Arc<AtomicU8>,
     last_input_us: Arc<AtomicU64>,
     left_button_down: Arc<AtomicBool>,
     quality_by_display: Arc<[watch::Sender<StreamQuality>]>,
+    baked_cursors: BakedCursorMap,
 }
 
 enum VideoOutput {
@@ -1505,7 +1594,12 @@ async fn video(
         last_input_us,
         left_button_down,
         quality_by_display,
+        baked_cursors,
     } = settings;
+    let display_id_key = match &output {
+        VideoOutput::Primary { .. } => 1u32,
+        VideoOutput::Secondary { display_id, .. } => *display_id,
+    };
     let display_index = match &output {
         VideoOutput::Primary { .. } => 0,
         VideoOutput::Secondary { display_id, .. } => (*display_id - 1) as usize,
@@ -1514,6 +1608,11 @@ async fn video(
     let (tx, mut rx) = mpsc::channel::<VideoFramePacket>(4);
 
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _baked_guard = BakedCursorEntryGuard {
+            map: baked_cursors.clone(),
+            display_id: display_id_key,
+        };
+        let mut last_baked_state: Option<((i32, i32, i32, i32), bool)> = None;
         let (mut width, mut height) = capture.display_size();
         let mut cols = width.div_ceil(DEFAULT_TILE_SIZE).max(1);
         let mut rows = height.div_ceil(DEFAULT_TILE_SIZE).max(1);
@@ -1663,6 +1762,17 @@ async fn video(
             }
             let poll_ms = if actively_draining_refine { 1 } else { 16 };
             let captured = capture.capture_in_place(poll_ms)?;
+            let cur_baked = capture.baked_cursor_state();
+            if cur_baked != last_baked_state {
+                last_baked_state = cur_baked;
+                if let Ok(mut guard) = baked_cursors.lock() {
+                    if let Some(st) = cur_baked {
+                        guard.insert(display_id_key, st);
+                    } else {
+                        guard.remove(&display_id_key);
+                    }
+                }
+            }
             if captured.is_some() {
                 // 仅在真正采到新帧后记录节拍起点，避免 capture_in_place 自身阻塞/抖动吃掉帧间隔预算，
                 // 也避免静态空轮询误触发下一次真实画面变化的额外等待。
