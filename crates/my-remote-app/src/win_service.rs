@@ -176,7 +176,8 @@ mod unix_imp {
         #[cfg(not(target_os = "macos"))]
         let chown_bin = "chown";
         let _ = Command::new(chown_bin)
-            .args([&owner_spec, &svc_cfg_path.to_string_lossy()])
+            .arg(&owner_spec)
+            .arg(&svc_cfg_path)
             .status();
         std::fs::set_permissions(&svc_cfg_path, std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("收紧机器级服务配置权限失败: {}", svc_cfg_path.display()))?;
