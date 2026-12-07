@@ -441,6 +441,7 @@ async fn session(
     ));
     let active_size_for_ctrl = active_desktop_size.clone();
     let active_size_for_in = active_desktop_size.clone();
+    let active_size_for_watcher = active_desktop_size.clone();
     // 分辨率或 DPI 变更代次：每当显示模式热切换时递增，通知光标监听线程立即刷新标准句柄表并重采样
     let display_epoch = Arc::new(AtomicU64::new(0));
     let display_epoch_for_ctrl = display_epoch.clone();
@@ -452,6 +453,7 @@ async fn session(
         width, height,
     ))));
     let display_ctrl_for_ctrl = display_ctrl.clone();
+    let display_ctrl_for_watcher = display_ctrl.clone();
 
     // RAII 虚拟显示器会话控制器：支持独占虚拟主屏、动态扩展虚拟副屏与断开自动恢复原始物理屏拓扑
     let primary_is_hdr = Arc::new(AtomicBool::new(capture.is_hdr_active()));
@@ -915,13 +917,13 @@ async fn session(
                                                             );
                                                         }
                                                     }
-                                                    // 等待无头自动兜底或新挂载的虚拟屏在 PnP 重载后完成输出枚举，确保最新 2K/4K 模式表立即可见
+                                                    // 等待无头自动兜底或新挂载的虚拟屏在 PnP 重载后完成输出枚举（排除 13 FPS 模拟屏），确保最新 2K/4K 模式表立即可见
                                                     #[cfg(windows)]
                                                     {
                                                         let deadline = Instant::now()
-                                                            + Duration::from_millis(2400);
+                                                            + Duration::from_millis(3200);
                                                         while Instant::now() < deadline
-                                                            && !my_remote_media::dxgi::has_attached_primary_output()
+                                                            && !my_remote_media::dxgi::has_real_attached_primary_output()
                                                         {
                                                             std::thread::sleep(Duration::from_millis(
                                                                 120,
@@ -1290,6 +1292,7 @@ async fn session(
                     || cur_auto_vdd != last_auto_vdd_flag
                     || cur_warn != last_capture_warn
                 {
+                    let auto_vdd_changed = cur_auto_vdd != last_auto_vdd_flag;
                     last_hdr_flag = cur_hdr;
                     last_auto_vdd_flag = cur_auto_vdd;
                     last_capture_warn = cur_warn.clone();
@@ -1301,6 +1304,12 @@ async fn session(
                         cur_warn,
                     );
                     let _ = ctrl_out_tx.blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
+                    if auto_vdd_changed {
+                        let packed = active_size_for_watcher.load(Ordering::Relaxed);
+                        let fb = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
+                        let disp_snap = display_ctrl_for_watcher.lock().unwrap().snapshot(fb);
+                        let _ = ctrl_out_tx.blocking_send(ControlMsg::DisplayState(disp_snap));
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1716,6 +1725,30 @@ enum VideoOutput {
     },
 }
 
+#[cfg(windows)]
+struct HighResTimerGuard {
+    active: bool,
+}
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        let ok = unsafe { windows::Win32::Media::timeBeginPeriod(1) == 0 };
+        Self { active: ok }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = windows::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 fn video_encoder_config(
     width: u32,
     height: u32,
@@ -1755,6 +1788,8 @@ async fn video(
     let (tx, mut rx) = mpsc::channel::<VideoFramePacket>(4);
 
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
+        #[cfg(windows)]
+        let _high_res_timer = HighResTimerGuard::acquire();
         let _baked_guard = BakedCursorEntryGuard {
             map: baked_cursors.clone(),
             display_id: display_id_key,
@@ -1901,8 +1936,16 @@ async fn video(
             if !actively_draining_refine {
                 if let Some(quality) = target_quality {
                     let interval = Duration::from_secs(1) / u32::from(quality.max_fps);
-                    if let Some(wait) =
-                        last_capture_at.and_then(|last| interval.checked_sub(last.elapsed()))
+                    // 60fps 模式下留出 2ms VBlank 提前量（配合 timeBeginPeriod(1)），防止在 60Hz 显示器/Parsec VDD 上
+                    // 因捕获耗时 + sleep 略超 16.67ms 错失垂直同步导致实际帧率腰斩至 30fps；
+                    // 144Hz/240Hz 高刷屏仍平滑限流在 ~60fps，低帧率限速档（15/30fps）保持精确节拍。
+                    let paced_interval = if quality.max_fps >= 60 {
+                        interval.saturating_sub(Duration::from_millis(2))
+                    } else {
+                        interval
+                    };
+                    if let Some(wait) = last_capture_at
+                        .and_then(|last| paced_interval.checked_sub(last.elapsed()))
                     {
                         std::thread::sleep(wait);
                     }

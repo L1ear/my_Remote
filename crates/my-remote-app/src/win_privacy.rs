@@ -772,7 +772,9 @@ mod imp {
                 acc.total_monitors += 1;
                 // 虚拟显示器（如 ParsecVDA / GameViewer / OrayIddDriver）无真实物理屏幕面板，
                 // 跳过其 WDA_EXCLUDEFROMCAPTURE 顶层遮罩窗，彻底消除 DWM 双通道合成导致 9 FPS 卡顿与软光标双指针！
-                if my_remote_media::win_vdd::is_virtual_display_device_name(&mi.szDevice) {
+                if my_remote_media::win_vdd::is_virtual_display_device_name(&mi.szDevice)
+                    || my_remote_media::win_vdd::is_simulated_display_device_name(&mi.szDevice)
+                {
                     return BOOL(1);
                 }
                 acc.physical_rects.push(r);
