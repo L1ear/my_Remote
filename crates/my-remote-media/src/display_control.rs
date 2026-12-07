@@ -372,6 +372,10 @@ impl PlatformDisplayBackend {
         }
     }
 
+    fn active_primary_device_name(&self) -> Option<Vec<u16>> {
+        find_primary_device_name().or_else(|| self.primary_device_name.clone())
+    }
+
     fn device_pcwstr(&self) -> windows::core::PCWSTR {
         match &self.primary_device_name {
             Some(buf) => windows::core::PCWSTR(buf.as_ptr()),
@@ -383,7 +387,12 @@ impl PlatformDisplayBackend {
         use std::collections::BTreeMap;
         use windows::Win32::Graphics::Gdi::*;
 
-        let dev = self.device_pcwstr();
+        // 实时探测当前活动主显示器名称，兼容热插拔与「仅用虚拟屏」主屏切换
+        let active_dev = self.active_primary_device_name();
+        let dev = match &active_dev {
+            Some(buf) => windows::core::PCWSTR(buf.as_ptr()),
+            None => windows::core::PCWSTR::null(),
+        };
         let (mut cur_w, mut cur_h, mut cur_hz) = (fallback_size.0, fallback_size.1, 60u32);
         let mut cur_orientation = 0u32;
 
@@ -472,7 +481,11 @@ impl PlatformDisplayBackend {
     fn set_resolution(&self, width: u32, height: u32, preferred_hz: u32) -> anyhow::Result<()> {
         use windows::Win32::Graphics::Gdi::*;
 
-        let dev = self.device_pcwstr();
+        let active_dev = self.active_primary_device_name();
+        let dev = match &active_dev {
+            Some(buf) => windows::core::PCWSTR(buf.as_ptr()),
+            None => windows::core::PCWSTR::null(),
+        };
         unsafe {
             let mut cur_dm = DEVMODEW {
                 dmSize: std::mem::size_of::<DEVMODEW>() as u16,

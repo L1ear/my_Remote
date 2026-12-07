@@ -7,6 +7,7 @@ use my_remote_media::cursor_capture::CursorMonitor;
 use my_remote_media::display_control::DisplaySessionController;
 use my_remote_media::tile_codec::{coalesce_tiles_to_rects, Tile444Encoder, DEFAULT_TILE_SIZE};
 use my_remote_media::video_codec::{create_video_encoder, VideoEncoderConfig};
+use my_remote_media::win_vdd::VirtualDisplaySessionController;
 use my_remote_media::ScreenCapturer;
 use my_remote_net::quic_transport::{QuicConnection, QuicHostServer, SendStream};
 use my_remote_proto::*;
@@ -452,6 +453,19 @@ async fn session(
     ))));
     let display_ctrl_for_ctrl = display_ctrl.clone();
 
+    // RAII 虚拟显示器会话控制器：支持独占虚拟主屏、动态扩展虚拟副屏与断开自动恢复原始物理屏拓扑
+    let primary_is_hdr = Arc::new(AtomicBool::new(capture.is_hdr_active()));
+    let primary_is_hdr_for_video = primary_is_hdr.clone();
+    let primary_is_hdr_for_ctrl = primary_is_hdr.clone();
+    let primary_is_hdr_for_watcher = primary_is_hdr.clone();
+    let auto_vdd_active = Arc::new(AtomicBool::new(capture.is_auto_virtual_display_active()));
+    let auto_vdd_for_video = auto_vdd_active.clone();
+    let auto_vdd_for_ctrl = auto_vdd_active.clone();
+    let auto_vdd_for_watcher = auto_vdd_active.clone();
+    let vdd_ctrl = Arc::new(std::sync::Mutex::new(VirtualDisplaySessionController::new()));
+    let vdd_ctrl_for_ctrl = vdd_ctrl.clone();
+    let vdd_ctrl_for_watcher = vdd_ctrl.clone();
+
     // 会话级隐私屏保与断开自动锁屏控制器（仅对受信任会话读取默认策略；临时协助场景保留被控端现场可见）
     let host_cfg = crate::config::AppConfig::load_effective_for_host();
     let local_privacy_abort = Arc::new(AtomicBool::new(false));
@@ -488,7 +502,7 @@ async fn session(
     let file_stop = tokio_util::sync::CancellationToken::new();
     let _file_scope = file_stop.clone().drop_guard();
     let file_server = if matches!(auth, HostAuthPolicy::MeshTrusted { .. })
-        && hello.protocol_version >= DESKTOP_PROTOCOL_VERSION
+        && hello.protocol_version >= FILE_TRANSFER_DESKTOP_PROTOCOL_VERSION
         && host_cfg.allow_file_transfer
     {
         match crate::file_transfer::Server::new(file_stop.clone()).await {
@@ -506,19 +520,25 @@ async fn session(
     };
     let client_supports_v11 =
         trusted_session && hello.protocol_version >= MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION;
-    let display_catalog = if client_supports_v11 {
+    let client_supports_v14 =
+        trusted_session && hello.protocol_version >= VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION;
+    let initial_monitors = if client_supports_v11 {
         tokio::task::spawn_blocking(monitors::available)
             .await
             .unwrap_or_default()
     } else {
         Vec::new()
     };
+    let display_catalog: monitors::DisplayCatalog =
+        Arc::new(std::sync::RwLock::new(initial_monitors));
+    let display_catalog_for_ctrl = display_catalog.clone();
+    let display_catalog_for_serve = display_catalog.clone();
     let inputs = monitors::DisplayInputs::default();
     let inputs_for_input = inputs.clone();
     let quality_by_display: Arc<[_]> = if hello.protocol_version
         >= STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION
     {
-        (0..=display_catalog.len())
+        (0..=MAX_ADDITIONAL_DISPLAYS)
             .map(|_| watch::channel(StreamQuality::default()).0)
             .collect()
     } else {
@@ -531,13 +551,16 @@ async fn session(
         quality_by_display: quality_by_display.clone(),
     };
     let secondary_video = video_settings.clone();
-    if !display_catalog.is_empty() {
-        let _ = ctrl_out_tx.try_send(ControlMsg::MonitorList(
-            display_catalog
-                .iter()
-                .map(|(monitor, _)| *monitor)
-                .collect(),
-        ));
+    {
+        let initial_list: Vec<RemoteMonitor> = display_catalog
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(monitor, _)| *monitor)
+            .collect();
+        if !initial_list.is_empty() {
+            let _ = ctrl_out_tx.try_send(ControlMsg::MonitorList(initial_list));
+        }
     }
     let clip_stream_task = clipboard_sync.clone().map(|sync| {
         let clip_stream_conn = conn.clone();
@@ -545,14 +568,14 @@ async fn session(
             if let Ok((clip_tx, clip_rx)) = clip_stream_conn.accept_bi().await {
                 let _ = clip_tx.set_priority(-10);
                 let clipboard = sync.drive_bulk_io(clip_tx, clip_rx);
-                if display_catalog.is_empty() && file_server.is_none() {
+                if !client_supports_v11 && file_server.is_none() {
                     let _ = clipboard.await;
                 } else {
                     let _ = tokio::join!(
                         clipboard,
                         monitors::serve(
                             &clip_stream_conn,
-                            &display_catalog,
+                            display_catalog_for_serve,
                             inputs,
                             secondary_video,
                             file_server,
@@ -563,7 +586,7 @@ async fn session(
         })
     });
 
-    // 握手成功后立刻推送一次远端显示器完整分辨率列表、当前 DPI 缩放及隐私/锁屏状态，主控端悬浮窗秒开可用
+    // 握手成功后立刻推送一次远端显示器完整分辨率列表、当前 DPI 缩放、隐私/锁屏与虚拟显示器状态，主控端悬浮窗秒开可用
     if trusted_session {
         let initial_snap = {
             let guard = display_ctrl.lock().unwrap();
@@ -573,6 +596,13 @@ async fn session(
         if client_supports_v11 {
             let initial_priv = privacy_ctrl.lock().unwrap().snapshot();
             let _ = ctrl_out_tx.try_send(ControlMsg::PrivacyState(initial_priv));
+        }
+        if client_supports_v14 {
+            let initial_vdd = vdd_ctrl.lock().unwrap().snapshot(
+                auto_vdd_active.load(Ordering::Relaxed),
+                primary_is_hdr.load(Ordering::Relaxed),
+            );
+            let _ = ctrl_out_tx.try_send(ControlMsg::VirtualDisplayState(initial_vdd));
         }
     }
 
@@ -793,6 +823,209 @@ async fn session(
                         .arm_immediate_lock_on_exit();
                     return Ok(());
                 }
+                ControlMsg::QueryVirtualDisplayState if client_supports_v14 => {
+                    let snap = vdd_ctrl_for_ctrl.lock().unwrap().snapshot(
+                        auto_vdd_for_ctrl.load(Ordering::Relaxed),
+                        primary_is_hdr_for_ctrl.load(Ordering::Relaxed),
+                    );
+                    let _ = ctrl_out_for_reader
+                        .send(ControlMsg::VirtualDisplayState(snap))
+                        .await;
+                }
+                ControlMsg::VirtualDisplayCommand(action) if client_supports_v14 => {
+                    tracing::info!("主控端请求虚拟显示器操作: {:?}", action);
+                    match action {
+                        VirtualDisplayAction::InstallDriver => {
+                            let already_busy = {
+                                let mut guard = vdd_ctrl_for_ctrl.lock().unwrap();
+                                let cur = guard.snapshot(
+                                    auto_vdd_for_ctrl.load(Ordering::Relaxed),
+                                    primary_is_hdr_for_ctrl.load(Ordering::Relaxed),
+                                );
+                                if cur.driver_installing {
+                                    true
+                                } else {
+                                    guard.set_installing(
+                                        true,
+                                        Some("正在远端下载验签并安装虚拟显示器驱动...".to_string()),
+                                    );
+                                    false
+                                }
+                            };
+                            if !already_busy {
+                                let busy_snap = vdd_ctrl_for_ctrl.lock().unwrap().snapshot(
+                                    auto_vdd_for_ctrl.load(Ordering::Relaxed),
+                                    primary_is_hdr_for_ctrl.load(Ordering::Relaxed),
+                                );
+                                let _ = ctrl_out_for_reader
+                                    .send(ControlMsg::VirtualDisplayState(busy_snap))
+                                    .await;
+
+                                let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                                let tx_ref = ctrl_out_for_reader.clone();
+                                let auto_ref = auto_vdd_for_ctrl.clone();
+                                let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                                tokio::spawn(async move {
+                                    let res = crate::vdd_installer::install_driver().await;
+                                    let done_snap = {
+                                        let mut guard = vdd_ref.lock().unwrap();
+                                        match res {
+                                            Ok(minor) => guard.set_installing(
+                                                false,
+                                                Some(format!(
+                                                    "虚拟显示器驱动已就绪 (v0.{minor})，现在可直接启用虚拟屏"
+                                                )),
+                                            ),
+                                            Err(e) => guard.set_installing(
+                                                false,
+                                                Some(format!("安装虚拟显示器驱动失败: {e:#}")),
+                                            ),
+                                        }
+                                        guard.snapshot(
+                                            auto_ref.load(Ordering::Relaxed),
+                                            hdr_ref.load(Ordering::Relaxed),
+                                        )
+                                    };
+                                    let _ = tx_ref
+                                        .send(ControlMsg::VirtualDisplayState(done_snap))
+                                        .await;
+                                });
+                            }
+                        }
+                        VirtualDisplayAction::EnableExclusive {
+                            width: req_w,
+                            height: req_h,
+                        } => {
+                            let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                            let disp_ref = display_ctrl_for_ctrl.clone();
+                            let cat_ref = display_catalog_for_ctrl.clone();
+                            let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
+                            let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                            let fb = current_fallback();
+                            let (vdd_snap, disp_snap, mon_list) =
+                                tokio::task::spawn_blocking(move || {
+                                    let ok = {
+                                        let mut guard = vdd_ref.lock().unwrap();
+                                        guard.enable_exclusive(auto_flag).is_ok()
+                                    };
+                                    let disp_snap = if ok && req_w.is_some() && req_h.is_some() {
+                                        disp_ref.lock().unwrap().apply_config(
+                                            req_w, req_h, None, None, None, fb,
+                                        )
+                                    } else {
+                                        disp_ref.lock().unwrap().snapshot(fb)
+                                    };
+                                    let mon_list = monitors::refresh_catalog(&cat_ref);
+                                    let vdd_snap = vdd_ref
+                                        .lock()
+                                        .unwrap()
+                                        .snapshot(auto_flag, hdr_ref.load(Ordering::Relaxed));
+                                    (vdd_snap, disp_snap, mon_list)
+                                })
+                                .await?;
+                            force_idr_ctrl.store(true, Ordering::Relaxed);
+                            display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::MonitorList(mon_list))
+                                .await;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::DisplayState(disp_snap))
+                                .await;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::VirtualDisplayState(vdd_snap))
+                                .await;
+                        }
+                        VirtualDisplayAction::AddExtendedDisplay => {
+                            let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                            let disp_ref = display_ctrl_for_ctrl.clone();
+                            let cat_ref = display_catalog_for_ctrl.clone();
+                            let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
+                            let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                            let fb = current_fallback();
+                            let (vdd_snap, disp_snap, mon_list) =
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = vdd_ref.lock().unwrap().add_extended();
+                                    let mon_list = monitors::refresh_catalog(&cat_ref);
+                                    let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
+                                    let vdd_snap = vdd_ref
+                                        .lock()
+                                        .unwrap()
+                                        .snapshot(auto_flag, hdr_ref.load(Ordering::Relaxed));
+                                    (vdd_snap, disp_snap, mon_list)
+                                })
+                                .await?;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::MonitorList(mon_list))
+                                .await;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::DisplayState(disp_snap))
+                                .await;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::VirtualDisplayState(vdd_snap))
+                                .await;
+                        }
+                        VirtualDisplayAction::RemoveLastExtendedDisplay => {
+                            let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                            let disp_ref = display_ctrl_for_ctrl.clone();
+                            let cat_ref = display_catalog_for_ctrl.clone();
+                            let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
+                            let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                            let fb = current_fallback();
+                            let (vdd_snap, disp_snap, mon_list) =
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = vdd_ref.lock().unwrap().remove_last_extended();
+                                    let mon_list = monitors::refresh_catalog(&cat_ref);
+                                    let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
+                                    let vdd_snap = vdd_ref
+                                        .lock()
+                                        .unwrap()
+                                        .snapshot(auto_flag, hdr_ref.load(Ordering::Relaxed));
+                                    (vdd_snap, disp_snap, mon_list)
+                                })
+                                .await?;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::MonitorList(mon_list))
+                                .await;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::DisplayState(disp_snap))
+                                .await;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::VirtualDisplayState(vdd_snap))
+                                .await;
+                        }
+                        VirtualDisplayAction::DisableAll => {
+                            let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                            let disp_ref = display_ctrl_for_ctrl.clone();
+                            let cat_ref = display_catalog_for_ctrl.clone();
+                            let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
+                            let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                            let fb = current_fallback();
+                            let (vdd_snap, disp_snap, mon_list) =
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = vdd_ref.lock().unwrap().disable_all(false);
+                                    let mon_list = monitors::refresh_catalog(&cat_ref);
+                                    let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
+                                    let vdd_snap = vdd_ref
+                                        .lock()
+                                        .unwrap()
+                                        .snapshot(auto_flag, hdr_ref.load(Ordering::Relaxed));
+                                    (vdd_snap, disp_snap, mon_list)
+                                })
+                                .await?;
+                            force_idr_ctrl.store(true, Ordering::Relaxed);
+                            display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::MonitorList(mon_list))
+                                .await;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::DisplayState(disp_snap))
+                                .await;
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::VirtualDisplayState(vdd_snap))
+                                .await;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -807,6 +1040,8 @@ async fn session(
             .unwrap()
             .snapshot()
             .privacy_curtain_active;
+        let mut last_hdr_flag = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
+        let mut last_auto_vdd_flag = auto_vdd_for_watcher.load(Ordering::Relaxed);
         let mut tick_count = 0u32;
         while !stop_for_cursor.load(Ordering::Relaxed) && !ctrl_out_tx.is_closed() {
             if local_abort_for_watcher.load(Ordering::Relaxed) {
@@ -835,6 +1070,19 @@ async fn session(
                 if priv_snap.privacy_curtain_active != last_priv_active {
                     last_priv_active = priv_snap.privacy_curtain_active;
                     let _ = ctrl_out_tx.blocking_send(ControlMsg::PrivacyState(priv_snap));
+                }
+            }
+            if client_supports_v14 && tick_count % 15 == 0 {
+                let cur_hdr = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
+                let cur_auto_vdd = auto_vdd_for_watcher.load(Ordering::Relaxed);
+                if cur_hdr != last_hdr_flag || cur_auto_vdd != last_auto_vdd_flag {
+                    last_hdr_flag = cur_hdr;
+                    last_auto_vdd_flag = cur_auto_vdd;
+                    let vdd_snap = vdd_ctrl_for_watcher
+                        .lock()
+                        .unwrap()
+                        .snapshot(cur_auto_vdd, cur_hdr);
+                    let _ = ctrl_out_tx.blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -989,6 +1237,8 @@ async fn session(
                 force_idr,
                 desktop_size: active_desktop_size,
                 display_epoch: display_epoch_for_video,
+                primary_is_hdr: primary_is_hdr_for_video,
+                auto_vdd_active: auto_vdd_for_video,
             }).await
         } => result,
         _ = conn.closed() => Ok(()),
@@ -1000,7 +1250,8 @@ async fn session(
         task.abort();
     }
     drop(clipboard_sync);
-    // 先在隐私遮罩仍覆盖物理屏幕期间还原原始分辨率与 DPI 缩放，再执行锁屏确认并最终撤除遮罩，全程 0ms 桌面闪现
+    // 先在隐私遮罩仍覆盖物理屏幕期间卸载会话虚拟屏并恢复原始物理显示器拓扑，再还原原始分辨率与 DPI 缩放，最后执行锁屏确认并撤除遮罩
+    let _ = tokio::task::spawn_blocking(move || drop(vdd_ctrl)).await;
     let _ = tokio::task::spawn_blocking(move || drop(display_ctrl)).await;
     let priv_cleanup = privacy_ctrl.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -1163,6 +1414,8 @@ enum VideoOutput {
         force_idr: Arc<AtomicBool>,
         desktop_size: Arc<AtomicU64>,
         display_epoch: Arc<AtomicU64>,
+        primary_is_hdr: Arc<AtomicBool>,
+        auto_vdd_active: Arc<AtomicBool>,
     },
     Secondary {
         display_id: u32,
@@ -1357,6 +1610,15 @@ async fn video(
                 // 仅在真正采到新帧后记录节拍起点，避免 capture_in_place 自身阻塞/抖动吃掉帧间隔预算，
                 // 也避免静态空轮询误触发下一次真实画面变化的额外等待。
                 last_capture_at = Some(Instant::now());
+            }
+            if let VideoOutput::Primary {
+                primary_is_hdr,
+                auto_vdd_active,
+                ..
+            } = &output
+            {
+                primary_is_hdr.store(capture.is_hdr_active(), Ordering::Relaxed);
+                auto_vdd_active.store(capture.is_auto_virtual_display_active(), Ordering::Relaxed);
             }
             if let VideoOutput::Secondary { area, .. } = &output {
                 let current_area = capture.input_area();

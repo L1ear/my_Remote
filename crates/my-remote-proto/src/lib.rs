@@ -11,7 +11,11 @@ pub const LEGACY_DESKTOP_PROTOCOL_VERSION: u16 = 10;
 pub const MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION: u16 = 11;
 pub const STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION: u16 = 12;
 /// v13 adds optional file transfer over the authenticated desktop connection.
-pub const DESKTOP_PROTOCOL_VERSION: u16 = 13;
+pub const FILE_TRANSFER_DESKTOP_PROTOCOL_VERSION: u16 = 13;
+/// v14 adds session virtual display control (exclusive virtual screen, extended virtual screens,
+/// remote driver install) and HDR status reporting.
+pub const VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION: u16 = 14;
+pub const DESKTOP_PROTOCOL_VERSION: u16 = VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION;
 /// Two bidirectional streams are reserved for session control and clipboard traffic.
 pub const MAX_ADDITIONAL_DISPLAYS: usize = 14;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
@@ -264,7 +268,7 @@ pub struct RemoteDisplayState {
     pub last_notice: Option<String>,
 }
 
-/// 远端被控端会话隐私屏保与断开自动锁屏实时状态
+/// 远端会话隐私屏保与断开自动锁屏实时状态
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RemotePrivacyState {
     /// 远端平台与当前显示环境是否支持无黑屏隐私屏保（Windows 10 2004+ 且 DWM 开启）
@@ -279,6 +283,63 @@ pub struct RemotePrivacyState {
     pub auto_lock_on_disconnect: bool,
     /// 最近一次隐私遮罩或锁屏状态说明 / 告警提示
     pub last_notice: Option<String>,
+}
+
+/// 远端会话虚拟显示器工作模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VirtualDisplayMode {
+    /// 未使用会话虚拟屏（正在采集物理显示器或系统已有显示器）
+    #[default]
+    Off,
+    /// 远端无活动物理显示器，已自动挂载兜底虚拟屏防止黑屏
+    AutoFallback,
+    /// 仅使用虚拟屏（独占虚拟屏主屏并临时屏蔽原物理显示器，断开自动还原拓扑）
+    Exclusive,
+    /// 虚拟扩展副屏模式（保留原主屏不变，额外动态挂载 1~3 块虚拟扩展屏）
+    Extended,
+}
+
+/// 远端被控端虚拟显示器与 HDR 状态快照（由被控端实时推送给 v14+ 主控端）
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RemoteVirtualDisplayState {
+    /// 当前远端平台是否支持虚拟显示器（Windows 为 true）
+    pub supported: bool,
+    /// 虚拟显示器驱动（Parsec WHQL VDD）是否已就绪
+    pub driver_ready: bool,
+    /// 远端是否正在下载并安装虚拟显示器驱动
+    pub driver_installing: bool,
+    /// 已安装驱动版本标签（如 `"v0.45"`）
+    pub driver_version: Option<String>,
+    /// 当前虚拟屏运行模式
+    pub mode: VirtualDisplayMode,
+    /// 当前会话已主动挂载的虚拟屏数量（含独占主屏或扩展副屏）
+    pub virtual_count: u32,
+    /// 单次会话允许同时挂载的虚拟屏上限
+    pub max_virtual_displays: u32,
+    /// 是否支持从主控端一键触发远端下载并安装虚拟屏驱动
+    pub can_install_driver: bool,
+    /// 当前远端主屏是否处于 Windows HDR / 广色域模式（已自动启用 FP16 → SDR 色调映射）
+    pub primary_is_hdr: bool,
+    /// 最近一次虚拟屏操作的结果提示或错误信息
+    pub last_notice: Option<String>,
+}
+
+/// 主控端下发给被控端的虚拟显示器操作指令
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualDisplayAction {
+    /// 在远端一键下载验签并安装虚拟显示器驱动
+    InstallDriver,
+    /// 启用「仅使用虚拟屏」（独占干净 SDR 虚拟主屏，屏蔽物理屏，断开自动还原；可选自动适配目标分辨率）
+    EnableExclusive {
+        width: Option<u32>,
+        height: Option<u32>,
+    },
+    /// 动态新增一块虚拟扩展副屏（立即同步至顶部多屏标签栏，支持独立开窗）
+    AddExtendedDisplay,
+    /// 移除最近新增的一块虚拟扩展副屏
+    RemoveLastExtendedDisplay,
+    /// 关闭所有会话虚拟屏并还原原始物理显示器拓扑
+    DisableAll,
 }
 
 /// 系统标准光标形态（主控端直切本机 OS 原生矢量光标，高分屏锐利、零延迟）
@@ -400,6 +461,12 @@ pub enum ControlMsg {
     },
     /// Sent to v13 viewers when the host has enabled file transfer.
     FileTransferAvailable,
+    /// v14+: 主控端主动查询远端虚拟显示器与 HDR 状态
+    QueryVirtualDisplayState,
+    /// v14+: 被控端推送当前虚拟显示器与 HDR 状态
+    VirtualDisplayState(RemoteVirtualDisplayState),
+    /// v14+: 主控端请求切换/新增/关闭远端虚拟显示器或安装驱动
+    VirtualDisplayCommand(VirtualDisplayAction),
 }
 
 /// 文件剪贴板清单条目（相对路径统一使用 `/` 分隔，严禁 `..`、盘符或绝对路径）
@@ -583,6 +650,44 @@ mod display_tests {
         };
         assert_eq!(above.map_pixel(0, 0)?, (120.25, -899.75));
         assert_eq!(above.map_pixel(2879, 1799)?, (1559.75, -0.25));
+        Ok(())
+    }
+
+    #[test]
+    fn v14_virtual_display_control_msgs_roundtrip_and_preserve_legacy_discriminants() -> Result<()> {
+        // 确认旧协议消息（如 FileTransferAvailable）在追加 v14 变体后 bincode 序号严格不变 (20)
+        let ft_bytes = bincode::serialize(&ControlMsg::FileTransferAvailable)?;
+        assert_eq!(u32::from_le_bytes(ft_bytes[0..4].try_into()?), 20);
+
+        let state = RemoteVirtualDisplayState {
+            supported: true,
+            driver_ready: true,
+            driver_installing: false,
+            driver_version: Some("v0.45".into()),
+            mode: VirtualDisplayMode::Exclusive,
+            virtual_count: 2,
+            max_virtual_displays: 3,
+            can_install_driver: true,
+            primary_is_hdr: true,
+            last_notice: Some("ok".into()),
+        };
+        let encoded = bincode::serialize(&ControlMsg::VirtualDisplayState(state.clone()))?;
+        let decoded: ControlMsg = bincode::deserialize(&encoded)?;
+        match decoded {
+            ControlMsg::VirtualDisplayState(got) => assert_eq!(got, state),
+            other => anyhow::bail!("unexpected variant: {other:?}"),
+        }
+
+        let cmd = VirtualDisplayAction::EnableExclusive {
+            width: Some(2560),
+            height: Some(1440),
+        };
+        let cmd_bytes = bincode::serialize(&ControlMsg::VirtualDisplayCommand(cmd))?;
+        let cmd_dec: ControlMsg = bincode::deserialize(&cmd_bytes)?;
+        match cmd_dec {
+            ControlMsg::VirtualDisplayCommand(got) => assert_eq!(got, cmd),
+            other => anyhow::bail!("unexpected variant: {other:?}"),
+        }
         Ok(())
     }
 }

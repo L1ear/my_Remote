@@ -219,6 +219,8 @@ pub struct ConnectedSessionInfo {
     pub display_state: Option<RemoteDisplayState>,
     /// 远端会话隐私屏保与断开自动锁屏实时状态（由被控端控制流推送）
     pub privacy_state: Option<RemotePrivacyState>,
+    /// 远端会话虚拟显示器与 HDR 状态（由 v14+ 被控端控制流实时推送）
+    pub virtual_display_state: Option<RemoteVirtualDisplayState>,
     pub monitors: Vec<RemoteMonitor>,
     pub display_streams: HashMap<u32, RemoteDisplayStream>,
     /// Present when the peer negotiated per-display stream quality controls.
@@ -347,6 +349,8 @@ pub enum EngineCommand {
     },
     /// 一键恢复远端主机原始分辨率与系统 DPI 缩放
     RestoreRemoteDisplay,
+    /// 控制远端 Windows 虚拟显示器（独占虚拟主屏 / 新增扩展虚拟副屏 / 关闭恢复 / 远程安装驱动）
+    VirtualDisplayCommand(VirtualDisplayAction),
     /// 发送 Windows 原生 Ctrl+Alt+Del 安全注意序列 (SAS，用于锁屏/登录页解锁)
     SendSecureAttentionSequence,
     /// 实时切换本次远控会话的隐私屏保遮挡或断开自动锁屏开关
@@ -1770,6 +1774,7 @@ async fn run_viewer_session_task(
             },
             display_state: None,
             privacy_state: None,
+            virtual_display_state: None,
             monitors: Vec::new(),
             display_streams: HashMap::new(),
             stream_qualities: (hello.protocol_version >= STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION)
@@ -1908,7 +1913,8 @@ async fn run_viewer_session_task(
                     *host_loss_for_recv.lock().unwrap() = Some((loss_pct, Instant::now()));
                 }
                 Ok(ControlMsg::FileTransferAvailable)
-                    if !assisted && hello.protocol_version >= DESKTOP_PROTOCOL_VERSION =>
+                    if !assisted
+                        && hello.protocol_version >= FILE_TRANSFER_DESKTOP_PROTOCOL_VERSION =>
                 {
                     if let SessionStatus::Connected(info) =
                         &mut ctrl_rx_state.lock().unwrap().session_status
@@ -1916,6 +1922,20 @@ async fn run_viewer_session_task(
                         info.file_transfer = Some(crate::file_transfer::Client::new(
                             file_connection.clone(),
                         ));
+                    }
+                    (ctrl_rx_wake)(GuiWake::StateChanged);
+                }
+                Ok(ControlMsg::VirtualDisplayState(vds))
+                    if !assisted
+                        && hello.protocol_version >= VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION =>
+                {
+                    {
+                        let mut st = ctrl_rx_state.lock().unwrap();
+                        if let SessionStatus::Connected(info) = &mut st.session_status {
+                            info.virtual_display_state = Some(vds);
+                        } else {
+                            break;
+                        }
                     }
                     (ctrl_rx_wake)(GuiWake::StateChanged);
                 }
@@ -2879,6 +2899,13 @@ async fn engine_loop(
                             let _ = sess.ctrl_tx.try_send(ControlMsg::RestoreOriginalDisplay);
                         }
                     }
+                    EngineCommand::VirtualDisplayCommand(action) => {
+                        if let Some(sess) = &rt.active_session {
+                            let _ = sess
+                                .ctrl_tx
+                                .try_send(ControlMsg::VirtualDisplayCommand(action));
+                        }
+                    }
                     EngineCommand::SendSecureAttentionSequence => {
                         if let Some(sess) = &rt.active_session {
                             let _ = sess
@@ -3365,9 +3392,9 @@ mod tests {
             display_height: 0,
             active_color_mode: ColorMode::BuildToLossless444,
         };
-        for version in [10, 11, 12, 13] {
+        for version in [10, 11, 12, 13, 14] {
             welcome.reason = Some(format!(
-                "桌面协议版本不匹配 (主控端=v13, 被控端=v{version}，请同步升级两端程序)"
+                "桌面协议版本不匹配 (主控端=v{DESKTOP_PROTOCOL_VERSION}, 被控端=v{version}，请同步升级两端程序)"
             ));
             let expected = (version < DESKTOP_PROTOCOL_VERSION).then_some(version);
             assert_eq!(legacy_host_version(&welcome), expected);
@@ -3411,6 +3438,7 @@ mod tests {
             telemetry: NetworkTelemetry::default(),
             display_state: None,
             privacy_state: None,
+            virtual_display_state: None,
             monitors: Vec::new(),
             display_streams: HashMap::new(),
             stream_qualities: None,

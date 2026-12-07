@@ -7,11 +7,11 @@ use my_remote_proto::{
     MAX_ADDITIONAL_DISPLAYS,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::{task::JoinSet, time::timeout};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DisplaySource {
     #[cfg(test)]
     Synthetic,
@@ -20,6 +20,8 @@ pub(super) enum DisplaySource {
     #[cfg(target_os = "macos")]
     MacOs(u32),
 }
+
+pub(super) type DisplayCatalog = Arc<RwLock<Vec<(RemoteMonitor, DisplaySource)>>>;
 
 impl DisplaySource {
     fn open(self) -> Result<Box<dyn ScreenCapturer>> {
@@ -78,6 +80,54 @@ pub(super) fn available() -> Vec<(RemoteMonitor, DisplaySource)> {
         .collect()
 }
 
+/// 动态重新枚举副屏列表并更新共享目录：保留仍在线副屏的原有 `id`，为新出现的虚拟屏分配最小空闲编号
+pub(super) fn refresh_catalog(catalog: &DisplayCatalog) -> Vec<RemoteMonitor> {
+    let fresh = available();
+    let mut guard = catalog.write().unwrap();
+    let mut used_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut updated: Vec<(RemoteMonitor, DisplaySource)> = Vec::with_capacity(fresh.len());
+
+    // 先保留已有副屏的稳定 id
+    let mut pending: Vec<(RemoteMonitor, DisplaySource)> = Vec::new();
+    for (mon, src) in fresh {
+        if let Some((old_mon, _)) = guard.iter().find(|(_, old_src)| *old_src == src) {
+            used_ids.insert(old_mon.id);
+            updated.push((
+                RemoteMonitor {
+                    id: old_mon.id,
+                    width: mon.width,
+                    height: mon.height,
+                },
+                src,
+            ));
+        } else {
+            pending.push((mon, src));
+        }
+    }
+
+    // 为新增副屏分配最小可用 id (2..=MAX_ADDITIONAL_DISPLAYS+1)
+    let max_id = MAX_ADDITIONAL_DISPLAYS as u32 + 1;
+    for (mon, src) in pending {
+        let Some(next_id) = (2..=max_id).find(|id| !used_ids.contains(id)) else {
+            break;
+        };
+        used_ids.insert(next_id);
+        updated.push((
+            RemoteMonitor {
+                id: next_id,
+                width: mon.width,
+                height: mon.height,
+            },
+            src,
+        ));
+    }
+
+    updated.sort_by_key(|(m, _)| m.id);
+    let list: Vec<RemoteMonitor> = updated.iter().map(|(m, _)| *m).collect();
+    *guard = updated;
+    list
+}
+
 pub(super) type InputArea = Arc<Mutex<Option<DisplayInputArea>>>;
 pub(super) type DisplayInputs = Arc<Mutex<HashMap<u32, InputArea>>>;
 
@@ -113,7 +163,7 @@ impl Drop for OpenDisplay {
 
 pub(super) async fn serve(
     conn: &QuicConnection,
-    catalog: &[(RemoteMonitor, DisplaySource)],
+    catalog: DisplayCatalog,
     inputs: DisplayInputs,
     settings: VideoSettings,
     files: Option<file_transfer::Server>,
@@ -123,7 +173,7 @@ pub(super) async fn serve(
         tokio::select! {
             incoming = conn.accept_bi() => {
                 let (send, mut recv) = incoming?;
-                let catalog = catalog.to_vec();
+                let catalog = catalog.clone();
                 let inputs = inputs.clone();
                 let settings = settings.clone();
                 let files = files.clone();
@@ -153,17 +203,19 @@ async fn stream(
     mut send: SendStream,
     mut recv: RecvStream,
     display_id: u32,
-    catalog: &[(RemoteMonitor, DisplaySource)],
+    catalog: &DisplayCatalog,
     inputs: DisplayInputs,
     settings: VideoSettings,
 ) -> Result<()> {
     let mut unexpected = [0u8; 1];
     let setup = async {
-        let (_, source) = catalog
+        let source = catalog
+            .read()
+            .unwrap()
             .iter()
             .find(|(monitor, _)| monitor.id == display_id)
+            .map(|(_, source)| *source)
             .context("副屏不在当前会话的显示器列表中")?;
-        let source = *source;
         let display = OpenDisplay::register(inputs, display_id)?;
         let capture = tokio::task::spawn_blocking(move || source.open()).await??;
         let size = capture.display_size();
@@ -246,14 +298,14 @@ mod tests {
                     }
                     Ok::<(), anyhow::Error>(())
                 };
-                let catalog = [(
+                let catalog = Arc::new(RwLock::new(vec![(
                     RemoteMonitor {
                         id: 2,
                         width: 320,
                         height: 180,
                     },
                     DisplaySource::Synthetic,
-                )];
+                )]));
                 let settings = VideoSettings {
                     mode: Arc::new(AtomicU8::new(super::super::color_mode_to_u8(
                         ColorMode::Yuv444,
@@ -273,7 +325,7 @@ mod tests {
                 let _file_scope = stop.drop_guard();
                 tokio::select! {
                     res = primary => res,
-                    res = serve(&conn, &catalog, host_inputs, settings, Some(files)) => res,
+                    res = serve(&conn, catalog, host_inputs, settings, Some(files)) => res,
                     _ = conn.closed() => Ok(()),
                 }
             });

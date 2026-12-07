@@ -836,13 +836,36 @@ impl HybridGuiController {
             return;
         };
 
-        if let Some(tabs) = self
-            .session_windows
-            .first_mut()
-            .and_then(|main| main.ui_state.display_tabs.as_mut())
-        {
-            tabs.detached
-                .retain(|request| request.stream(info).is_none_or(|s| s.frames.is_ok()));
+        if let Some(main) = self.session_windows.first_mut() {
+            let mut reset_to_primary = false;
+            if let Some(tabs) = main.ui_state.display_tabs.as_mut() {
+                // 若远端动态移除了某个虚拟副屏，立即关闭其独立窗口并将已选标签无缝切回主屏 1
+                let mut removed_detached = Vec::new();
+                tabs.detached.retain(|request| {
+                    let exists = info.monitors.iter().any(|m| m.id == request.id);
+                    let keep = exists && request.stream(info).is_none_or(|s| s.frames.is_ok());
+                    if !keep && !exists {
+                        removed_detached.push(request.id);
+                    }
+                    keep
+                });
+                for id in removed_detached {
+                    self.engine.send(EngineCommand::SetRemoteDisplayOpen {
+                        display_id: id,
+                        request_id: None,
+                    });
+                }
+                if let Some(sel) = tabs.selected {
+                    if !info.monitors.iter().any(|m| m.id == sel.id) {
+                        tabs.select(None, &self.engine);
+                        reset_to_primary = true;
+                    }
+                }
+            }
+            if reset_to_primary {
+                main.show_tab(None, Some(self.engine.frames.clone()));
+                main.window.request_redraw();
+            }
         }
         let detached: Vec<_> = self
             .session_windows

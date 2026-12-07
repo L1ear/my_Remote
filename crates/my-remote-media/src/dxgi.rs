@@ -3,10 +3,18 @@ use crate::win_vdd::{self, VirtualDisplayGuard};
 use crate::{CapturedFrame, ScreenCapturer};
 use anyhow::{Context, Result};
 use my_remote_proto::{DirtyRect, DisplayInputArea};
+use rayon::prelude::*;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::Interface;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::{
     Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
@@ -27,11 +35,247 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYSCREEN, WM_SYSCOMMAND,
 };
 
+const LINEAR_TO_SRGB_LUT_MAX: usize = 16_384;
+
+/// 预计算 IEEE-754 binary16 (FP16) → 非负有限 `f32` 查表（256 KiB 常驻缓存，热路径零分支）：
+/// scRGB 负值对应超 sRGB 广色域边界，直接钳制为 `0.0`；NaN 钳制为 `0.0`；+Inf 钳制为 `1000.0`。
+fn f16_to_f32_nonneg_lut() -> &'static [f32; 65_536] {
+    static LUT: OnceLock<Box<[f32; 65_536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([0.0f32; 65_536]);
+        for bits in 0u32..65_536u32 {
+            let b = bits as u16;
+            let sign = (b >> 15) & 1;
+            if sign != 0 {
+                table[bits as usize] = 0.0;
+                continue;
+            }
+            let exp = ((b >> 10) & 0x1F) as i32;
+            let mant = (b & 0x03FF) as u32;
+            let val = if exp == 0 {
+                if mant == 0 {
+                    0.0
+                } else {
+                    (mant as f32) * (1.0 / 16_777_216.0)
+                }
+            } else if exp == 31 {
+                if mant == 0 {
+                    1000.0
+                } else {
+                    0.0
+                }
+            } else {
+                let f_bits = (((exp - 15 + 127) as u32) << 23) | (mant << 13);
+                f32::from_bits(f_bits)
+            };
+            table[bits as usize] = val;
+        }
+        table
+    })
+}
+
+/// 预计算线性光 `[0.0, 1.0]` → IEC 61966-2-1 8-bit sRGB 查表（16 KiB 驻留 L1 缓存，全区间 ±0 LSB 精确）
+fn linear_to_srgb_u8_lut() -> &'static [u8; LINEAR_TO_SRGB_LUT_MAX + 1] {
+    static LUT: OnceLock<[u8; LINEAR_TO_SRGB_LUT_MAX + 1]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u8; LINEAR_TO_SRGB_LUT_MAX + 1];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let linear = i as f64 / LINEAR_TO_SRGB_LUT_MAX as f64;
+            let srgb = if linear <= 0.003_130_8 {
+                linear * 12.92
+            } else {
+                1.055 * linear.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+        table
+    })
+}
+
+/// 将单像素 Windows DWM 线性 scRGB FP16 (`R16G16B16A16_FLOAT`) 转换为标准 8-bit sRGB BGRA：
+/// - 按 Windows `DISPLAYCONFIG_SDR_WHITE_LEVEL` 倍率 (`sdr_white_scale = SDRWhiteLevel / 1000.0`) 还原白电平，
+///   确保标准 SDR 桌面 UI（`[0.0, 1.0]`）100% 保真不发灰、不过曝；
+/// - 对超出 SDR 峰值的真实 HDR 高光（`max_c > 1.0`）执行色相保持的等比压缩（`c / max_c`），避免单通道硬截断偏黄/偏青。
+#[inline(always)]
+fn fp16_scrgb_pixel_to_bgra(
+    src8: &[u8],
+    inv_white: f32,
+    f16_lut: &[f32; 65_536],
+    srgb_lut: &[u8; LINEAR_TO_SRGB_LUT_MAX + 1],
+) -> [u8; 4] {
+    let r_bits = u16::from_le_bytes([src8[0], src8[1]]) as usize;
+    let g_bits = u16::from_le_bytes([src8[2], src8[3]]) as usize;
+    let b_bits = u16::from_le_bytes([src8[4], src8[5]]) as usize;
+
+    let mut r = f16_lut[r_bits] * inv_white;
+    let mut g = f16_lut[g_bits] * inv_white;
+    let mut b = f16_lut[b_bits] * inv_white;
+
+    let max_c = r.max(g).max(b);
+    if max_c > 1.0 {
+        let scale = 1.0 / max_c;
+        r *= scale;
+        g *= scale;
+        b *= scale;
+    }
+
+    let scale_idx = LINEAR_TO_SRGB_LUT_MAX as f32;
+    let ri = ((r * scale_idx) + 0.5) as usize;
+    let gi = ((g * scale_idx) + 0.5) as usize;
+    let bi = ((b * scale_idx) + 0.5) as usize;
+    [
+        srgb_lut[bi.min(LINEAR_TO_SRGB_LUT_MAX)],
+        srgb_lut[gi.min(LINEAR_TO_SRGB_LUT_MAX)],
+        srgb_lut[ri.min(LINEAR_TO_SRGB_LUT_MAX)],
+        255,
+    ]
+}
+
+#[inline]
+fn convert_fp16_row_to_bgra(
+    src_row: &[u8],
+    dst_row: &mut [u8],
+    inv_white: f32,
+    f16_lut: &[f32; 65_536],
+    srgb_lut: &[u8; LINEAR_TO_SRGB_LUT_MAX + 1],
+) {
+    for (src_px, dst_px) in src_row.chunks_exact(8).zip(dst_row.chunks_exact_mut(4)) {
+        let bgra = fp16_scrgb_pixel_to_bgra(src_px, inv_white, f16_lut, srgb_lut);
+        dst_px.copy_from_slice(&bgra);
+    }
+}
+
+fn wide_str_eq(a: &[u16], b: &[u16]) -> bool {
+    let al = a.iter().position(|&c| c == 0).unwrap_or(a.len());
+    let bl = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    al == bl
+        && a[..al]
+            .iter()
+            .zip(&b[..bl])
+            .all(|(&x, &y)| x.to_ascii_lowercase() == y.to_ascii_lowercase())
+}
+
+trait U16AsciiLower {
+    fn to_ascii_lowercase(self) -> u16;
+}
+
+impl U16AsciiLower for u16 {
+    #[inline]
+    fn to_ascii_lowercase(self) -> u16 {
+        if (b'A' as u16..=b'Z' as u16).contains(&self) {
+            self + 32
+        } else {
+            self
+        }
+    }
+}
+
+/// 查询指定 GDI 显示器（如 `\\.\DISPLAY1`）当前的 Windows HDR「SDR 内容亮度」白电平倍率：
+/// - `SDRWhiteLevel = 1000` 对应 80 nits（scRGB 1.0）；
+/// - 例如滑块处于 240 nits 时返回 `3.0`，将 DWM scRGB 浮点值除以该倍率即可无损还原标准 SDR 亮度。
+fn query_sdr_white_scale(gdi_device_name: &[u16; 32]) -> f32 {
+    unsafe {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).0
+            != 0
+            || path_count == 0
+        {
+            return 1.0;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .0 != 0
+        {
+            return 1.0;
+        }
+        paths.truncate(path_count as usize);
+
+        for path in &paths {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut src_name.header) != 0 {
+                continue;
+            }
+            if !wide_str_eq(&src_name.viewGdiDeviceName, gdi_device_name) {
+                continue;
+            }
+            let mut sdr_white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                    size: size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                SDRWhiteLevel: 1000,
+            };
+            if DisplayConfigGetDeviceInfo(&mut sdr_white.header) == 0 && sdr_white.SDRWhiteLevel > 0
+            {
+                return (sdr_white.SDRWhiteLevel as f32 / 1000.0).clamp(0.5, 16.0);
+            }
+        }
+        1.0
+    }
+}
+
+fn is_hdr_color_space(cs: DXGI_COLOR_SPACE_TYPE) -> bool {
+    cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        || cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+}
+
+fn create_staging_texture(
+    device: &ID3D11Device,
+    raw_w: u32,
+    raw_h: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: raw_w,
+        Height: raw_h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut staging = None;
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+    }
+    staging.context("staging texture missing")
+}
+
 struct DxgiCore {
+    device: ID3D11Device,
     duplication: IDXGIOutputDuplication,
     rect: RECT,
+    device_name: [u16; 32],
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
+    staging_format: DXGI_FORMAT,
+    is_hdr: bool,
+    sdr_white_scale: f32,
+    last_white_level_check: Instant,
     width: u32,
     height: u32,
     rotation: DXGI_MODE_ROTATION,
@@ -257,16 +501,17 @@ fn bytes_all_zero(slice: &[u8]) -> bool {
         && suffix.iter().all(|&b| b == 0)
 }
 
-/// 快速检测已映射的 D3D11 BGRA 表面是否全零 (`0x00000000`，含 Alpha=0)：
-/// - 正常 Windows DWM 合成帧首像素 Alpha 即为 `0xFF`，第 1 次 u64 比较即返回 `false`（~1ns）；
+/// 快速检测已映射的 D3D11 表面是否全零（支持 4B/px BGRA8 与 8B/px FP16）：
+/// - 正常 Windows DWM 合成帧首像素 Alpha 非零（BGRA8 为 `0xFF`，FP16 为 `0x3C00`），第 1 次 u64 比较即返回 `false`（~1ns）；
 /// - 仅在 DXGI 刚重建或虚拟显示器/MPO 切换吐出未初始化全零黑表面时返回 `true`，杜绝闪黑帧！
 unsafe fn mapped_surface_is_all_zero(
     ptr: *const u8,
     width: u32,
     height: u32,
     row_pitch: usize,
+    bytes_per_pixel: usize,
 ) -> bool {
-    let row_bytes = (width as usize) * 4;
+    let row_bytes = (width as usize) * bytes_per_pixel;
     for y in 0..(height as usize) {
         let row = std::slice::from_raw_parts(ptr.add(y * row_pitch), row_bytes);
         if !bytes_all_zero(row) {
@@ -356,10 +601,48 @@ impl DxgiCore {
                 Some(&mut context),
             )?;
             let device = device.context("D3D11 device missing")?;
-            let duplication = output
-                .cast::<IDXGIOutput1>()?
-                .DuplicateOutput(&device)
-                .context("DuplicateOutput 失败")?;
+            let color_space = output
+                .cast::<IDXGIOutput6>()
+                .ok()
+                .and_then(|o6| o6.GetDesc1().ok())
+                .map(|d1| d1.ColorSpace)
+                .unwrap_or(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            let output_is_hdr = is_hdr_color_space(color_space);
+
+            // 优先使用 DXGI 1.5 `DuplicateOutput1`：
+            // - HDR / Windows 11 ACM 显示器请求 `R16G16B16A16_FLOAT` 原生线性 scRGB，避免传统 `DuplicateOutput` 强转 8-bit 过曝发白；
+            // - 普通 SDR 显示器优先 `B8G8R8A8_UNORM` 保持零开销直拷路径；
+            // - 旧版 Windows 回退至 `IDXGIOutput1::DuplicateOutput`。
+            let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+                let preferred = if output_is_hdr {
+                    [
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ]
+                } else {
+                    [
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    ]
+                };
+                match output5.DuplicateOutput1(&device, 0, &preferred) {
+                    Ok(dupl) => dupl,
+                    Err(e) => {
+                        tracing::debug!(
+                            "DuplicateOutput1 失败 ({e:?})，回退至 IDXGIOutput1::DuplicateOutput"
+                        );
+                        output
+                            .cast::<IDXGIOutput1>()?
+                            .DuplicateOutput(&device)
+                            .context("DuplicateOutput 失败")?
+                    }
+                }
+            } else {
+                output
+                    .cast::<IDXGIOutput1>()?
+                    .DuplicateOutput(&device)
+                    .context("DuplicateOutput 失败")?
+            };
             let mode = duplication.GetDesc();
             let width = (rect.right - rect.left) as u32;
             let height = (rect.bottom - rect.top) as u32;
@@ -372,27 +655,38 @@ impl DxgiCore {
             } else {
                 (width, height)
             };
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: raw_w,
-                Height: raw_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..Default::default()
+            let initial_format = if output_is_hdr
+                || mode.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
             };
-            let mut staging = None;
-            device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = create_staging_texture(&device, raw_w, raw_h, initial_format)?;
+            let sdr_white_scale = if output_is_hdr || initial_format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            {
+                let scale = query_sdr_white_scale(&desc.DeviceName);
+                tracing::info!(
+                    "检测到 Windows HDR / 广色域输出 (ColorSpace={:?}, SDR白电平={:.0} nits / {:.2}x)，已启用 FP16 scRGB → SDR 自动色调映射",
+                    color_space,
+                    scale * 80.0,
+                    scale
+                );
+                scale
+            } else {
+                1.0
+            };
             return Ok(Self {
+                device,
                 duplication,
                 rect,
+                device_name: desc.DeviceName,
                 context: context.context("D3D11 context missing")?,
-                staging: staging.context("staging texture missing")?,
+                staging,
+                staging_format: initial_format,
+                is_hdr: output_is_hdr || initial_format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+                sdr_white_scale,
+                last_white_level_check: Instant::now(),
                 width,
                 height,
                 rotation: mode.Rotation,
@@ -467,7 +761,7 @@ impl DxgiCore {
             self.rotation,
             DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
         );
-        let use_partial = !self.first
+        let mut use_partial = !self.first
             && *has_valid_cache
             && identity_rot
             && !dirty_rects.is_empty()
@@ -477,10 +771,7 @@ impl DxgiCore {
         unsafe {
             texture.GetDesc(&mut desc);
             self.staging.GetDesc(&mut staging_desc);
-            if desc.Width != staging_desc.Width
-                || desc.Height != staging_desc.Height
-                || desc.Format != staging_desc.Format
-            {
+            if desc.Width != staging_desc.Width || desc.Height != staging_desc.Height {
                 tracing::info!(
                     "检测到 DXGI 显示模式变化 ({}×{} -> {}×{})，准备无断连热重建采集器...",
                     staging_desc.Width,
@@ -489,6 +780,39 @@ impl DxgiCore {
                     desc.Height
                 );
                 return Ok(UpdateOutcome::ModeChanged);
+            }
+            if desc.Format != staging_desc.Format {
+                if matches!(
+                    desc.Format,
+                    DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT
+                ) {
+                    tracing::info!(
+                        "检测到 DXGI 帧像素格式变化 ({:?} -> {:?})，原地重建暂存纹理",
+                        staging_desc.Format,
+                        desc.Format
+                    );
+                    self.staging =
+                        create_staging_texture(&self.device, desc.Width, desc.Height, desc.Format)?;
+                    self.staging_format = desc.Format;
+                    self.is_hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    if self.is_hdr {
+                        self.sdr_white_scale = query_sdr_white_scale(&self.device_name);
+                        self.last_white_level_check = Instant::now();
+                    }
+                    use_partial = false;
+                } else {
+                    tracing::info!(
+                        "检测到不支持的 DXGI 帧格式 ({:?})，准备重建采集器...",
+                        desc.Format
+                    );
+                    return Ok(UpdateOutcome::ModeChanged);
+                }
+            }
+
+            let is_fp16 = self.staging_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if is_fp16 && self.last_white_level_check.elapsed() >= Duration::from_secs(1) {
+                self.sdr_white_scale = query_sdr_white_scale(&self.device_name);
+                self.last_white_level_check = Instant::now();
             }
 
             if use_partial {
@@ -519,6 +843,7 @@ impl DxgiCore {
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
 
+            let src_bpp = if is_fp16 { 8usize } else { 4usize };
             // 全帧拷贝时拦截未初始化全零表面（DXGI 重建首帧 LastPresentTime==0 或虚拟屏/MPO 过渡帧常为全 0x00000000）
             if !use_partial
                 && mapped_surface_is_all_zero(
@@ -526,6 +851,7 @@ impl DxgiCore {
                     desc.Width,
                     desc.Height,
                     mapped.RowPitch as usize,
+                    src_bpp,
                 )
             {
                 self.context.Unmap(&self.staging, 0);
@@ -539,7 +865,66 @@ impl DxgiCore {
             }
 
             let dst_stride = (self.width as usize) * 4;
-            if use_partial {
+            if is_fp16 {
+                let f16_lut = f16_to_f32_nonneg_lut();
+                let srgb_lut = linear_to_srgb_u8_lut();
+                let inv_white = 1.0 / self.sdr_white_scale.max(0.5);
+                let src_base = mapped.pData.cast::<u8>();
+                let src_pitch = mapped.RowPitch as usize;
+
+                if use_partial {
+                    for r in &dirty_rects {
+                        let row_px = r.width as usize;
+                        let src_x_off = (r.x as usize) * 8;
+                        let dst_x_off = (r.x as usize) * 4;
+                        for dy in 0..(r.height as usize) {
+                            let y = (r.y as usize) + dy;
+                            let src_row = std::slice::from_raw_parts(
+                                src_base.add(y * src_pitch + src_x_off),
+                                row_px * 8,
+                            );
+                            let dst_start = y * dst_stride + dst_x_off;
+                            convert_fp16_row_to_bgra(
+                                src_row,
+                                &mut bgra_cache[dst_start..dst_start + row_px * 4],
+                                inv_white,
+                                f16_lut,
+                                srgb_lut,
+                            );
+                        }
+                    }
+                } else if identity_rot {
+                    let row_src_bytes = (desc.Width as usize) * 8;
+                    let total_src_bytes = src_pitch * (desc.Height as usize);
+                    let src_all = std::slice::from_raw_parts(src_base, total_src_bytes);
+                    bgra_cache
+                        .par_chunks_exact_mut(dst_stride)
+                        .enumerate()
+                        .for_each(|(y, dst_row)| {
+                            let off = y * src_pitch;
+                            let src_row = &src_all[off..off + row_src_bytes];
+                            convert_fp16_row_to_bgra(src_row, dst_row, inv_white, f16_lut, srgb_lut);
+                        });
+                } else {
+                    for y in 0..desc.Height as usize {
+                        let row = std::slice::from_raw_parts(
+                            src_base.add(y * src_pitch),
+                            (desc.Width as usize) * 8,
+                        );
+                        for (x, pixel) in row.chunks_exact(8).enumerate() {
+                            let (dx, dy) = match self.rotation {
+                                DXGI_MODE_ROTATION_ROTATE90 => (self.width as usize - 1 - y, x),
+                                DXGI_MODE_ROTATION_ROTATE270 => (y, self.height as usize - 1 - x),
+                                _ => (self.width as usize - 1 - x, self.height as usize - 1 - y),
+                            };
+                            let start = (dy * self.width as usize + dx) * 4;
+                            let bgra =
+                                fp16_scrgb_pixel_to_bgra(pixel, inv_white, f16_lut, srgb_lut);
+                            bgra_cache[start..start + 4].copy_from_slice(&bgra);
+                        }
+                    }
+                }
+            } else if use_partial {
                 for r in &dirty_rects {
                     let row_bytes = (r.width as usize) * 4;
                     let x_off = (r.x as usize) * 4;
@@ -1036,23 +1421,126 @@ impl ScreenCapturer for DxgiCapturer {
     fn latest_bgra(&self) -> &[u8] {
         self.cached_bgra()
     }
+
+    fn is_hdr_active(&self) -> bool {
+        self.dxgi.as_ref().is_some_and(|c| c.is_hdr)
+    }
+
+    fn is_auto_virtual_display_active(&self) -> bool {
+        self.vdd_guard.is_some()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn encode_f16(v: f32) -> u16 {
+        if v <= 0.0 {
+            return 0;
+        }
+        let bits = v.to_bits();
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = (bits >> 13) & 0x03FF;
+        if exp <= 0 {
+            0
+        } else if exp >= 31 {
+            0x7C00
+        } else {
+            ((exp as u16) << 10) | (mant as u16)
+        }
+    }
+
     #[test]
     fn mapped_surface_all_zero_guard_detects_uninitialized_frames() {
         let mut buf = vec![0u8; 64 * 16 * 4];
         unsafe {
-            assert!(mapped_surface_is_all_zero(buf.as_ptr(), 64, 16, 64 * 4));
+            assert!(mapped_surface_is_all_zero(buf.as_ptr(), 64, 16, 64 * 4, 4));
         }
         // 即使全黑桌面，DWM 合成后的像素 Alpha 也是 255，不会被误拦
         buf[3] = 255;
         unsafe {
-            assert!(!mapped_surface_is_all_zero(buf.as_ptr(), 64, 16, 64 * 4));
+            assert!(!mapped_surface_is_all_zero(buf.as_ptr(), 64, 16, 64 * 4, 4));
         }
+
+        // FP16 (8 bytes/pixel) 全零检测
+        let mut fp16_buf = vec![0u8; 32 * 8 * 8];
+        unsafe {
+            assert!(mapped_surface_is_all_zero(
+                fp16_buf.as_ptr(),
+                32,
+                8,
+                32 * 8,
+                8
+            ));
+        }
+        // Alpha = 1.0f16 (0x3C00)
+        fp16_buf[6] = 0x00;
+        fp16_buf[7] = 0x3C;
+        unsafe {
+            assert!(!mapped_surface_is_all_zero(
+                fp16_buf.as_ptr(),
+                32,
+                8,
+                32 * 8,
+                8
+            ));
+        }
+    }
+
+    #[test]
+    fn fp16_scrgb_sdr_white_level_normalization_prevents_overexposure() {
+        let f16_lut = f16_to_f32_nonneg_lut();
+        let srgb_lut = linear_to_srgb_u8_lut();
+
+        // 模拟 Windows HDR 240 nits（SDRWhiteLevel = 3000 -> 3.0x）：
+        // 1) sRGB 中灰 #808080 线性值 ≈ 0.21586，在 240 nits HDR 桌面里 scRGB 为 0.21586 * 3.0 ≈ 0.6476；
+        //    传统 DuplicateOutput 未除以 3.0 会把它错误映射成 210+（严重发白），
+        //    归一化后必须精确还原为 128 (±1)！
+        let mid_lin = ((128.0f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+        let scrgb_mid = encode_f16(mid_lin * 3.0);
+        let mut px = [0u8; 8];
+        px[0..2].copy_from_slice(&scrgb_mid.to_le_bytes());
+        px[2..4].copy_from_slice(&scrgb_mid.to_le_bytes());
+        px[4..6].copy_from_slice(&scrgb_mid.to_le_bytes());
+        px[6..8].copy_from_slice(&0x3C00u16.to_le_bytes());
+
+        let out_mid = fp16_scrgb_pixel_to_bgra(&px, 1.0 / 3.0, f16_lut, srgb_lut);
+        assert!(
+            (127..=129).contains(&out_mid[0])
+                && out_mid[0] == out_mid[1]
+                && out_mid[1] == out_mid[2]
+                && out_mid[3] == 255,
+            "240 nits HDR 中灰应精确还原至 128，实测 {out_mid:?}"
+        );
+
+        // 2) SDR 纯白 (3.0 in scRGB at 240 nits) 必须精确还原为 255（不发灰）
+        let scrgb_white = encode_f16(3.0);
+        px[0..2].copy_from_slice(&scrgb_white.to_le_bytes());
+        px[2..4].copy_from_slice(&scrgb_white.to_le_bytes());
+        px[4..6].copy_from_slice(&scrgb_white.to_le_bytes());
+        let out_white = fp16_scrgb_pixel_to_bgra(&px, 1.0 / 3.0, f16_lut, srgb_lut);
+        assert_eq!(out_white, [255, 255, 255, 255]);
+
+        // 3) 真实 HDR 高光（红 6.0、绿 3.0、蓝 0.75 @ 240 nits -> 归一化 2.0, 1.0, 0.25）
+        //    保持色相比率（R=255, G≈188, B≈99），不因单通道截断变惨黄 (255, 255, x)
+        let hr = encode_f16(6.0);
+        let hg = encode_f16(3.0);
+        let hb = encode_f16(0.75);
+        px[0..2].copy_from_slice(&hr.to_le_bytes());
+        px[2..4].copy_from_slice(&hg.to_le_bytes());
+        px[4..6].copy_from_slice(&hb.to_le_bytes());
+        let out_hdr = fp16_scrgb_pixel_to_bgra(&px, 1.0 / 3.0, f16_lut, srgb_lut);
+        assert_eq!(out_hdr[2], 255, "峰值红通道应保持 255");
+        assert!(
+            (184..=192).contains(&out_hdr[1]),
+            "绿通道应按色相保持缩放到线性 0.5 (sRGB ~188)，实测 {}",
+            out_hdr[1]
+        );
+        assert!(
+            out_hdr[0] < out_hdr[1],
+            "蓝通道应保持低于绿通道，实测 {out_hdr:?}"
+        );
     }
 
     #[test]

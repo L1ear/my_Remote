@@ -22,7 +22,10 @@ use egui::{
     Response, Rounding, Sense, Shape, Stroke, Ui, Vec2,
 };
 use my_remote_media::cursor_capture::ResolvedCursor;
-use my_remote_proto::{ColorMode, InputEvent, LinkMode, PlatformOs, StandardCursor, StreamQuality};
+use my_remote_proto::{
+    ColorMode, InputEvent, LinkMode, PlatformOs, StandardCursor, StreamQuality,
+    VirtualDisplayAction, VirtualDisplayMode,
+};
 use std::time::Duration;
 
 pub fn render_remote_hud(
@@ -2302,6 +2305,19 @@ fn render_display_popover(
                             ui_state.hud.show_display = false;
                         }
                         widgets::badge(ui, Lead::Dot, &cur_res_badge, CYAN());
+                        if show_remote_settings
+                            && info
+                                .virtual_display_state
+                                .as_ref()
+                                .is_some_and(|v| v.primary_is_hdr)
+                        {
+                            let r_hdr = widgets::badge(ui, Lead::None, "HDR→SDR", GREEN());
+                            widgets::tip(
+                                r_hdr,
+                                "检测到远端开启 HDR，已自动启用 FP16 → SDR 色调映射防止画面过亮",
+                                None,
+                            );
+                        }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             widgets::icon_at(ui, Icon::Monitor, 14.0, ACCENT_TEXT());
@@ -2390,11 +2406,15 @@ fn render_display_popover(
                         });
                     });
 
+                    let has_vdd_panel = info
+                        .virtual_display_state
+                        .as_ref()
+                        .is_some_and(|v| v.supported);
                     let inner_w = ui.available_width();
                     let col_w = ((inner_w - 14.0) * 0.5).max(120.0);
                     egui::ScrollArea::vertical()
                         .id_source("hud_res_modes_scroll")
-                        .max_height(132.0)
+                        .max_height(if has_vdd_panel { 104.0 } else { 132.0 })
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 5.0;
@@ -2520,6 +2540,173 @@ fn render_display_popover(
                                 TEXT_3(),
                             );
                         });
+                }
+
+                if show_remote_settings {
+                    if let Some(vdd) = info.virtual_display_state.as_ref().filter(|v| v.supported) {
+                        widgets::divider(ui, 1.0);
+                        let (vdd_badge, vdd_col) = if vdd.driver_installing {
+                            ("安装驱动中".to_string(), AMBER())
+                        } else if !vdd.driver_ready {
+                            ("未安装驱动".to_string(), AMBER())
+                        } else {
+                            match vdd.mode {
+                                VirtualDisplayMode::Exclusive => {
+                                    let ext = vdd.virtual_count.saturating_sub(1);
+                                    if ext > 0 {
+                                        (format!("独占虚拟屏 +{ext}副屏"), GREEN())
+                                    } else {
+                                        ("独占虚拟屏".to_string(), GREEN())
+                                    }
+                                }
+                                VirtualDisplayMode::Extended => {
+                                    (format!("已扩展 {} 块副屏", vdd.virtual_count), CYAN())
+                                }
+                                VirtualDisplayMode::AutoFallback => {
+                                    ("无头虚拟屏兜底".to_string(), CYAN())
+                                }
+                                VirtualDisplayMode::Off => (
+                                    vdd.driver_version
+                                        .clone()
+                                        .unwrap_or_else(|| "已就绪".to_string()),
+                                    TEXT_3(),
+                                ),
+                            }
+                        };
+
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                widgets::badge(ui, Lead::Dot, &vdd_badge, vdd_col);
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    widgets::text(ui, "远端虚拟显示器", semibold(12.0), TEXT_2());
+                                });
+                            });
+                        });
+
+                        if !vdd.driver_ready {
+                            widgets::para(
+                                ui,
+                                "安装 WHQL 虚拟屏驱动后，可一键切入干净 SDR 独占虚拟主屏（屏蔽物理屏/旧屏）或动态新增虚拟扩展副屏。",
+                                font(11.0),
+                                TEXT_3(),
+                            );
+                            if vdd.can_install_driver {
+                                ui.add_enabled_ui(!vdd.driver_installing, |ui| {
+                                    let label = if vdd.driver_installing {
+                                        "正在远端下载并安装驱动..."
+                                    } else {
+                                        "在远端一键安装虚拟屏驱动"
+                                    };
+                                    if compact_pill_btn(
+                                        ui,
+                                        label,
+                                        !vdd.driver_installing,
+                                        ACCENT_TEXT(),
+                                    )
+                                    .clicked()
+                                    {
+                                        engine.send(EngineCommand::VirtualDisplayCommand(
+                                            VirtualDisplayAction::InstallDriver,
+                                        ));
+                                    }
+                                });
+                            }
+                        } else {
+                            let is_exclusive = vdd.mode == VirtualDisplayMode::Exclusive;
+                            let can_add_ext = vdd.virtual_count < vdd.max_virtual_displays;
+                            let has_removable_ext = (vdd.mode == VirtualDisplayMode::Extended
+                                && vdd.virtual_count > 0)
+                                || (is_exclusive && vdd.virtual_count > 1);
+                            let has_session_vdd = matches!(
+                                vdd.mode,
+                                VirtualDisplayMode::Exclusive | VirtualDisplayMode::Extended
+                            );
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                let r_excl = compact_pill_btn(
+                                    ui,
+                                    if is_exclusive {
+                                        "仅用虚拟屏 · 已开启"
+                                    } else {
+                                        "仅用虚拟屏"
+                                    },
+                                    is_exclusive,
+                                    GREEN(),
+                                );
+                                if r_excl.clicked() {
+                                    if is_exclusive {
+                                        engine.send(EngineCommand::VirtualDisplayCommand(
+                                            VirtualDisplayAction::DisableAll,
+                                        ));
+                                    } else {
+                                        engine.send(EngineCommand::VirtualDisplayCommand(
+                                            VirtualDisplayAction::EnableExclusive {
+                                                width: local_monitor_px.map(|(w, _)| w),
+                                                height: local_monitor_px.map(|(_, h)| h),
+                                            },
+                                        ));
+                                    }
+                                }
+                                widgets::tip(
+                                    r_excl,
+                                    "独占干净 SDR 虚拟主屏并临时屏蔽原物理屏/旧屏，自动适配本机分辨率，断开自动恢复",
+                                    None,
+                                );
+
+                                ui.add_enabled_ui(can_add_ext, |ui| {
+                                    let r_add = compact_pill_btn(
+                                        ui,
+                                        "+ 虚拟副屏",
+                                        false,
+                                        CYAN(),
+                                    );
+                                    if r_add.clicked() {
+                                        engine.send(EngineCommand::VirtualDisplayCommand(
+                                            VirtualDisplayAction::AddExtendedDisplay,
+                                        ));
+                                    }
+                                    widgets::tip(
+                                        r_add,
+                                        "保留主屏不变，动态新增一块虚拟扩展副屏（顶部多屏标签可切换或右键独立开窗）",
+                                        None,
+                                    );
+                                });
+
+                                if has_removable_ext {
+                                    let r_rm = compact_pill_btn(ui, "移除副屏", false, TEXT_2());
+                                    if r_rm.clicked() {
+                                        engine.send(EngineCommand::VirtualDisplayCommand(
+                                            VirtualDisplayAction::RemoveLastExtendedDisplay,
+                                        ));
+                                    }
+                                }
+
+                                if has_session_vdd {
+                                    let r_off =
+                                        compact_pill_btn(ui, "恢复原显示器", false, AMBER());
+                                    if r_off.clicked() {
+                                        engine.send(EngineCommand::VirtualDisplayCommand(
+                                            VirtualDisplayAction::DisableAll,
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+
+                        if let Some(notice) = &vdd.last_notice {
+                            Frame::none()
+                                .fill(INSET())
+                                .stroke(Stroke::new(1.0_f32, alpha(CYAN(), 75)))
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(Margin::symmetric(9.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    widgets::para(ui, notice, font(11.0), TEXT_2());
+                                });
+                        }
+                    }
                 }
 
                 widgets::divider(ui, 1.0);

@@ -212,6 +212,18 @@ fn mock_connected_info() -> ConnectedSessionInfo {
         },
         display_state: None,
         privacy_state: None,
+        virtual_display_state: Some(my_remote_proto::RemoteVirtualDisplayState {
+            supported: true,
+            driver_ready: true,
+            driver_installing: false,
+            driver_version: Some("v0.45".to_string()),
+            mode: my_remote_proto::VirtualDisplayMode::Off,
+            virtual_count: 0,
+            max_virtual_displays: 3,
+            can_install_driver: true,
+            primary_is_hdr: false,
+            last_notice: None,
+        }),
         monitors: Vec::new(),
         display_streams: Default::default(),
         stream_qualities: Some(Default::default()),
@@ -652,6 +664,9 @@ fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
                 system_dark: true,
             },
         );
+        // 避免受本机 %APPDATA% 真实用户偏好（如全屏自动隐藏/默认收起悬浮窗）污染测试确定性
+        state.hud.expanded = true;
+        state.hud.auto_hide_fullscreen = false;
         let mut run = |events| {
             ctx.run(
                 egui::RawInput {
@@ -715,6 +730,127 @@ fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
         );
         assert!(state.window_cmd.is_none());
         assert!(!state.hud.show_display);
+    }
+}
+
+#[test]
+fn headless_session_virtual_display_and_hdr_popover_smoke_test() {
+    let snap = mock_populated_snapshot();
+    let engine = dummy_engine(snap.clone());
+    let modes = [
+        (false, my_remote_proto::VirtualDisplayMode::Off, 0, true),
+        (true, my_remote_proto::VirtualDisplayMode::Off, 0, true),
+        (true, my_remote_proto::VirtualDisplayMode::Exclusive, 1, false),
+        (true, my_remote_proto::VirtualDisplayMode::Extended, 2, false),
+    ];
+
+    for (driver_ready, mode, count, hdr) in modes {
+        let mut info = mock_connected_info();
+        info.virtual_display_state = Some(my_remote_proto::RemoteVirtualDisplayState {
+            supported: true,
+            driver_ready,
+            driver_installing: false,
+            driver_version: driver_ready.then(|| "v0.45".to_string()),
+            mode,
+            virtual_count: count,
+            max_virtual_displays: 3,
+            can_install_driver: true,
+            primary_is_hdr: hdr,
+            last_notice: Some("状态正常".to_string()),
+        });
+
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx);
+        theme::configure_theme(&ctx);
+        let mut state = state::UiLocalState::new_session(
+            &snap.config,
+            None,
+            state::AppearanceState {
+                theme_mode: state::ThemeMode::Dark,
+                accent: theme::AccentPreset::Cyan,
+                system_dark: true,
+            },
+        );
+        state.hud.expanded = true;
+        state.hud.auto_hide_fullscreen = false;
+        state.hud.show_display = true;
+
+        fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        collect_shape_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                render_session_overlay(
+                    ctx,
+                    &info,
+                    &mut state,
+                    &engine,
+                    false,
+                    Some((2560, 1440)),
+                    PhysicalSize::new(1280, 800),
+                );
+            },
+        );
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |ctx| {
+                render_session_overlay(
+                    ctx,
+                    &info,
+                    &mut state,
+                    &engine,
+                    false,
+                    Some((2560, 1440)),
+                    PhysicalSize::new(1280, 800),
+                );
+            },
+        );
+        let mut texts = Vec::new();
+        for s in &out.shapes {
+            collect_shape_texts(&s.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|t| t == "远端虚拟显示器"),
+            "missing 远端虚拟显示器 in {texts:?}"
+        );
+        if hdr {
+            assert!(texts.iter().any(|t| t == "HDR→SDR"));
+        }
+        if !driver_ready {
+            assert!(texts.iter().any(|t| t == "在远端一键安装虚拟屏驱动"));
+        } else {
+            assert!(texts.iter().any(|t| t == "+ 虚拟副屏"));
+            if mode == my_remote_proto::VirtualDisplayMode::Exclusive {
+                assert!(texts.iter().any(|t| t == "仅用虚拟屏 · 已开启"));
+                assert!(texts.iter().any(|t| t == "恢复原显示器"));
+            } else if mode == my_remote_proto::VirtualDisplayMode::Extended {
+                assert!(texts.iter().any(|t| t == "移除副屏"));
+                assert!(texts.iter().any(|t| t == "恢复原显示器"));
+            }
+        }
     }
 }
 

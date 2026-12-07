@@ -60,6 +60,16 @@ pub trait ScreenCapturer: Send {
     fn latest_bgra(&self) -> &[u8] {
         &[]
     }
+
+    /// 当前采集的显示输出是否处于 HDR / 广色域线性模式（并已自动启用 FP16 → SDR 色调映射）
+    fn is_hdr_active(&self) -> bool {
+        false
+    }
+
+    /// 当前采集器是否因无活动物理显示器而自动挂载了兜底虚拟显示器
+    fn is_auto_virtual_display_active(&self) -> bool {
+        false
+    }
 }
 
 /// 跨平台合成 2K 代码编辑器测试源（用于无显示器 CI 与 P2P 4:4:4 链路压测）
