@@ -392,6 +392,11 @@ pub enum EngineCommand {
     DismissPasswordPrompt,
     DismissToast,
     RemoveSavedPeer(String),
+    /// [内部] 私人网络首次通过 CA 校验后持久钉扎目标设备的 TLS 身份证书指纹
+    PinMeshPeerFingerprint {
+        virtual_ipv4: String,
+        fingerprint: String,
+    },
     Shutdown,
 }
 
@@ -543,6 +548,8 @@ struct ActiveShare {
 enum ViewerRequest {
     Mesh {
         target_addr: SocketAddr,
+        network_token: String,
+        expected_fingerprint: Option<String>,
         auth_token: String,
         password_supplied: bool,
     },
@@ -554,6 +561,7 @@ enum ViewerRequest {
 
 struct EngineRuntime {
     config: AppConfig,
+    cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     state: Arc<Mutex<EngineUiSnapshot>>,
     frames: Arc<Mutex<FrameBufferState>>,
     input_tx: Arc<RwLock<Option<mpsc::Sender<InputEvent>>>>,
@@ -959,11 +967,20 @@ impl EngineRuntime {
                             peer_addr: peer_addr.to_string(),
                         };
                     }
-                    HostStatusEvent::ClientDisconnected { .. } => {
-                        st.host_status = HostServiceStatus::Listening {
-                            addr: want_addr.to_string(),
-                            require_password,
+                    HostStatusEvent::ClientDisconnected { peer_addr, .. } => {
+                        let is_active_peer = match &st.host_status {
+                            HostServiceStatus::UnderControl {
+                                peer_addr: cur_peer,
+                                ..
+                            } => *cur_peer == peer_addr.to_string(),
+                            _ => true,
                         };
+                        if is_active_peer {
+                            st.host_status = HostServiceStatus::Listening {
+                                addr: want_addr.to_string(),
+                                require_password,
+                            };
+                        }
                     }
                     HostStatusEvent::Stopped => {
                         st.host_status = HostServiceStatus::Off;
@@ -1083,12 +1100,21 @@ impl EngineRuntime {
         fire_udp_wake_probe(parsed_ip);
 
         let target_addr = SocketAddr::new(parsed_ip, self.config.desktop_port);
+        let network_token = derive_mesh_auth_token(
+            &self.config.network_name,
+            &self.config.network_secret,
+            "",
+        );
         let auth_token = derive_mesh_auth_token(
             &self.config.network_name,
             &self.config.network_secret,
             access_password.as_deref().unwrap_or(""),
         );
         let password_supplied = access_password.is_some();
+        let expected_fingerprint = self
+            .config
+            .find_saved_peer(&target_ip_clean)
+            .and_then(|p| p.cert_fingerprint.clone());
 
         // 记忆私人网络设备，便于下次离线也能一键拉起连接。
         self.config.upsert_saved_peer(
@@ -1102,6 +1128,8 @@ impl EngineRuntime {
         self.start_viewer_task(
             ViewerRequest::Mesh {
                 target_addr,
+                network_token,
+                expected_fingerprint,
                 auth_token,
                 password_supplied,
             },
@@ -1216,6 +1244,7 @@ impl EngineRuntime {
         let clipboard_slot = self.clipboard_sync.clone();
         let wake = self.wake.clone();
         let peer_modes = self.latest_peer_modes.clone();
+        let engine_cmd_tx = self.cmd_tx.clone();
 
         let ctrl_cmd_tx_for_task = ctrl_cmd_tx.clone();
         let task = tokio::spawn(async move {
@@ -1224,10 +1253,15 @@ impl EngineRuntime {
                     match request {
                         ViewerRequest::Mesh {
                             target_addr,
+                            network_token,
+                            expected_fingerprint,
                             auth_token,
                             password_supplied,
                         } => (
-                            Arc::new(QuicViewerClient::new()?),
+                            Arc::new(QuicViewerClient::new_mesh_verified(
+                                &network_token,
+                                expected_fingerprint.as_deref(),
+                            )?),
                             target_addr,
                             auth_token,
                             password_supplied,
@@ -1283,6 +1317,7 @@ impl EngineRuntime {
                     clipboard_slot.clone(),
                     wake.clone(),
                     peer_modes,
+                    Some(engine_cmd_tx),
                 )
                 .await
             }
@@ -1501,6 +1536,7 @@ async fn run_viewer_session_task(
     clipboard_slot: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     peer_modes: Arc<Mutex<HashMap<String, LinkMode>>>,
+    engine_cmd_tx: Option<mpsc::UnboundedSender<EngineCommand>>,
 ) -> Result<SessionEnd> {
     let set_stage = |stage: &str| {
         state.lock().unwrap().session_status = SessionStatus::Connecting {
@@ -1654,6 +1690,16 @@ async fn run_viewer_session_task(
         desktop.0,
         desktop.1
     );
+
+    // 私人网络首次通过 CA + IP SAN 校验后，将目标设备持久证书指纹钉扎至 SavedPeer，防范后续同网冒充
+    if !assisted {
+        if let (Some(tx), Some(fp)) = (&engine_cmd_tx, client.verified_peer_fingerprint()) {
+            let _ = tx.send(EngineCommand::PinMeshPeerFingerprint {
+                virtual_ipv4: target_ip.clone(),
+                fingerprint: fp,
+            });
+        }
+    }
 
     // 重置帧缓冲准备接收首帧
     {
@@ -2595,6 +2641,7 @@ async fn engine_loop(
 ) {
     let mut rt = EngineRuntime {
         config,
+        cmd_tx: cmd_tx.clone(),
         state,
         frames,
         input_tx,
@@ -3327,7 +3374,7 @@ async fn engine_loop(
                             .await;
 
                             match stage_res {
-                                Ok(staging_dir) => {
+                                Ok(staged) => {
                                     state_c.lock().unwrap().update_status =
                                         UpdateStatus::Installing {
                                             version: ver.clone(),
@@ -3340,7 +3387,7 @@ async fn engine_loop(
                                     let elevated = is_process_elevated();
                                     let launch_res = tokio::task::spawn_blocking(move || {
                                         updater::launch_apply_update_helper(
-                                            &staging_dir,
+                                            &staged,
                                             restart_svc,
                                             true,
                                             elevated,
@@ -3406,6 +3453,18 @@ async fn engine_loop(
                         }
                         rt.notify(GuiWake::StateChanged);
                     }
+                    EngineCommand::PinMeshPeerFingerprint {
+                        virtual_ipv4,
+                        fingerprint,
+                    } => {
+                        if let Some(peer) = rt.config.find_saved_peer_mut(&virtual_ipv4) {
+                            if peer.cert_fingerprint.as_deref() != Some(fingerprint.as_str()) {
+                                peer.cert_fingerprint = Some(fingerprint);
+                                let _ = rt.config.save();
+                                rt.state.lock().unwrap().config = rt.config.clone();
+                            }
+                        }
+                    }
                     EngineCommand::Shutdown => {
                         rt.stop_assistance().await;
                         rt.cancel_or_disconnect_session().await;
@@ -3446,9 +3505,11 @@ mod tests {
 
     fn dummy_runtime() -> EngineRuntime {
         let cfg = AppConfig::default();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         EngineRuntime {
             state: Arc::new(Mutex::new(EngineUiSnapshot::new(cfg.clone()))),
             config: cfg,
+            cmd_tx,
             frames: Arc::new(Mutex::new(FrameBufferState::default())),
             input_tx: Arc::new(RwLock::new(None)),
             clipboard_sync: Arc::new(Mutex::new(None)),

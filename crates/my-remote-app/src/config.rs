@@ -70,6 +70,9 @@ pub struct SavedPeer {
     /// 记忆上次控制该设备时设置的「拖窗仅显示线框」偏好
     #[serde(default)]
     pub drag_wireframe: Option<bool>,
+    /// 私人网络设备持久 TLS 身份证书指纹（首次通过私人网络 CA 校验后自动钉扎，防止后续 IP 复用或中间人伪造）
+    #[serde(default)]
+    pub cert_fingerprint: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -220,13 +223,13 @@ impl AppConfig {
         Self::service_data_dir().join("service.log")
     }
 
+    pub fn try_load_from(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Self>(&text).ok()
+    }
+
     pub fn load_from(path: &Path) -> Self {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
-                return cfg;
-            }
-        }
-        Self::default()
+        Self::try_load_from(path).unwrap_or_default()
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
@@ -236,18 +239,42 @@ impl AppConfig {
             }
         }
         let json = serde_json::to_string_pretty(self)?;
+        let write_private = |target: &Path, data: &str| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(target)?;
+            file.write_all(data.as_bytes())?;
+            file.flush()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
+            }
+            Ok(())
+        };
+
+        // 机器级服务配置文件在已存在时原地覆写，避免 .tmp 重命名破坏已加固的属主 UID (Unix) 或最小化 DACL (Windows)
+        if path == Self::service_config_path() && path.exists() {
+            write_private(path, &json)?;
+            return Ok(());
+        }
+
         let tmp = path.with_extension("json.tmp");
-        // 若父目录为 root/SYSTEM 只读目录但目标 config.json 已授权当前用户可写，
-        // 创建 .tmp 会失败，此时自动回退为直接覆写目标文件，保证普通用户 GUI 也能无缝同步服务配置。
-        match std::fs::write(&tmp, &json) {
+        match write_private(&tmp, &json) {
             Ok(()) => {
                 if std::fs::rename(&tmp, path).is_err() {
                     let _ = std::fs::remove_file(&tmp);
-                    std::fs::write(path, json)?;
+                    write_private(path, &json)?;
                 }
             }
             Err(_) => {
-                std::fs::write(path, json)?;
+                write_private(path, &json)?;
             }
         }
         Ok(())
@@ -258,10 +285,12 @@ impl AppConfig {
         let svc_path = Self::service_config_path();
         let mut cfg = Self::load_from(&user_path);
 
-        // 若后台系统服务配置（如 Windows ProgramData\my_Remote\config.json）在被控会话期间刚刚更新了
+        // 若后台系统服务配置（如 Windows ProgramData\my_Remote\config.json）可读且在被控会话期间更新了
         // 隐私屏保或断连自动锁屏默认值（mtime 新于用户配置），启动时自动合并回用户配置，防止后续保存将其冲掉！
         if svc_path != user_path && svc_path.is_file() {
-            let svc_cfg = Self::load_from(&svc_path);
+            let Some(svc_cfg) = Self::try_load_from(&svc_path) else {
+                return cfg;
+            };
             if !user_path.is_file() && svc_cfg.has_network_credentials() {
                 let _ = svc_cfg.save_to(&user_path);
                 return svc_cfg;
@@ -518,6 +547,10 @@ impl ServiceLiveStatus {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string(self) {
+            if path.exists() {
+                let _ = std::fs::write(&path, json);
+                return;
+            }
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
                 let _ = std::fs::remove_file(&tmp);
@@ -558,6 +591,10 @@ impl WorkerLiveStatus {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string(self) {
+            if path.exists() {
+                let _ = std::fs::write(&path, json);
+                return;
+            }
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
                 let _ = std::fs::remove_file(&tmp);

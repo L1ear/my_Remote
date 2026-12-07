@@ -126,8 +126,33 @@ mod unix_imp {
             .replace('\'', "&apos;")
     }
 
-    /// 将配置同步到机器级服务目录，并赋予普通桌面用户可写权限（避免每次改设置弹密码框）
-    fn prepare_service_config_as_root(cfg: &AppConfig) -> Result<()> {
+    fn resolve_unix_owner_uid(from_config_path: Option<&Path>) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(p) = from_config_path {
+            if let Ok(meta) = std::fs::metadata(p) {
+                let uid = meta.uid();
+                if uid != 0 {
+                    return Some(uid);
+                }
+            }
+        }
+        for key in ["PKEXEC_UID", "SUDO_UID"] {
+            if let Ok(val) = std::env::var(key) {
+                if let Ok(uid) = val.trim().parse::<u32>() {
+                    if uid != 0 {
+                        return Some(uid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 将配置同步到机器级服务目录，并严格收紧 `config.json` 权限为 `0600`（仅属主与 root 可读写）：
+    /// - 若由特定桌面用户提权安装，归属 `<owner_uid>:0` (`0600`)，该用户的 GUI 可热同步配置且 root 守护服务可读写；
+    /// - 本机其他任何账户（含 macOS 同属 `staff` 组的其他账户与 Linux 普通账户）均无权读取或篡改远控凭据；
+    /// - 若由纯 root 无交互安装，归属 `0:0` (`0600`) 仅 root 可访问。
+    fn prepare_service_config_as_root(cfg: &AppConfig, owner_uid: Option<u32>) -> Result<()> {
         let dir = AppConfig::service_data_dir();
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("创建系统服务目录失败: {}", dir.display()))?;
@@ -142,18 +167,19 @@ mod unix_imp {
                 .with_context(|| format!("写入机器级服务配置失败: {}", svc_cfg_path.display()))?;
         }
 
+        let owner_spec = match owner_uid.filter(|&u| u != 0) {
+            Some(uid) => format!("{uid}:0"),
+            None => "0:0".to_string(),
+        };
         #[cfg(target_os = "macos")]
-        {
-            // macOS 普通用户均属于 staff 组；root:staff 0664 允许桌面 GUI 直接保存热重载配置
-            let _ = Command::new("/usr/sbin/chown")
-                .args(["root:staff", &svc_cfg_path.to_string_lossy()])
-                .status();
-            let _ = std::fs::set_permissions(&svc_cfg_path, std::fs::Permissions::from_mode(0o664));
-        }
+        let chown_bin = "/usr/sbin/chown";
         #[cfg(not(target_os = "macos"))]
-        {
-            let _ = std::fs::set_permissions(&svc_cfg_path, std::fs::Permissions::from_mode(0o666));
-        }
+        let chown_bin = "chown";
+        let _ = Command::new(chown_bin)
+            .args([&owner_spec, &svc_cfg_path.to_string_lossy()])
+            .status();
+        std::fs::set_permissions(&svc_cfg_path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("收紧机器级服务配置权限失败: {}", svc_cfg_path.display()))?;
         Ok(())
     }
 
@@ -356,11 +382,22 @@ mod unix_imp {
 
     /// 安装（或更新）并启动系统守护服务；非 root 调用时仅对短暂的安装命令提权，GUI 始终保持普通用户运行
     pub fn install_and_start_service(cfg: &AppConfig) -> Result<()> {
+        install_and_start_service_for_owner(cfg, None, None)
+    }
+
+    pub fn install_and_start_service_for_owner(
+        cfg: &AppConfig,
+        _owner_sid: Option<&str>,
+        from_config_path: Option<&Path>,
+    ) -> Result<()> {
         if !is_process_elevated() {
-            let tmp_cfg = std::env::temp_dir().join(format!(
-                "my_remote_install_cfg_{}.json",
-                std::process::id()
-            ));
+            let cfg_dir = AppConfig::config_path()
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&cfg_dir);
+            let _ = std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700));
+            let tmp_cfg = cfg_dir.join(format!("install_cfg_{}.json", std::process::id()));
             cfg.save_to(&tmp_cfg)?;
             let _ = std::fs::set_permissions(&tmp_cfg, std::fs::Permissions::from_mode(0o600));
             let res = run_elevated_self_cmd(&[
@@ -374,7 +411,8 @@ mod unix_imp {
         }
 
         let exe = std::env::current_exe().context("无法获取当前程序路径")?;
-        prepare_service_config_as_root(cfg)?;
+        let owner_uid = resolve_unix_owner_uid(from_config_path);
+        prepare_service_config_as_root(cfg, owner_uid)?;
 
         #[cfg(target_os = "macos")]
         reload_and_start_macos_daemon(&exe)?;
@@ -763,8 +801,9 @@ mod unix_imp {
 
 #[cfg(unix)]
 pub use unix_imp::{
-    install_and_start_service, query_service_state, run_service_daemon, run_service_host_worker,
-    start_service_at_exe_and_verify, stop_service_for_update, uninstall_service,
+    install_and_start_service, install_and_start_service_for_owner, query_service_state,
+    run_service_daemon, run_service_host_worker, start_service_at_exe_and_verify,
+    stop_service_for_update, uninstall_service,
 };
 
 // ============================================================================
@@ -805,7 +844,8 @@ mod imp {
     };
     use windows::Win32::Security::{
         DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, SetTokenInformation,
-        TokenPrimary, TokenSessionId, TokenUIAccess, TOKEN_ALL_ACCESS, TOKEN_QUERY,
+        TokenPrimary, TokenSessionId, TokenUIAccess, TokenUser, TOKEN_ALL_ACCESS, TOKEN_QUERY,
+        TOKEN_USER,
     };
     use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::*;
@@ -873,24 +913,139 @@ mod imp {
         }
     }
 
-    /// 为 `%ProgramData%\my_Remote` 授予本地 Users (`*S-1-5-32-545`) 修改权限，
-    /// 确保普通非管理员桌面 GUI 保存网络设置时可直接同步到系统服务配置而无需 UAC。
-    fn ensure_programdata_writable_by_users() {
+    pub(crate) fn is_valid_windows_sid(s: &str) -> bool {
+        let mut parts = s.split('-');
+        if parts.next() != Some("S") {
+            return false;
+        }
+        let rest: Vec<&str> = parts.collect();
+        rest.len() >= 3 && rest.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// 将当前进程令牌对应的用户 SID 格式化为标准字符串（如 `S-1-5-21-...`），无需额外 Win32 特性依赖。
+    fn current_user_sid_string() -> Option<String> {
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed < std::mem::size_of::<TOKEN_USER>() as u32 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            if !ok {
+                return None;
+            }
+            let tu = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            let sid_ptr = tu.User.Sid.0.cast::<u8>();
+            if sid_ptr.is_null() {
+                return None;
+            }
+            let rev = *sid_ptr;
+            let sub_count = *sid_ptr.add(1) as usize;
+            if sub_count > 15 {
+                return None;
+            }
+            let mut auth = 0u64;
+            for i in 0..6 {
+                auth = (auth << 8) | u64::from(*sid_ptr.add(2 + i));
+            }
+            let mut out = format!("S-{rev}-{auth}");
+            for i in 0..sub_count {
+                let off = 8 + i * 4;
+                let sub = u32::from_le_bytes([
+                    *sid_ptr.add(off),
+                    *sid_ptr.add(off + 1),
+                    *sid_ptr.add(off + 2),
+                    *sid_ptr.add(off + 3),
+                ]);
+                out.push('-');
+                out.push_str(&sub.to_string());
+            }
+            is_valid_windows_sid(&out).then_some(out)
+        }
+    }
+
+    fn run_icacls(args: &[String]) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
-        let dir = AppConfig::service_data_dir();
-        let _ = std::fs::create_dir_all(&dir);
         let _ = std::process::Command::new("icacls")
             .creation_flags(CREATE_NO_WINDOW_FLAG)
-            .args([
-                &dir.to_string_lossy().to_string(),
-                "/grant",
-                "*S-1-5-32-545:(OI)(CI)M",
-                "/T",
-                "/C",
-                "/Q",
-            ])
+            .args(args)
             .output();
+    }
+
+    /// 收紧 `%ProgramData%\my_Remote` 与机器级 `config.json` 的 NTFS ACL：
+    /// - 目录本身仅向 `SYSTEM` 与 `Administrators` 授予继承的完全控制，向 `Users` 仅授非继承的目录遍历 (`RX`)；
+    /// - 含远控凭据的 `config.json` 禁用继承，仅限 `SYSTEM`、`Administrators` 以及安装该服务的当前用户 SID 可读写，
+    ///   杜绝本机其他本地账户读取或篡改私人网络密钥/访问密码；
+    /// - 非敏感状态文件 `service_status.json` / `worker_status.json` 仅向 `Users` 授只读 (`R`) 供桌面 GUI 展示在线态。
+    fn harden_service_data_permissions(owner_sid: Option<&str>) {
+        let dir = AppConfig::service_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let dir_s = dir.to_string_lossy().to_string();
+        run_icacls(&[
+            dir_s,
+            "/inheritance:r".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-18:(OI)(CI)F".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-32-544:(OI)(CI)F".to_string(),
+            "/grant:r".to_string(),
+            "*S-1-5-32-545:RX".to_string(),
+            "/C".to_string(),
+            "/Q".to_string(),
+        ]);
+
+        let cfg_path = AppConfig::service_config_path();
+        if cfg_path.exists() {
+            let mut args = vec![
+                cfg_path.to_string_lossy().to_string(),
+                "/inheritance:r".to_string(),
+                "/grant:r".to_string(),
+                "*S-1-5-18:F".to_string(),
+                "/grant:r".to_string(),
+                "*S-1-5-32-544:F".to_string(),
+            ];
+            if let Some(sid) = owner_sid.filter(|s| is_valid_windows_sid(s) && *s != "S-1-5-18") {
+                args.push("/grant:r".to_string());
+                args.push(format!("*{sid}:M"));
+            }
+            args.push("/C".to_string());
+            args.push("/Q".to_string());
+            run_icacls(&args);
+        }
+
+        for status_path in [
+            AppConfig::service_status_path(),
+            AppConfig::service_worker_status_path(),
+        ] {
+            if !status_path.exists() {
+                let _ = std::fs::write(&status_path, "{}");
+            }
+            run_icacls(&[
+                status_path.to_string_lossy().to_string(),
+                "/inheritance:r".to_string(),
+                "/grant:r".to_string(),
+                "*S-1-5-18:F".to_string(),
+                "/grant:r".to_string(),
+                "*S-1-5-32-544:F".to_string(),
+                "/grant:r".to_string(),
+                "*S-1-5-32-545:R".to_string(),
+                "/C".to_string(),
+                "/Q".to_string(),
+            ]);
+        }
     }
 
     /// 非管理员桌面 GUI 触发服务安装/卸载时，仅对短暂的 CLI 助手发起一次 UAC 提权，不重启整个 GUI
@@ -927,13 +1082,26 @@ mod imp {
 
     /// 一键同步配置到 ProgramData、安装（或更新）并启动 `MyRemoteService`
     pub fn install_and_start_service(cfg: &AppConfig) -> Result<()> {
+        install_and_start_service_for_owner(cfg, None, None)
+    }
+
+    pub fn install_and_start_service_for_owner(
+        cfg: &AppConfig,
+        owner_sid: Option<&str>,
+        _from_config_path: Option<&std::path::Path>,
+    ) -> Result<()> {
         if !crate::engine::is_process_elevated() {
-            let tmp_cfg = std::env::temp_dir().join(format!(
-                "my_remote_install_cfg_{}.json",
-                std::process::id()
-            ));
+            let user_dir = AppConfig::config_path()
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&user_dir);
+            let tmp_cfg = user_dir.join(format!("install_cfg_{}.json", std::process::id()));
             cfg.save_to(&tmp_cfg)?;
-            let params = format!("install-service --from-config \"{}\"", tmp_cfg.display());
+            let mut params = format!("install-service --from-config \"{}\"", tmp_cfg.display());
+            if let Some(sid) = current_user_sid_string() {
+                params.push_str(&format!(" --owner-sid {sid}"));
+            }
             run_elevated_win_helper(&params)?;
             let deadline = Instant::now() + Duration::from_secs(12);
             let mut active = false;
@@ -954,8 +1122,11 @@ mod imp {
             return Ok(());
         }
 
-        // 1. 准备机器级共享目录权限并同步配置（保留已存在的有效网络凭据，不被空默认配置覆盖）
-        ensure_programdata_writable_by_users();
+        // 1. 收紧机器级共享目录与 config.json 权限并同步配置（保留已存在的有效网络凭据，不被空默认配置覆盖）
+        let effective_owner_sid = owner_sid
+            .map(str::to_string)
+            .or_else(current_user_sid_string);
+        harden_service_data_permissions(effective_owner_sid.as_deref());
         let svc_cfg_path = AppConfig::service_config_path();
         let existing = AppConfig::load_from(&svc_cfg_path);
         let should_write =
@@ -963,7 +1134,7 @@ mod imp {
         if should_write {
             cfg.save_to(&svc_cfg_path)
                 .with_context(|| format!("写入机器级服务配置失败: {}", svc_cfg_path.display()))?;
-            ensure_programdata_writable_by_users();
+            harden_service_data_permissions(effective_owner_sid.as_deref());
         }
 
         let exe = std::env::current_exe().context("无法获取当前程序路径")?;
@@ -2014,11 +2185,21 @@ mod imp {
             println!("[Win SCM Query Verified] MyRemoteService state = {:?}", state);
             assert_ne!(state, WindowsServiceState::Unsupported);
         }
+
+        #[test]
+        fn current_user_sid_formats_and_validates_strictly() {
+            let sid = current_user_sid_string().expect("current process should have a user SID");
+            assert!(is_valid_windows_sid(&sid), "unexpected SID format: {sid}");
+            assert!(!is_valid_windows_sid("S-1-5-21;whoami"));
+            assert!(!is_valid_windows_sid("BUILTIN\\Users"));
+            assert!(!is_valid_windows_sid(""));
+        }
     }
 }
 
 #[cfg(windows)]
 pub use imp::{
-    install_and_start_service, query_service_state, run_service_daemon, run_service_host_worker,
-    start_service_at_exe_and_verify, stop_service_for_update, uninstall_service,
+    install_and_start_service, install_and_start_service_for_owner, query_service_state,
+    run_service_daemon, run_service_host_worker, start_service_at_exe_and_verify,
+    stop_service_for_update, uninstall_service,
 };

@@ -144,6 +144,9 @@ enum Commands {
         /// 可选：从指定用户配置文件导入网络凭据到机器级服务配置
         #[arg(long)]
         from_config: Option<std::path::PathBuf>,
+        /// [内部] Windows 提权安装时传入原桌面用户 SID，仅向该用户授予服务配置修改权
+        #[arg(long, hide = true)]
+        owner_sid: Option<String>,
     },
 
     /// 停止并卸载系统守护服务
@@ -215,6 +218,12 @@ enum Commands {
         restart_service: bool,
         #[arg(long, default_value_t = false)]
         relaunch_gui: bool,
+        #[arg(long)]
+        expected_bin_sha256: Option<String>,
+        #[arg(long)]
+        new_version: Option<String>,
+        #[arg(long)]
+        cleanup_dir: Option<std::path::PathBuf>,
     },
 
     /// [内部] 使用本机持久代码签名证书对 macOS .app Bundle 签名，跨版本更新永久保留 TCC 录屏/辅助功能授权
@@ -325,12 +334,19 @@ fn main() -> Result<()> {
             config,
             stop_event,
         }) => return win_service::run_service_host_worker(bind, config, stop_event),
-        Some(Commands::InstallService { from_config }) => {
-            let cfg = match from_config {
-                Some(path) => config::AppConfig::load_from(&path),
+        Some(Commands::InstallService {
+            from_config,
+            owner_sid,
+        }) => {
+            let cfg = match from_config.as_deref() {
+                Some(path) => config::AppConfig::load_from(path),
                 None => config::AppConfig::load(),
             };
-            return win_service::install_and_start_service(&cfg);
+            return win_service::install_and_start_service_for_owner(
+                &cfg,
+                owner_sid.as_deref(),
+                from_config.as_deref(),
+            );
         }
         Some(Commands::UninstallService) => return win_service::uninstall_service(),
         Some(Commands::UpdateKeygen) => {
@@ -407,6 +423,9 @@ fn main() -> Result<()> {
             wait_pid,
             restart_service,
             relaunch_gui,
+            expected_bin_sha256,
+            new_version,
+            cleanup_dir,
         }) => {
             return updater::run_apply_update(
                 staging,
@@ -414,6 +433,9 @@ fn main() -> Result<()> {
                 wait_pid,
                 restart_service,
                 relaunch_gui,
+                expected_bin_sha256,
+                new_version,
+                cleanup_dir,
             );
         }
         Some(Commands::SignMacosBundle { bundle }) => {

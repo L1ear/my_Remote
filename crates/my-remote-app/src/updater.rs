@@ -459,9 +459,9 @@ pub async fn check_for_updates(
         false
     };
 
-    let clean_ver = manifest.version.trim().trim_start_matches(['v', 'V']);
+    let clean_ver = validate_safe_version_component(&manifest.version)?;
     Ok(Some(AvailableUpdate {
-        version: clean_ver.to_string(),
+        version: clean_ver.clone(),
         protocol_version: manifest.protocol_version,
         pub_date: manifest.pub_date,
         notes: manifest.notes,
@@ -472,25 +472,171 @@ pub async fn check_for_updates(
     }))
 }
 
-/// 下载安装包并执行完整 SHA-256 + Ed25519 验签 + 安全解压到临时暂存目录
+/// 已完成验签并安全解压到本次专属临时目录的更新载荷
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    /// 本次更新专属创建的临时根目录（仅清理该目录，绝不碰其他目录）
+    pub run_dir: PathBuf,
+    /// 解压后包含新主程序的目录（位于 `run_dir` 内）
+    pub staging_dir: PathBuf,
+    /// 已校验主程序二进制的 SHA-256（供提权助手在复制落盘后复核，彻底防 TOCTOU）
+    pub binary_sha256: String,
+    /// 经严格白名单校验后的目标版本号
+    pub version: String,
+}
+
+fn validate_safe_version_component(version: &str) -> Result<String> {
+    let clean = version.trim().trim_start_matches(['v', 'V']);
+    ensure!(
+        !clean.is_empty() && clean.len() <= 64,
+        "更新版本号长度无效: {:?}",
+        version
+    );
+    ensure!(
+        !clean.contains("..")
+            && !clean.contains('/')
+            && !clean.contains('\\')
+            && !clean.contains(':')
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+        "更新版本号包含非法路径字符: {:?}",
+        version
+    );
+    Ok(clean.to_string())
+}
+
+fn update_temp_root_dir() -> PathBuf {
+    std::env::temp_dir().join("my_remote_update")
+}
+
+/// 在 `parent` 下原子创建一个全新、不可预测的专属子目录（拒绝复用或删除已存在的同名路径/符号链接）
+fn create_unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "更新临时根目录异常（存在符号链接或非目录）: {}",
+            parent.display()
+        );
+    } else {
+        fs::create_dir_all(parent).context("创建更新临时根目录失败")?;
+    }
+
+    for _ in 0..32 {
+        let candidate = parent.join(format!(
+            "{prefix}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("创建本次专属更新临时目录失败: {}", candidate.display())
+                });
+            }
+        }
+    }
+    bail!("无法创建唯一的更新临时目录")
+}
+
+/// 仅校验并清理位于 `temp_dir()/my_remote_update/` 下的单次专属子目录（防符号链接与路径穿越）
+fn is_safe_cleanup_subdir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !(name.starts_with('v') || name.starts_with("backup-")) || !name.contains('-') {
+        return false;
+    }
+    let root = update_temp_root_dir();
+    let (Ok(canon_root), Ok(canon_parent)) = (
+        fs::canonicalize(&root),
+        dir.parent().map(fs::canonicalize).unwrap_or_else(|| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing parent",
+            ))
+        }),
+    ) else {
+        return false;
+    };
+    canon_parent == canon_root
+}
+
+fn remove_owned_temp_dir(dir: &Path) {
+    if is_safe_cleanup_subdir(dir) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+struct ScopedOwnedTempDir(Option<PathBuf>);
+
+impl ScopedOwnedTempDir {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.0.take().expect("ScopedOwnedTempDir already disarmed")
+    }
+}
+
+impl Drop for ScopedOwnedTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            remove_owned_temp_dir(&dir);
+        }
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut f = File::open(path).with_context(|| format!("读取文件校验哈希失败: {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// 下载安装包并执行完整 SHA-256 + Ed25519 验签 + 安全解压到本次专属创建的临时暂存目录
 pub async fn download_and_stage_update<F>(
     update: &AvailableUpdate,
     mirror_prefix: &str,
     on_progress: F,
-) -> Result<PathBuf>
+) -> Result<StagedUpdate>
 where
     F: Fn(u64, u64) + Send + Sync,
 {
+    let clean_ver = validate_safe_version_component(&update.version)?;
+
     // 下载前再次复核签名（若嵌入公钥）
     if let Some(pubkey) = embedded_signing_pubkey() {
         verify_asset_signature(&pubkey, &update.version, &update.platform_key, &update.asset)?;
     }
 
-    let base_tmp = std::env::temp_dir()
-        .join("my_remote_update")
-        .join(format!("v{}", update.version));
-    let _ = fs::remove_dir_all(&base_tmp);
-    fs::create_dir_all(&base_tmp).context("创建更新临时目录失败")?;
+    // 每次更新独立创建一个全新随机目录，严禁对可预测共享目录执行 remove_dir_all，
+    // 失败时仅清理本次自己创建的目录，彻底杜绝符号链接/越界删除风险。
+    let base_tmp = create_unique_temp_dir(&update_temp_root_dir(), &format!("v{clean_ver}"))?;
+    let mut cleanup_guard = ScopedOwnedTempDir::new(base_tmp.clone());
 
     let ext = if update.asset.asset.ends_with(".tar.gz") {
         "tar.gz"
@@ -595,7 +741,14 @@ where
         .unwrap_or(staging_dir);
 
     verify_staged_binary_header(&staged_bin)?;
-    Ok(real_staging_root)
+    let binary_sha256 = sha256_file_hex(&staged_bin)?;
+    let run_dir = cleanup_guard.disarm();
+    Ok(StagedUpdate {
+        run_dir,
+        staging_dir: real_staging_root,
+        binary_sha256,
+        version: clean_ver,
+    })
 }
 
 fn main_binary_name() -> &'static str {
@@ -766,10 +919,11 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
-/// 启动独立的暂存更新助手进程（`staging/my-remote-app apply-update ...`），
-/// 并在 Windows 需要重启系统服务或目标目录不可写时自动发起一次 UAC 提权。
+/// 使用**当前已安装的可信主程序**（而非临时目录内刚解压的程序）启动原子更新助手，
+/// 并在需要重启系统服务或目标安装目录不可写时仅对已安装的可信二进制发起一次提权；
+/// 同时传入主程序 SHA-256 与本次专属临时目录，在复制到受保护目标目录后二次验签彻底防 TOCTOU。
 pub fn launch_apply_update_helper(
-    staging_dir: &Path,
+    staged: &StagedUpdate,
     restart_service: bool,
     relaunch_gui: bool,
     currently_elevated: bool,
@@ -778,18 +932,25 @@ pub fn launch_apply_update_helper(
     let target_dir = cur_exe
         .parent()
         .ok_or_else(|| anyhow!("无法定位程序安装目录"))?;
-    let helper_exe = staging_dir.join(main_binary_name());
-    ensure!(helper_exe.is_file(), "暂存目录缺少更新助手程序");
+    let staged_bin = staged.staging_dir.join(main_binary_name());
+    ensure!(staged_bin.is_file(), "暂存目录缺少新版主程序");
+    let clean_ver = validate_safe_version_component(&staged.version)?;
 
     let pid = std::process::id();
     let mut args = vec![
         "apply-update".to_string(),
         "--staging".to_string(),
-        staging_dir.to_string_lossy().to_string(),
+        staged.staging_dir.to_string_lossy().to_string(),
         "--target-dir".to_string(),
         target_dir.to_string_lossy().to_string(),
         "--wait-pid".to_string(),
         pid.to_string(),
+        "--expected-bin-sha256".to_string(),
+        staged.binary_sha256.clone(),
+        "--new-version".to_string(),
+        clean_ver,
+        "--cleanup-dir".to_string(),
+        staged.run_dir.to_string_lossy().to_string(),
     ];
     if restart_service {
         args.push("--restart-service".to_string());
@@ -802,11 +963,11 @@ pub fn launch_apply_update_helper(
     {
         let need_uac = (restart_service || !dir_is_writable(target_dir)) && !currently_elevated;
         if need_uac {
-            spawn_windows_elevated(&helper_exe, &args)?;
+            spawn_windows_elevated(&cur_exe, &args)?;
         } else {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            Command::new(&helper_exe)
+            Command::new(&cur_exe)
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(&args)
                 .spawn()
@@ -817,23 +978,17 @@ pub fn launch_apply_update_helper(
 
     #[cfg(not(windows))]
     {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&helper_exe, fs::Permissions::from_mode(0o755));
-        }
-
         let need_elevate = (restart_service || !dir_is_writable(target_dir)) && !currently_elevated;
         if need_elevate {
             #[cfg(target_os = "macos")]
             {
                 let sh_esc = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
                 let as_esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-                let mut parts = vec![sh_esc(&helper_exe.to_string_lossy())];
+                let mut parts = vec![sh_esc(&cur_exe.to_string_lossy())];
                 for a in &args {
                     parts.push(sh_esc(a));
                 }
-                // 后台启动更新助手，避免阻塞当前 GUI 退出（wait_pid 需要旧进程退出）
+                // 后台启动可信已安装程序执行更新，避免阻塞当前 GUI 退出（wait_pid 需要旧进程退出）
                 let sh_cmd = format!("{} >/dev/null 2>&1 &", parts.join(" "));
                 let script = format!(
                     "do shell script \"{}\" with administrator privileges",
@@ -854,7 +1009,7 @@ pub fn launch_apply_update_helper(
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 Command::new("pkexec")
-                    .arg(&helper_exe)
+                    .arg(&cur_exe)
                     .args(&args)
                     .spawn()
                     .context("调用 pkexec 提权启动更新助手失败（可改用新版 .deb 安装包覆盖更新）")?;
@@ -862,7 +1017,7 @@ pub fn launch_apply_update_helper(
             }
         }
 
-        Command::new(&helper_exe)
+        Command::new(&cur_exe)
             .args(&args)
             .spawn()
             .context("启动更新应用进程失败")?;
@@ -941,14 +1096,47 @@ fn wait_for_parent_exit(pid: u32) {
     std::thread::sleep(Duration::from_millis(800));
 }
 
-/// 执行原子文件替换、系统服务无缝重启 + 健康检测自动回滚、并重新拉起新版本 GUI
+/// 执行原子文件替换、落盘后 SHA-256 复核、系统服务无缝重启 + 健康检测自动回滚、并重新拉起新版本 GUI
+#[allow(clippy::too_many_arguments)]
 pub fn run_apply_update(
     staging_dir: PathBuf,
     target_dir: PathBuf,
     wait_pid: u32,
     restart_service: bool,
     relaunch_gui: bool,
+    expected_bin_sha256: Option<String>,
+    new_version: Option<String>,
+    cleanup_dir: Option<PathBuf>,
 ) -> Result<()> {
+    // 提权执行时严格限制目标目录必须是当前已安装程序所在目录，防止恶意构造 --target-dir 覆盖任意系统目录
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(cur_dir) = cur_exe.parent() {
+            let cur_in_tmp = cur_exe.starts_with(update_temp_root_dir());
+            if !cur_in_tmp {
+                if let (Ok(c_cur), Ok(c_tgt)) =
+                    (fs::canonicalize(cur_dir), fs::canonicalize(&target_dir))
+                {
+                    ensure!(
+                        c_cur == c_tgt,
+                        "拒绝将更新应用到非本程序安装目录: {}",
+                        target_dir.display()
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(ref expected) = expected_bin_sha256 {
+        ensure!(
+            expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+            "更新参数中的主程序 SHA-256 格式无效"
+        );
+    }
+    let validated_new_ver = match new_version {
+        Some(ref v) => Some(validate_safe_version_component(v)?),
+        None => None,
+    };
+
     wait_for_parent_exit(wait_pid);
 
     let bin_name = main_binary_name();
@@ -963,15 +1151,16 @@ pub fn run_apply_update(
     let macos_app_bundle = detect_macos_app_bundle(&target_dir);
     let target_bin = target_dir.join(bin_name);
     // macOS .app Bundle 的 Contents/MacOS 目录严禁混入 .prev / .broken / .sh / .txt 等非签名附属文件，
-    // 否则会破坏 Sealed Resources 导致 codesign 校验失败并使 TCC 权限失效！
+    // 否则会破坏 Sealed Resources 导致 codesign 校验失败并使 TCC 权限失效；且备份目录采用本次专属随机 0700 目录！
+    let mut macos_backup_guard: Option<ScopedOwnedTempDir> = None;
     let backup_dir = if macos_app_bundle.is_some() {
-        let d = std::env::temp_dir().join("my_remote_update_backup");
-        let _ = fs::create_dir_all(&d);
+        let d = create_unique_temp_dir(&update_temp_root_dir(), "backup")?;
+        macos_backup_guard = Some(ScopedOwnedTempDir::new(d.clone()));
         d
     } else {
         target_dir.clone()
     };
-    let prev_bin = backup_dir.join(prev_name);
+    let mut prev_bin = backup_dir.join(prev_name);
 
     // 1. 若安装了系统守护服务，先优雅停止服务释放所有句柄
     let mut service_was_stopped = false;
@@ -984,10 +1173,17 @@ pub fn run_apply_update(
         }
     }
 
-    // 2. 原子备份旧主程序 -> .prev，失败最多重试 10 次（等待句柄完全释放）
+    // 2. 原子备份旧主程序 -> .prev（Windows 上即使当前进程就是已安装主程序本身，NTFS 也允许原地 rename；
+    //    若上次残留的 .prev 仍被锁定，自动改用独立后缀确保重命名成功）
     let mut backed_up = false;
     if target_bin.exists() {
-        let _ = fs::remove_file(&prev_bin);
+        if prev_bin.exists() && fs::remove_file(&prev_bin).is_err() {
+            #[cfg(windows)]
+            let fallback_prev = format!("my-remote-app.prev.{}.exe", std::process::id());
+            #[cfg(not(windows))]
+            let fallback_prev = format!("my-remote-app.prev.{}", std::process::id());
+            prev_bin = backup_dir.join(fallback_prev);
+        }
         for attempt in 0..10 {
             let move_res = fs::rename(&target_bin, &prev_bin).or_else(|_| {
                 fs::copy(&target_bin, &prev_bin)?;
@@ -1015,9 +1211,22 @@ pub fn run_apply_update(
         }
     }
 
-    // 3. 写入新主程序及附属运行库/脚本
-    let copy_main_res = fs::copy(&staged_bin, &target_bin).map(|_| ());
-    if let Err(e) = copy_main_res {
+    // 3. 写入新主程序并在受保护的安装目录内二次校验文件头与 SHA-256（彻底消除暂存区 TOCTOU 风险）
+    let copy_and_verify = fs::copy(&staged_bin, &target_bin)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| verify_staged_binary_header(&target_bin))
+        .and_then(|_| {
+            if let Some(ref expected) = expected_bin_sha256 {
+                let actual = sha256_file_hex(&target_bin)?;
+                ensure!(
+                    actual.eq_ignore_ascii_case(expected),
+                    "新版主程序落盘后 SHA-256 校验不匹配（期望 {expected}，实际 {actual}）"
+                );
+            }
+            Ok(())
+        });
+    if let Err(e) = copy_and_verify {
+        let _ = fs::remove_file(&target_bin);
         if backed_up {
             let _ = fs::rename(&prev_bin, &target_bin).or_else(|_| {
                 fs::copy(&prev_bin, &target_bin).map(|_| ())
@@ -1027,7 +1236,7 @@ pub fn run_apply_update(
             let _ =
                 crate::win_service::start_service_at_exe_and_verify(&target_bin, Duration::ZERO);
         }
-        return Err(anyhow!("写入新版本主程序失败（已自动回滚旧版）: {e}"));
+        return Err(anyhow!("写入或校验新版本主程序失败（已自动回滚旧版）: {e:#}"));
     }
 
     #[cfg(windows)]
@@ -1066,7 +1275,9 @@ pub fn run_apply_update(
     if let Some(app_bundle) = &macos_app_bundle {
         let info_plist = app_bundle.join("Contents/Info.plist");
         if info_plist.is_file() {
-            let new_ver = env!("CARGO_PKG_VERSION");
+            let new_ver = validated_new_ver
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
             for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
                 let _ = Command::new("/usr/libexec/PlistBuddy")
                     .args([
@@ -1084,6 +1295,8 @@ pub fn run_apply_update(
                 .output();
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = &validated_new_ver;
 
     // 4. 若启用了系统服务，启动新服务并做 3 秒健康存活检测；崩溃则自动回滚旧版本！
     if service_was_stopped || (restart_service && crate::win_service::query_service_state().is_installed()) {
@@ -1160,6 +1373,12 @@ pub fn run_apply_update(
             let _ = Command::new(&target_bin).current_dir(&target_dir).spawn();
         }
     }
+
+    // 6. 仅清理本次更新专属创建的临时目录（绝不扫描或删除其他无关目录）
+    if let Some(dir) = cleanup_dir {
+        remove_owned_temp_dir(&dir);
+    }
+    drop(macos_backup_guard);
 
     Ok(())
 }
@@ -1711,35 +1930,38 @@ fn reset_all_legacy_adhoc_tcc_once() {
     }
 }
 
-/// 程序启动后异步清理上次热更新残留的 `.prev` 旧二进制与临时解压目录（零阻塞）
+/// 程序启动后异步清理上次热更新留在安装目录内的 `.prev` / `.broken` 旧二进制文件（零阻塞，不触碰共享临时目录）
 pub fn schedule_post_update_cleanup() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(4));
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                // 注意：macOS .app Bundle 不可在签名完成后再修改 Contents/MacOS 目录，备份位于 temp_dir
+                // 注意：macOS .app Bundle 不可在签名完成后再修改 Contents/MacOS 目录
                 if detect_macos_app_bundle(dir).is_none() {
                     let prev = dir.join(prev_binary_name());
-                    let _had_prev = prev.is_file();
+                    let mut had_prev = prev.is_file();
                     let _ = fs::remove_file(&prev);
                     let _ = fs::remove_file(dir.join("my-remote-app.broken.exe"));
+                    if let Ok(entries) = fs::read_dir(dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if !p.is_file() {
+                                continue;
+                            }
+                            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                                if name.starts_with("my-remote-app.prev.") {
+                                    had_prev = true;
+                                    let _ = fs::remove_file(&p);
+                                }
+                            }
+                        }
+                    }
                     #[cfg(windows)]
-                    if _had_prev {
+                    if had_prev {
                         // 以当前桌面用户令牌再次广播一次图标缓存刷新，跨越 UAC 提权助手会话隔离
                         refresh_windows_shell_icon_cache(&exe);
                     }
                 }
-            }
-        }
-        let _ = fs::remove_dir_all(std::env::temp_dir().join("my_remote_update_backup"));
-        let tmp_root = std::env::temp_dir().join("my_remote_update");
-        if tmp_root.is_dir() {
-            // 若当前进程不是在 staging 内运行，清理所有历史暂存目录
-            let cur_in_tmp = std::env::current_exe()
-                .map(|p| p.starts_with(&tmp_root))
-                .unwrap_or(false);
-            if !cur_in_tmp {
-                let _ = fs::remove_dir_all(&tmp_root);
             }
         }
     });
@@ -1811,6 +2033,40 @@ mod tests {
         let mut tampered = asset.clone();
         tampered.sha256 = "b".repeat(64);
         assert!(verify_asset_signature(&pub_b64, "0.2.0", "windows-x86_64", &tampered).is_err());
+    }
+
+    #[test]
+    fn version_component_rejects_path_traversal_and_unsafe_chars() {
+        assert_eq!(validate_safe_version_component("v0.10.4").unwrap(), "0.10.4");
+        assert_eq!(
+            validate_safe_version_component("0.10.4-rc.1").unwrap(),
+            "0.10.4-rc.1"
+        );
+        assert!(validate_safe_version_component("").is_err());
+        assert!(validate_safe_version_component("../escape").is_err());
+        assert!(validate_safe_version_component("0.10.4/foo").is_err());
+        assert!(validate_safe_version_component(r"0.10.4\foo").is_err());
+        assert!(validate_safe_version_component("0.10.4:bar").is_err());
+        assert!(validate_safe_version_component("0.10.4 bar").is_err());
+    }
+
+    #[test]
+    fn unique_temp_dir_and_scoped_cleanup_never_touch_external_dirs() {
+        let root = update_temp_root_dir();
+        let d1 = create_unique_temp_dir(&root, "v0.10.4").unwrap();
+        let d2 = create_unique_temp_dir(&root, "v0.10.4").unwrap();
+        assert_ne!(d1, d2);
+        assert!(is_safe_cleanup_subdir(&d1));
+        assert!(is_safe_cleanup_subdir(&d2));
+        // 绝不允许清理临时根目录本身或外部目录
+        assert!(!is_safe_cleanup_subdir(&root));
+        assert!(!is_safe_cleanup_subdir(&std::env::temp_dir()));
+
+        remove_owned_temp_dir(&d1);
+        assert!(!d1.exists(), "本次专属目录应被精准清理");
+        assert!(d2.exists(), "其他并发/独立目录绝不可被误删");
+        remove_owned_temp_dir(&d2);
+        assert!(!d2.exists());
     }
 
     #[cfg(target_os = "macos")]

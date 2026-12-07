@@ -181,7 +181,7 @@ mod imp {
         QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
         SDC_USE_SUPPLIED_DISPLAY_CONFIG,
     };
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, LUID};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
     };
@@ -196,7 +196,9 @@ mod imp {
         REG_VALUE_TYPE,
     };
     use windows::Win32::System::Threading::CreateEventW;
-    use windows::Win32::System::IO::{DeviceIoControl, GetOverlappedResultEx, OVERLAPPED};
+    use windows::Win32::System::IO::{
+        CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+    };
 
     /// Display adapter device setup class GUID: `{4d36e968-e325-11ce-bfc1-08002be10318}`
     const GUID_DEVCLASS_DISPLAY: GUID = GUID::from_values(
@@ -320,20 +322,35 @@ mod imp {
                 ..Default::default()
             };
 
-            let _ = DeviceIoControl(
+            let mut transferred = 0u32;
+            let io_res = DeviceIoControl(
                 handle,
                 code,
                 Some(in_buf.as_ptr().cast::<c_void>()),
                 in_buf.len() as u32,
                 Some((&mut out_buf as *mut u32).cast::<c_void>()),
                 size_of::<u32>() as u32,
-                None,
+                Some(&mut transferred),
                 Some(&mut overlapped),
             );
 
-            let mut transferred = 0u32;
-            let ok = GetOverlappedResultEx(handle, &overlapped, &mut transferred, 5000, false)
-                .is_ok();
+            let ok = match io_res {
+                Ok(()) => true,
+                Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                    if GetOverlappedResultEx(handle, &overlapped, &mut transferred, 5000, false)
+                        .is_ok()
+                    {
+                        true
+                    } else {
+                        // 超时或等待失败时，必须先取消该挂起 IRP 并阻塞等待驱动彻底结束该请求，
+                        // 严禁在内核/UMDF 驱动仍持有栈上 in_buf/out_buf/overlapped 指针时提前返回或关闭事件句柄！
+                        let _ = CancelIoEx(handle, Some(&overlapped));
+                        let _ = GetOverlappedResult(handle, &overlapped, &mut transferred, true);
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
             let _ = CloseHandle(event);
             ok.then_some(out_buf)
         }
@@ -1386,6 +1403,7 @@ mod imp {
     pub struct VirtualDisplaySessionController {
         guards: Vec<VirtualDisplayGuard>,
         exclusive_mode: bool,
+        closed: bool,
         saved_topology: Option<SavedDisplayTopology>,
         driver_installing: bool,
         last_notice: Option<String>,
@@ -1396,10 +1414,24 @@ mod imp {
             Self {
                 guards: Vec::new(),
                 exclusive_mode: false,
+                closed: false,
                 saved_topology: None,
                 driver_installing: false,
                 last_notice: None,
             }
+        }
+
+        /// 标记会话已结束并立即卸载全部会话虚拟屏、还原物理显示器拓扑；
+        /// 此后即使后台异步驱动重载任务延迟完成，也绝不会再次启用独占或扩展虚拟屏。
+        pub fn close_for_shutdown(&mut self) {
+            self.closed = true;
+            if let Err(e) = self.disable_all(true) {
+                tracing::warn!("会话结束清理虚拟显示器异常: {e:#}");
+            }
+        }
+
+        pub fn is_closed(&self) -> bool {
+            self.closed
         }
 
         pub fn set_installing(&mut self, installing: bool, notice: Option<String>) {
@@ -1472,6 +1504,9 @@ mod imp {
             auto_fallback_active: bool,
             preferred_size: Option<(u32, u32)>,
         ) -> Result<()> {
+            if self.closed {
+                bail!("远控会话已结束，取消启用独占虚拟屏");
+            }
             self.prune_stale_guards();
             if !query_driver_status().is_ready() {
                 let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
@@ -1594,6 +1629,9 @@ mod imp {
         }
 
         pub fn add_extended(&mut self, preferred_size: Option<(u32, u32)>) -> Result<()> {
+            if self.closed {
+                bail!("远控会话已结束，取消新增虚拟副屏");
+            }
             self.prune_stale_guards();
             if !query_driver_status().is_ready() {
                 let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
@@ -1693,7 +1731,8 @@ mod imp {
                 return Ok(());
             }
             let before_desktops = count_active_unique_desktops();
-            let _removed = self.guards.pop();
+            // 立即 drop 守卫以触发停止心跳与 VDD_IOCTL_REMOVE 拔屏，再等待 Windows 完成桌面拓扑收敛
+            drop(self.guards.pop());
             let deadline = Instant::now() + Duration::from_millis(1200);
             while Instant::now() < deadline {
                 if count_active_unique_desktops() < before_desktops {
@@ -1719,7 +1758,7 @@ mod imp {
             if self.exclusive_mode {
                 // 若存在额外虚拟副屏，先拔除副屏
                 while self.guards.len() > 1 {
-                    let _ = self.guards.pop();
+                    drop(self.guards.pop());
                 }
 
                 if let Some(saved) = self.saved_topology.as_ref() {
@@ -1854,6 +1893,12 @@ mod imp {
         pub fn is_exclusive(&self) -> bool {
             false
         }
+
+        pub fn is_closed(&self) -> bool {
+            false
+        }
+
+        pub fn close_for_shutdown(&mut self) {}
 
         pub fn prune_stale_guards(&mut self) {}
 
@@ -2041,5 +2086,17 @@ mod tests {
             "",
             r"\\?\DISPLAY#PSCDD00#..."
         ));
+    }
+
+    #[test]
+    fn closed_session_controller_rejects_reenable_after_shutdown() {
+        let mut ctrl = VirtualDisplaySessionController::new();
+        ctrl.close_for_shutdown();
+        #[cfg(windows)]
+        {
+            assert!(ctrl.is_closed());
+            assert!(ctrl.enable_exclusive(false, None).is_err());
+            assert!(ctrl.add_extended(None).is_err());
+        }
     }
 }

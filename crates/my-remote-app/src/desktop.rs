@@ -29,13 +29,15 @@ use windows::Win32::UI::HiDpi::*;
 
 #[cfg(target_os = "macos")]
 use my_remote_input::{macos::MacOsInjector, InputInjector};
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+use my_remote_input::{linux::LinuxX11Injector, InputInjector};
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 use my_remote_input::{DryRunInjector, InputInjector};
 #[cfg(target_os = "macos")]
 use my_remote_media::macos_capture::MacOsCapturer;
 #[cfg(target_os = "linux")]
 use my_remote_media::linux_capture::LinuxX11Capturer;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 use my_remote_media::SyntheticCodeCapturer;
 
 pub const WRONG_PASSWORD_MARKER: &str = "WRONG_PASSWORD";
@@ -145,6 +147,16 @@ pub async fn host(bind: SocketAddr) -> Result<()> {
     serve_with_server(server, HostAuthPolicy::PairingCode(token), rx, None).await
 }
 
+fn mesh_host_identity_key_path() -> std::path::PathBuf {
+    if crate::config::AppConfig::service_config_path().exists()
+        && crate::engine::is_process_elevated()
+    {
+        crate::config::AppConfig::service_data_dir().join("mesh_identity.key")
+    } else {
+        crate::config::AppConfig::config_path().with_file_name("mesh_identity.key")
+    }
+}
+
 /// GUI 集成模式启动桌面被控端（支持优雅停止与状态回调）
 pub async fn run_host_server(
     bind: SocketAddr,
@@ -152,8 +164,15 @@ pub async fn run_host_server(
     shutdown: watch::Receiver<bool>,
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
 ) -> Result<()> {
-    let server = QuicHostServer::bind(bind)
-        .with_context(|| format!("监听桌面服务 {} 失败", bind))?;
+    let server = match &auth {
+        HostAuthPolicy::MeshTrusted { network_token, .. } => {
+            let key_path = mesh_host_identity_key_path();
+            QuicHostServer::bind_mesh(bind, network_token, Some(&key_path))
+                .with_context(|| format!("监听私人网络桌面服务 {} 失败", bind))?
+        }
+        _ => QuicHostServer::bind(bind)
+            .with_context(|| format!("监听桌面服务 {} 失败", bind))?,
+    };
     serve_with_server(server, auth, shutdown, on_event).await
 }
 
@@ -169,12 +188,14 @@ pub(crate) async fn serve_assistance(
     })
     .await
     .context("协助连接超时")??;
+    let announced = AtomicBool::new(false);
     session(
         &conn,
         &HostAuthPolicy::Assistance(token),
         Arc::new(Semaphore::new(1)),
         shutdown,
         Some(on_event),
+        &announced,
     )
     .await
 }
@@ -217,32 +238,40 @@ async fn serve_with_server(
                 sessions.spawn(async move {
                     if let Ok(conn) = incoming.await {
                         let peer = conn.remote_address();
+                        let announced_connected = AtomicBool::new(false);
                         let res = session(
                             &conn,
                             &auth,
                             slot,
                             session_shutdown,
                             on_event_session.clone(),
+                            &announced_connected,
                         )
                         .await;
+                        let was_connected = announced_connected.load(Ordering::Acquire);
                         match res {
                             Ok(()) => {
-                                if let Some(cb) = &on_event_session {
-                                    cb(HostStatusEvent::ClientDisconnected {
-                                        peer_addr: peer,
-                                        reason: None,
-                                    });
+                                if was_connected {
+                                    if let Some(cb) = &on_event_session {
+                                        cb(HostStatusEvent::ClientDisconnected {
+                                            peer_addr: peer,
+                                            reason: None,
+                                        });
+                                    }
                                 }
                             }
                             Err(e) => {
                                 let msg = format!("{e:#}");
                                 tracing::info!("桌面会话 {peer} 结束: {msg}");
                                 conn.close(1u32.into(), msg.as_bytes());
-                                if let Some(cb) = &on_event_session {
-                                    cb(HostStatusEvent::ClientDisconnected {
-                                        peer_addr: peer,
-                                        reason: Some(msg),
-                                    });
+                                // 仅对已实际接管会话的连接上报 ClientDisconnected，防止被拒的第二个连接误清当前正在受控提示！
+                                if was_connected {
+                                    if let Some(cb) = &on_event_session {
+                                        cb(HostStatusEvent::ClientDisconnected {
+                                            peer_addr: peer,
+                                            reason: Some(msg),
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -320,13 +349,9 @@ fn create_platform_capturer(auto_virtual_display: bool) -> Result<Box<dyn Screen
     #[cfg(target_os = "linux")]
     {
         let _ = auto_virtual_display;
-        match LinuxX11Capturer::new() {
-            Ok(cap) => Ok(Box::new(cap)),
-            Err(e) => {
-                tracing::warn!("Linux X11 桌面采集不可用，回退合成测试源: {e:#}");
-                Ok(Box::new(SyntheticCodeCapturer::new(1920, 1080)))
-            }
-        }
+        Ok(Box::new(LinuxX11Capturer::new().context(
+            "Linux X11 桌面采集不可用（请确认运行在 X11 图形会话且已配置 DISPLAY / XAUTHORITY）",
+        )?))
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
@@ -339,7 +364,7 @@ struct SessionStop(Arc<AtomicBool>);
 
 impl Drop for SessionStop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -349,6 +374,7 @@ async fn session(
     slot: Arc<Semaphore>,
     mut session_shutdown: watch::Receiver<bool>,
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
+    announced_connected: &AtomicBool,
 ) -> Result<()> {
     let (mut ctrl_tx, mut ctrl_rx, hello) = timeout(Duration::from_secs(10), async {
         let (tx, mut rx) = conn.accept_bi().await?;
@@ -357,9 +383,34 @@ async fn session(
     })
     .await??;
 
+    let keymap = match (
+        hello.preferred_keymap,
+        hello.client_os,
+        PlatformOs::current(),
+    ) {
+        (KeymapProfile::Native, PlatformOs::MacOs, PlatformOs::Windows | PlatformOs::Linux) => {
+            KeymapProfile::MacToWinLinuxCoder
+        }
+        (KeymapProfile::Native, PlatformOs::Windows | PlatformOs::Linux, PlatformOs::MacOs) => {
+            KeymapProfile::WinLinuxToMacCoder
+        }
+        (explicit, _, _) => explicit,
+    };
+
     let setup = async {
         verify_auth(auth, &hello)?;
         let permit = slot.try_acquire_owned().context("已有主控端连接")?;
+        #[cfg(target_os = "linux")]
+        let (capture, linux_injector) = tokio::task::spawn_blocking(move || {
+            let auto_vdd = crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
+            let cap = create_platform_capturer(auto_vdd)?;
+            let inj = LinuxX11Injector::new(keymap, cap.display_size()).context(
+                "Linux X11 远程键鼠输入不可用（请确认 X11 已启用 XTest 扩展并安装 libxtst6）",
+            )?;
+            Ok::<_, anyhow::Error>((cap, inj))
+        })
+        .await??;
+        #[cfg(not(target_os = "linux"))]
         let capture = tokio::task::spawn_blocking(|| {
             let auto_vdd = crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
             #[cfg(windows)]
@@ -377,10 +428,23 @@ async fn session(
             Ok::<_, anyhow::Error>(cap)
         })
         .await??;
-        Ok::<_, anyhow::Error>((permit, capture))
+        #[cfg(target_os = "linux")]
+        {
+            Ok::<_, anyhow::Error>((permit, capture, linux_injector))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok::<_, anyhow::Error>((permit, capture))
+        }
     }
     .await;
 
+    #[cfg(target_os = "linux")]
+    let (width, height) = setup
+        .as_ref()
+        .map(|(_, c, _)| c.display_size())
+        .unwrap_or_default();
+    #[cfg(not(target_os = "linux"))]
     let (width, height) = setup
         .as_ref()
         .map(|(_, c)| c.display_size())
@@ -401,12 +465,16 @@ async fn session(
         ctrl_tx.finish()?;
         let _ = timeout(Duration::from_secs(2), ctrl_tx.stopped()).await;
     }
+    #[cfg(target_os = "linux")]
+    let (_permit, capture, linux_injector) = setup?;
+    #[cfg(not(target_os = "linux"))]
     let (_permit, capture) = setup?;
     #[cfg(windows)]
     let _awake_guard = my_remote_input::win32::DisplayAwakeGuard::acquire();
     #[cfg(target_os = "macos")]
     let _awake_guard = my_remote_input::macos::DisplayAwakeGuard::acquire();
     let session_stop = SessionStop(Arc::new(AtomicBool::new(false)));
+    let stop_for_ctrl = session_stop.0.clone();
     let stop_for_cursor = session_stop.0.clone();
     let stop_for_input = session_stop.0.clone();
     let trusted_session = !matches!(auth, HostAuthPolicy::Assistance(_));
@@ -419,6 +487,7 @@ async fn session(
         height,
         active_mode
     );
+    announced_connected.store(true, Ordering::Release);
     if let Some(cb) = &on_event {
         cb(HostStatusEvent::ClientConnected {
             peer_addr: conn.remote_address(),
@@ -893,8 +962,14 @@ async fn session(
                                 let size_ref = active_size_for_ctrl.clone();
                                 let idr_ref = force_idr_ctrl.clone();
                                 let epoch_ref = display_epoch_for_ctrl.clone();
+                                let stop_ref = stop_for_ctrl.clone();
                                 tokio::spawn(async move {
                                     let res = crate::vdd_installer::install_driver().await;
+                                    // 会话在驱动安装/重载期间已断开时立刻中止，绝不在断线后重新启用独占虚拟屏或触碰已释放会话状态！
+                                    if stop_ref.load(Ordering::Acquire) || tx_ref.is_closed() {
+                                        vdd_ref.lock().unwrap().set_installing(false, None);
+                                        return;
+                                    }
                                     match res {
                                         Ok(minor) => {
                                             let packed = size_ref.load(Ordering::Relaxed);
@@ -905,45 +980,63 @@ async fn session(
                                             let vdd_post = vdd_ref.clone();
                                             let disp_post = disp_ref.clone();
                                             let auto_post = auto_ref.clone();
-                                            let (disp_snap, mon_list) =
-                                                tokio::task::spawn_blocking(move || {
+                                            let stop_post = stop_ref.clone();
+                                            let post_res = tokio::task::spawn_blocking(move || {
+                                                {
+                                                    let mut guard = vdd_post.lock().unwrap();
+                                                    if stop_post.load(Ordering::Acquire)
+                                                        || guard.is_closed()
                                                     {
-                                                        let mut guard = vdd_post.lock().unwrap();
-                                                        guard.prune_stale_guards();
-                                                        if was_exclusive {
-                                                            let _ = guard.enable_exclusive(
-                                                                auto_post.load(Ordering::Relaxed),
-                                                                None,
-                                                            );
-                                                        }
+                                                        return None;
                                                     }
-                                                    // 等待无头自动兜底或新挂载的虚拟屏在 PnP 重载后完成输出枚举（排除 13 FPS 模拟屏），确保最新 2K/4K 模式表立即可见
-                                                    #[cfg(windows)]
+                                                    guard.prune_stale_guards();
+                                                    if was_exclusive {
+                                                        let _ = guard.enable_exclusive(
+                                                            auto_post.load(Ordering::Relaxed),
+                                                            None,
+                                                        );
+                                                    }
+                                                }
+                                                // 等待无头自动兜底或新挂载的虚拟屏在 PnP 重载后完成输出枚举（排除 13 FPS 模拟屏），确保最新 2K/4K 模式表立即可见
+                                                #[cfg(windows)]
+                                                {
+                                                    let deadline = Instant::now()
+                                                        + Duration::from_millis(3200);
+                                                    while Instant::now() < deadline
+                                                        && !stop_post.load(Ordering::Acquire)
+                                                        && !my_remote_media::dxgi::has_real_attached_primary_output()
                                                     {
-                                                        let deadline = Instant::now()
-                                                            + Duration::from_millis(3200);
-                                                        while Instant::now() < deadline
-                                                            && !my_remote_media::dxgi::has_real_attached_primary_output()
-                                                        {
-                                                            std::thread::sleep(Duration::from_millis(
-                                                                120,
-                                                            ));
-                                                        }
+                                                        std::thread::sleep(Duration::from_millis(
+                                                            120,
+                                                        ));
                                                     }
-                                                    std::thread::sleep(Duration::from_millis(220));
-                                                    priv_ref.lock().unwrap().refresh_curtain_now();
-                                                    let mon_list = monitors::refresh_catalog(&cat_ref);
-                                                    let disp_snap =
-                                                        disp_post.lock().unwrap().snapshot(fb);
-                                                    (disp_snap, mon_list)
-                                                })
-                                                .await
-                                                .unwrap_or_else(|_| {
-                                                    (
-                                                        disp_ref.lock().unwrap().snapshot(fb),
-                                                        Vec::new(),
-                                                    )
-                                                });
+                                                }
+                                                if stop_post.load(Ordering::Acquire) {
+                                                    return None;
+                                                }
+                                                std::thread::sleep(Duration::from_millis(220));
+                                                if stop_post.load(Ordering::Acquire) {
+                                                    return None;
+                                                }
+                                                priv_ref.lock().unwrap().refresh_curtain_now();
+                                                let mon_list = monitors::refresh_catalog(&cat_ref);
+                                                let disp_snap =
+                                                    disp_post.lock().unwrap().snapshot(fb);
+                                                Some((disp_snap, mon_list))
+                                            })
+                                            .await;
+                                            let Some((disp_snap, mon_list)) =
+                                                post_res.ok().flatten()
+                                            else {
+                                                vdd_ref.lock().unwrap().set_installing(false, None);
+                                                return;
+                                            };
+                                            if stop_ref.load(Ordering::Acquire)
+                                                || tx_ref.is_closed()
+                                            {
+                                                vdd_ref.lock().unwrap().set_installing(false, None);
+                                                return;
+                                            }
                                             idr_ref.store(true, Ordering::Relaxed);
                                             epoch_ref.fetch_add(1, Ordering::Relaxed);
                                             let cur_warn = warn_ref.lock().unwrap().clone();
@@ -1331,27 +1424,16 @@ async fn session(
             Ok::<(), anyhow::Error>(())
         });
 
-        // 将 WindowsInjector 固定在独立 OS 线程运行，使 SetThreadDesktop (Default <-> Winlogon) 100% 绑定到同一线程！
-        let keymap = match (
-            hello.preferred_keymap,
-            hello.client_os,
-            PlatformOs::current(),
-        ) {
-            (KeymapProfile::Native, PlatformOs::MacOs, PlatformOs::Windows | PlatformOs::Linux) => {
-                KeymapProfile::MacToWinLinuxCoder
-            }
-            (KeymapProfile::Native, PlatformOs::Windows | PlatformOs::Linux, PlatformOs::MacOs) => {
-                KeymapProfile::WinLinuxToMacCoder
-            }
-            (explicit, _, _) => explicit,
-        };
+        // 将平台注入器固定在独立 OS 线程运行（Windows 保持 SetThreadDesktop 绑定，Linux 独占 X11 Display 连接）
         let init_size = (width, height);
         let injector_task = tokio::task::spawn_blocking(move || -> Result<()> {
             #[cfg(windows)]
             let mut injector = WindowsInjector::new(keymap, init_size);
             #[cfg(target_os = "macos")]
             let mut injector = MacOsInjector::new(keymap, init_size);
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(target_os = "linux")]
+            let mut injector = linux_injector;
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             let mut injector = DryRunInjector::new(keymap);
 
             let mut synced_size = init_size;
@@ -1478,8 +1560,13 @@ async fn session(
         task.abort();
     }
     drop(clipboard_sync);
-    // 先在隐私遮罩仍覆盖物理屏幕期间卸载会话虚拟屏并恢复原始物理显示器拓扑，再刷新隐私遮罩并还原原始分辨率与 DPI 缩放，最后执行锁屏确认并撤除遮罩
-    let _ = tokio::task::spawn_blocking(move || drop(vdd_ctrl)).await;
+    // 先在隐私遮罩仍覆盖物理屏幕期间标记虚拟屏会话关闭并立刻卸载全部会话虚拟屏、恢复原始物理显示器拓扑
+    // （即便后台驱动重载任务仍持有 Arc 克隆也无法再次启用独占虚拟屏），再刷新隐私遮罩并还原原始分辨率与 DPI 缩放，最后锁屏撤罩
+    let _ = tokio::task::spawn_blocking(move || {
+        vdd_ctrl.lock().unwrap().close_for_shutdown();
+        drop(vdd_ctrl);
+    })
+    .await;
     privacy_ctrl.lock().unwrap().refresh_curtain_now();
     let _ = tokio::task::spawn_blocking(move || drop(display_ctrl)).await;
     let priv_cleanup = privacy_ctrl.clone();
@@ -2465,7 +2552,16 @@ mod tests {
         let host = tokio::spawn(async move {
             let conn = server.accept().await.context("listener closed")?.await?;
             let (_stop_tx, stop_rx) = watch::channel(false);
-            session(&conn, &policy, Arc::new(Semaphore::new(1)), stop_rx, None).await
+            let announced = AtomicBool::new(false);
+            session(
+                &conn,
+                &policy,
+                Arc::new(Semaphore::new(1)),
+                stop_rx,
+                None,
+                &announced,
+            )
+            .await
         });
         let conn = client.connect(addr).await?;
         let (mut tx, mut rx) = conn.open_bi().await?;
@@ -2623,5 +2719,58 @@ mod refine_sync_tests {
         assert_eq!(c2.len(), 2);
         assert!(rem2, "仍有未满 120ms 的瓦片待后续老化");
         assert!(!mature2, "仅剩未成熟瓦片时应恢复 16ms 常态节拍而非 1ms 空轮询");
+    }
+
+    #[tokio::test]
+    async fn rejected_connection_does_not_emit_client_disconnected_event() -> Result<()> {
+        let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr();
+        let fp = server.certificate_fingerprint().to_string();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let disconnected_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dc_cb = disconnected_count.clone();
+        let on_event: Arc<dyn Fn(HostStatusEvent) + Send + Sync> = Arc::new(move |ev| {
+            if matches!(ev, HostStatusEvent::ClientDisconnected { .. }) {
+                dc_cb.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let host = tokio::spawn(serve_with_server(
+            server,
+            HostAuthPolicy::PairingCode("expected-secret".to_string()),
+            shutdown_rx,
+            Some(on_event),
+        ));
+
+        let client = my_remote_net::quic_transport::QuicViewerClient::new_pinned(&fp)?;
+        let conn = client.connect(addr).await?;
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        write_framed_msg(
+            &mut tx,
+            &ClientHello {
+                protocol_version: DESKTOP_PROTOCOL_VERSION,
+                client_name: "unauthorized-peer".to_string(),
+                client_os: PlatformOs::current(),
+                auth_token: "wrong-secret".to_string(),
+                preferred_color_mode: ColorMode::BuildToLossless444,
+                preferred_keymap: KeymapProfile::Native,
+            },
+        )
+        .await?;
+        let welcome: HostWelcome = read_framed_msg_limited(&mut rx, 4096).await?;
+        assert!(!welcome.accepted);
+        conn.close(0u32.into(), b"done");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(3), host).await??;
+
+        assert_eq!(
+            disconnected_count.load(Ordering::Relaxed),
+            0,
+            "被拒绝的连接绝不应触发 ClientDisconnected 从而清掉当前正在受控提示"
+        );
+        Ok(())
     }
 }

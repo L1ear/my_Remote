@@ -10,17 +10,161 @@
 use anyhow::{anyhow, Context, Result};
 pub use quinn::{Connection as QuicConnection, RecvStream, SendStream};
 use quinn::{ClientConfig, Connection, Endpoint, IdleTimeout, ServerConfig, TransportConfig};
+use rand::RngCore;
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose, SanType, SerialNumber,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::ring::default_provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
+use rustls::{DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const DEFAULT_QUIC_PORT: u16 = 21180;
 pub const ALPN_MY_REMOTE_V1: &[u8] = b"my-remote/1";
+
+/// RFC 8410 Ed25519 PKCS#8 v1 PrivateKeyInfo DER 固定 16 字节头部（后接 32 字节种子）
+const ED25519_PKCS8_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+fn ed25519_keypair_from_seed(seed: [u8; 32]) -> Result<(KeyPair, Vec<u8>)> {
+    let mut der = Vec::with_capacity(48);
+    der.extend_from_slice(&ED25519_PKCS8_PREFIX);
+    der.extend_from_slice(&seed);
+    let pk = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.clone()));
+    let kp = KeyPair::from_der_and_sign_algo(&pk, &rcgen::PKCS_ED25519)
+        .context("从 Ed25519 种子构造 TLS 密钥对失败")?;
+    Ok((kp, der))
+}
+
+/// 从私人网络共享令牌确定性派生专属私人网络根 CA（无需中心 CA 服务器，同网设备推导出完全一致的根证书）
+fn derive_mesh_root_ca(network_token: &str) -> Result<(Certificate, KeyPair)> {
+    anyhow::ensure!(!network_token.trim().is_empty(), "私人网络令牌不能为空");
+    let mut h = Sha256::new();
+    h.update(b"lucidesk-mesh-tls-ca-v1:");
+    h.update(network_token.trim().as_bytes());
+    let seed: [u8; 32] = h.finalize().into();
+    let (ca_key, _) = ed25519_keypair_from_seed(seed)?;
+
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::CrlSign,
+    ];
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "Lucidesk Private Mesh Root CA");
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+    let mut serial = [0u8; 16];
+    serial.copy_from_slice(&seed[..16]);
+    serial[0] &= 0x7F;
+    if serial.iter().all(|&b| b == 0) {
+        serial[15] = 1;
+    }
+    params.serial_number = Some(SerialNumber::from_slice(&serial));
+
+    let ca_cert = params
+        .self_signed(&ca_key)
+        .context("生成私人网络根 CA 证书失败")?;
+    Ok((ca_cert, ca_key))
+}
+
+fn load_or_create_mesh_device_seed(path: Option<&Path>) -> Result<[u8; 32]> {
+    if let Some(p) = path {
+        if let Ok(bytes) = std::fs::read(p) {
+            if bytes.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&bytes);
+                return Ok(seed);
+            }
+        }
+    }
+    let mut seed = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut seed);
+    if let Some(p) = path {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(p) {
+            use std::io::Write;
+            let _ = f.write_all(&seed);
+            let _ = f.flush();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    Ok(seed)
+}
+
+/// 生成由私人网络根 CA 签发、绑定目标虚拟 IP SAN 与持久设备密钥的宿主机 TLS 证书
+fn generate_mesh_host_cert(
+    bind_ip: IpAddr,
+    network_token: &str,
+    identity_key_path: Option<&Path>,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let (ca_cert, ca_key) = derive_mesh_root_ca(network_token)?;
+    let device_seed = load_or_create_mesh_device_seed(identity_key_path)?;
+    let (leaf_key, leaf_pkcs8_der) = ed25519_keypair_from_seed(device_seed)?;
+
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::NoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params
+        .distinguished_name
+        .push(DnType::CommonName, format!("Lucidesk Mesh Host ({bind_ip})"));
+    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2099, 1, 1);
+
+    let mut sans = vec![SanType::DnsName("my-remote.local".try_into()?)];
+    if !bind_ip.is_unspecified() {
+        sans.push(SanType::IpAddress(bind_ip));
+    }
+    params.subject_alt_names = sans;
+
+    // 确定性序列号：同一台设备 + 同虚拟 IP + 同私人网络在重启/升级后证书 DER 与指纹完全稳定，支持无感 TOFU 钉扎
+    let mut sh = Sha256::new();
+    sh.update(b"lucidesk-mesh-leaf-v1:");
+    sh.update(leaf_key.public_key_raw());
+    sh.update(bind_ip.to_string().as_bytes());
+    sh.update(network_token.trim().as_bytes());
+    let digest = sh.finalize();
+    let mut serial = [0u8; 16];
+    serial.copy_from_slice(&digest[..16]);
+    serial[0] &= 0x7F;
+    if serial.iter().all(|&b| b == 0) {
+        serial[15] = 1;
+    }
+    params.serial_number = Some(SerialNumber::from_slice(&serial));
+
+    let leaf_cert = params
+        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .context("签发私人网络主机 TLS 证书失败")?;
+
+    let cert_der = CertificateDer::from(leaf_cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_pkcs8_der));
+    Ok((vec![cert_der], key_der))
+}
 
 /// 构建低延迟、大吞吐（BBR + 16/32MB 流控窗口）、短保活且适配 EasyTier Wintun MTU 的 QUIC 传输配置
 fn build_transport_config() -> Result<Arc<TransportConfig>> {
@@ -41,7 +185,7 @@ fn build_transport_config() -> Result<Arc<TransportConfig>> {
     Ok(Arc::new(transport))
 }
 
-/// 生成宿主机自签名 TLS 证书（运行在 EasyTier 端到端加密网内 + 握手令牌鉴权）
+/// 生成宿主机自签名 TLS 证书（用于配对码 / 临时协助等由指纹显式钉扎的会话）
 fn generate_self_signed_cert() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let certified = rcgen::generate_simple_self_signed(vec![
         "my-remote.local".to_string(),
@@ -63,8 +207,27 @@ pub struct QuicHostServer {
 
 impl QuicHostServer {
     pub fn bind(bind_addr: SocketAddr) -> Result<Self> {
-        let _ = default_provider().install_default();
         let (certs, key) = generate_self_signed_cert()?;
+        Self::bind_with_cert(bind_addr, certs, key)
+    }
+
+    /// 绑定私人网络桌面宿主机：使用由私人网络共享密钥派生的 CA 签发并绑定目标 IP SAN 的持久设备证书，
+    /// 使主控端在发送任何访问密码或会话令牌之前就能通过 TLS 握手完成设备身份密码学校验。
+    pub fn bind_mesh(
+        bind_addr: SocketAddr,
+        network_token: &str,
+        identity_key_path: Option<&Path>,
+    ) -> Result<Self> {
+        let (certs, key) = generate_mesh_host_cert(bind_addr.ip(), network_token, identity_key_path)?;
+        Self::bind_with_cert(bind_addr, certs, key)
+    }
+
+    fn bind_with_cert(
+        bind_addr: SocketAddr,
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self> {
+        let _ = default_provider().install_default();
         let fingerprint = format!("{:x}", Sha256::digest(certs[0].as_ref()));
 
         let mut server_crypto = rustls::ServerConfig::builder()
@@ -90,7 +253,9 @@ impl QuicHostServer {
         self.local_addr
     }
 
-    pub fn certificate_fingerprint(&self) -> &str { &self.fingerprint }
+    pub fn certificate_fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
 
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"session ended");
@@ -104,16 +269,65 @@ impl QuicHostServer {
 /// 控制端 QUIC 客户端
 pub struct QuicViewerClient {
     endpoint: Endpoint,
+    use_ip_sni: bool,
+    observed_fingerprint: Option<Arc<Mutex<Option<String>>>>,
 }
 
 impl QuicViewerClient {
     pub fn new() -> Result<Self> {
-        Self::with_verifier(P2pSelfSignedVerifier(None))
+        Self::with_custom_verifier(Arc::new(P2pSelfSignedVerifier(None)), false, None)
     }
 
     pub fn new_pinned(fingerprint: &str) -> Result<Self> {
-        anyhow::ensure!(fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()), "配对码中的证书指纹无效");
-        Self::with_verifier(P2pSelfSignedVerifier(Some(fingerprint.to_ascii_lowercase())))
+        anyhow::ensure!(
+            fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+            "配对码中的证书指纹无效"
+        );
+        Self::with_custom_verifier(
+            Arc::new(P2pSelfSignedVerifier(Some(fingerprint.to_ascii_lowercase()))),
+            false,
+            None,
+        )
+    }
+
+    /// 私人网络（Mesh）强身份校验客户端：
+    /// 1. 在 TLS 握手阶段校验对端证书必须由同私人网络 CA 签发且 SAN 匹配目标虚拟 IP（发送凭据前即拦截伪造/错网主机）；
+    /// 2. 若本地已记录该设备持久证书指纹（TOFU），同时强制校验证书指纹一致，防止同网 IP 复用或中间人冒充。
+    pub fn new_mesh_verified(
+        network_token: &str,
+        expected_peer_fingerprint: Option<&str>,
+    ) -> Result<Self> {
+        let _ = default_provider().install_default();
+        let (ca_cert, _) = derive_mesh_root_ca(network_token)?;
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_cert.der().to_vec()))
+            .context("装载私人网络 CA 根证书失败")?;
+        let webpki = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(default_provider()),
+        )
+        .build()
+        .context("构建私人网络 TLS 证书校验器失败")?;
+
+        let expected = match expected_peer_fingerprint {
+            Some(fp) => {
+                let clean = fp.trim().to_ascii_lowercase();
+                anyhow::ensure!(
+                    clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "已钉扎的设备证书指纹格式无效"
+                );
+                Some(clean)
+            }
+            None => None,
+        };
+        let observed = Arc::new(Mutex::new(None));
+        let verifier = Arc::new(MeshServerCertVerifier {
+            inner: webpki,
+            expected_fingerprint: expected,
+            observed_fingerprint: observed.clone(),
+        });
+        Self::with_custom_verifier(verifier, true, Some(observed))
     }
 
     pub fn from_pairing_code(code: &str) -> Result<(Self, &str)> {
@@ -122,11 +336,15 @@ impl QuicViewerClient {
         Ok((Self::new_pinned(fingerprint)?, token))
     }
 
-    fn with_verifier(verifier: P2pSelfSignedVerifier) -> Result<Self> {
+    fn with_custom_verifier(
+        verifier: Arc<dyn ServerCertVerifier>,
+        use_ip_sni: bool,
+        observed_fingerprint: Option<Arc<Mutex<Option<String>>>>,
+    ) -> Result<Self> {
         let _ = default_provider().install_default();
         let mut client_crypto = rustls::ClientConfig::builder()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
         client_crypto.alpn_protocols = vec![ALPN_MY_REMOTE_V1.to_vec()];
 
@@ -137,20 +355,98 @@ impl QuicViewerClient {
 
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
         endpoint.set_default_client_config(client_cfg);
-        Ok(Self { endpoint })
+        Ok(Self {
+            endpoint,
+            use_ip_sni,
+            observed_fingerprint,
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.endpoint.local_addr()?)
     }
 
+    /// 返回本次已通过私人网络 CA 校验的对端设备持久证书指纹（供首次建连后钉扎到 `SavedPeer`）
+    pub fn verified_peer_fingerprint(&self) -> Option<String> {
+        self.observed_fingerprint
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|g| g.clone()))
+    }
+
     pub async fn connect(&self, remote_addr: SocketAddr) -> Result<Connection> {
+        let sni = if self.use_ip_sni {
+            remote_addr.ip().to_string()
+        } else {
+            "my-remote.local".to_string()
+        };
         let conn = self
             .endpoint
-            .connect(remote_addr, "my-remote.local")?
+            .connect(remote_addr, &sni)?
             .await
             .map_err(|e| anyhow!("QUIC 连接 {} 失败: {}", remote_addr, e))?;
         Ok(conn)
+    }
+}
+
+/// 私人网络 TLS 校验器：使用标准 WebPKI 校验私人网络根 CA 链 + 目标 IP SAN，并附加设备持久证书指纹钉扎
+#[derive(Debug)]
+struct MeshServerCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    expected_fingerprint: Option<String>,
+    observed_fingerprint: Arc<Mutex<Option<String>>>,
+}
+
+impl ServerCertVerifier for MeshServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, RustlsError> {
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .map_err(|e| {
+                RustlsError::General(format!(
+                    "目标设备身份验证失败（请确认对端已升级至 v0.10.5+ 且属于同一私人网络）: {e}"
+                ))
+            })?;
+        let actual_fp = format!("{:x}", Sha256::digest(end_entity.as_ref()));
+        if let Some(pin) = &self.expected_fingerprint {
+            if *pin != actual_fp {
+                return Err(RustlsError::General(
+                    "目标设备身份证书指纹已变更（可能已重装系统或 IP 被其他设备占用）；若确认可信，请在设备列表中移除该设备旧记录后重新连接"
+                        .into(),
+                ));
+            }
+        }
+        if let Ok(mut guard) = self.observed_fingerprint.lock() {
+            *guard = Some(actual_fp);
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
     }
 }
 
@@ -207,5 +503,83 @@ impl ServerCertVerifier for P2pSelfSignedVerifier {
         default_provider()
             .signature_verification_algorithms
             .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mesh_verified_client_enforces_network_ca_ip_san_and_device_pinning() {
+        let key_path = std::env::temp_dir().join(format!(
+            "lucidesk_mesh_id_ut_{}_{}.key",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let server = QuicHostServer::bind_mesh(
+            "127.0.0.1:0".parse().unwrap(),
+            "mesh-token-alpha",
+            Some(&key_path),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let expected_fp = server.certificate_fingerprint().to_string();
+
+        // 重启后复用同一持久设备密钥必须产生完全一致的指纹（确保跨重启/升级无感钉扎）
+        let server_restarted = QuicHostServer::bind_mesh(
+            "127.0.0.1:0".parse().unwrap(),
+            "mesh-token-alpha",
+            Some(&key_path),
+        )
+        .unwrap();
+        assert_eq!(server_restarted.certificate_fingerprint(), expected_fp);
+        server_restarted.close();
+
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Some(incoming) = server.accept().await {
+                    let _ = incoming.await;
+                }
+            }
+        });
+
+        // 1. 同私人网络首次连接：通过私人网络 CA + IP SAN 校验，并返回可钉扎的持久指纹
+        let client_ok = QuicViewerClient::new_mesh_verified("mesh-token-alpha", None).unwrap();
+        let conn = client_ok.connect(addr).await.expect("same mesh should verify");
+        assert_eq!(
+            client_ok.verified_peer_fingerprint().as_deref(),
+            Some(expected_fp.as_str())
+        );
+        conn.close(0u32.into(), b"ok");
+
+        // 2. 使用已钉扎指纹二次连接：通过校验
+        let client_pinned =
+            QuicViewerClient::new_mesh_verified("mesh-token-alpha", Some(&expected_fp)).unwrap();
+        let conn2 = client_pinned
+            .connect(addr)
+            .await
+            .expect("pinned mesh peer should verify");
+        conn2.close(0u32.into(), b"ok");
+
+        // 3. 错误的私人网络令牌：TLS 握手阶段直接拒绝（绝不发送 ClientHello）
+        let client_wrong_net =
+            QuicViewerClient::new_mesh_verified("mesh-token-other", None).unwrap();
+        assert!(
+            client_wrong_net.connect(addr).await.is_err(),
+            "mismatched mesh CA must fail TLS verification"
+        );
+
+        // 4. 钉扎指纹不匹配（同网 IP 被其他主机冒充）：TLS 握手阶段直接拒绝
+        let fake_pin = "0".repeat(64);
+        let client_wrong_pin =
+            QuicViewerClient::new_mesh_verified("mesh-token-alpha", Some(&fake_pin)).unwrap();
+        assert!(
+            client_wrong_pin.connect(addr).await.is_err(),
+            "mismatched device fingerprint must fail TLS verification"
+        );
+
+        accept_task.abort();
+        let _ = std::fs::remove_file(&key_path);
     }
 }
