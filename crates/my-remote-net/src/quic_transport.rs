@@ -9,7 +9,9 @@
 
 use anyhow::{anyhow, Context, Result};
 pub use quinn::{Connection as QuicConnection, RecvStream, SendStream};
-use quinn::{ClientConfig, Connection, Endpoint, IdleTimeout, ServerConfig, TransportConfig};
+use quinn::{
+    ClientConfig, Connection, Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TransportConfig,
+};
 use rand::RngCore;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -185,17 +187,64 @@ fn build_transport_config() -> Result<Arc<TransportConfig>> {
     Ok(Arc::new(transport))
 }
 
+/// 可复用的宿主机 TLS 凭据（用于临时协助同时监听 P2P 打洞套接字与 WebSocket 中继回退套接字，保持指纹完全一致）
+#[derive(Clone)]
+pub struct HostTlsMaterial {
+    cert_der: Vec<u8>,
+    key_pkcs8_der: Vec<u8>,
+    fingerprint: String,
+}
+
+impl HostTlsMaterial {
+    pub fn generate_self_signed() -> Result<Self> {
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "my-remote.local".to_string(),
+            "localhost".to_string(),
+        ])?;
+        let cert_der = certified.cert.der().to_vec();
+        let key_pkcs8_der = certified.key_pair.serialize_der();
+        let fingerprint = format!("{:x}", Sha256::digest(&cert_der));
+        Ok(Self {
+            cert_der,
+            key_pkcs8_der,
+            fingerprint,
+        })
+    }
+
+    pub fn certificate_fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    fn into_rustls(&self) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        (
+            vec![CertificateDer::from(self.cert_der.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key_pkcs8_der.clone())),
+        )
+    }
+}
+
 /// 生成宿主机自签名 TLS 证书（用于配对码 / 临时协助等由指纹显式钉扎的会话）
 fn generate_self_signed_cert() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let certified = rcgen::generate_simple_self_signed(vec![
-        "my-remote.local".to_string(),
-        "localhost".to_string(),
-    ])?;
-    let cert_der = CertificateDer::from(certified.cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        certified.key_pair.serialize_der(),
+    Ok(HostTlsMaterial::generate_self_signed()?.into_rustls())
+}
+
+fn build_server_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<(ServerConfig, String)> {
+    let _ = default_provider().install_default();
+    let fingerprint = format!("{:x}", Sha256::digest(certs[0].as_ref()));
+
+    let mut server_crypto = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    server_crypto.alpn_protocols = vec![ALPN_MY_REMOTE_V1.to_vec()];
+
+    let mut server_cfg = ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)?,
     ));
-    Ok((vec![cert_der], key_der))
+    server_cfg.transport_config(build_transport_config()?);
+    Ok((server_cfg, fingerprint))
 }
 
 /// 宿主机 QUIC 服务端
@@ -209,6 +258,29 @@ impl QuicHostServer {
     pub fn bind(bind_addr: SocketAddr) -> Result<Self> {
         let (certs, key) = generate_self_signed_cert()?;
         Self::bind_with_cert(bind_addr, certs, key)
+    }
+
+    pub fn bind_with_material(bind_addr: SocketAddr, material: &HostTlsMaterial) -> Result<Self> {
+        let (certs, key) = material.into_rustls();
+        Self::bind_with_cert(bind_addr, certs, key)
+    }
+
+    /// 将已完成 UDP 打洞的套接字直接升级为 QUIC 宿主机服务端（零二次封装，复用原 NAT 映射端口）
+    pub fn from_udp_socket_with_material(
+        socket: std::net::UdpSocket,
+        material: &HostTlsMaterial,
+    ) -> Result<Self> {
+        let (certs, key) = material.into_rustls();
+        let (server_cfg, fingerprint) = build_server_config(certs, key)?;
+        socket.set_nonblocking(true)?;
+        let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("缺少可用的异步 UDP 运行时"))?;
+        let endpoint = Endpoint::new(EndpointConfig::default(), Some(server_cfg), socket, runtime)?;
+        let local_addr = endpoint.local_addr()?;
+        Ok(Self {
+            endpoint,
+            local_addr,
+            fingerprint,
+        })
     }
 
     /// 绑定私人网络桌面宿主机：使用由私人网络共享密钥派生的 CA 签发并绑定目标 IP SAN 的持久设备证书，
@@ -227,19 +299,7 @@ impl QuicHostServer {
         certs: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<Self> {
-        let _ = default_provider().install_default();
-        let fingerprint = format!("{:x}", Sha256::digest(certs[0].as_ref()));
-
-        let mut server_crypto = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
-        server_crypto.alpn_protocols = vec![ALPN_MY_REMOTE_V1.to_vec()];
-
-        let mut server_cfg = ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)?,
-        ));
-        server_cfg.transport_config(build_transport_config()?);
-
+        let (server_cfg, fingerprint) = build_server_config(certs, key)?;
         let endpoint = Endpoint::server(server_cfg, bind_addr)?;
         let local_addr = endpoint.local_addr()?;
         Ok(Self {
@@ -284,6 +344,20 @@ impl QuicViewerClient {
             "配对码中的证书指纹无效"
         );
         Self::with_custom_verifier(
+            Arc::new(P2pSelfSignedVerifier(Some(fingerprint.to_ascii_lowercase()))),
+            false,
+            None,
+        )
+    }
+
+    /// 将已完成 UDP 打洞的套接字直接升级为钉扎证书指纹的 QUIC 客户端
+    pub fn from_udp_socket_pinned(socket: std::net::UdpSocket, fingerprint: &str) -> Result<Self> {
+        anyhow::ensure!(
+            fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
+            "配对码中的证书指纹无效"
+        );
+        Self::with_custom_verifier_and_socket(
+            Some(socket),
             Arc::new(P2pSelfSignedVerifier(Some(fingerprint.to_ascii_lowercase()))),
             false,
             None,
@@ -341,6 +415,15 @@ impl QuicViewerClient {
         use_ip_sni: bool,
         observed_fingerprint: Option<Arc<Mutex<Option<String>>>>,
     ) -> Result<Self> {
+        Self::with_custom_verifier_and_socket(None, verifier, use_ip_sni, observed_fingerprint)
+    }
+
+    fn with_custom_verifier_and_socket(
+        socket: Option<std::net::UdpSocket>,
+        verifier: Arc<dyn ServerCertVerifier>,
+        use_ip_sni: bool,
+        observed_fingerprint: Option<Arc<Mutex<Option<String>>>>,
+    ) -> Result<Self> {
         let _ = default_provider().install_default();
         let mut client_crypto = rustls::ClientConfig::builder()
             .dangerous()
@@ -353,7 +436,15 @@ impl QuicViewerClient {
         ));
         client_cfg.transport_config(build_transport_config()?);
 
-        let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+        let mut endpoint = match socket {
+            Some(udp) => {
+                udp.set_nonblocking(true)?;
+                let runtime =
+                    quinn::default_runtime().ok_or_else(|| anyhow!("缺少可用的异步 UDP 运行时"))?;
+                Endpoint::new(EndpointConfig::default(), None, udp, runtime)?
+            }
+            None => Endpoint::client("0.0.0.0:0".parse()?)?,
+        };
         endpoint.set_default_client_config(client_cfg);
         Ok(Self {
             endpoint,
@@ -379,9 +470,18 @@ impl QuicViewerClient {
         } else {
             "my-remote.local".to_string()
         };
+        self.connect_with_sni(remote_addr, &sni).await
+    }
+
+    /// 拨号到指定传输地址，但按 `server_name`（如 EasyTier no_tun 本地端口转发时的对端真实虚拟 IP）校验 TLS 证书 SAN
+    pub async fn connect_with_sni(
+        &self,
+        remote_addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<Connection> {
         let conn = self
             .endpoint
-            .connect(remote_addr, &sni)?
+            .connect(remote_addr, server_name)?
             .await
             .map_err(|e| anyhow!("QUIC 连接 {} 失败: {}", remote_addr, e))?;
         Ok(conn)

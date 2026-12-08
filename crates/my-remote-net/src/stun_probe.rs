@@ -104,7 +104,7 @@ fn bind_socket_to_nic(sock: &Socket, nic: &NicInfo) -> Result<()> {
     Ok(())
 }
 
-fn build_stun_binding_request() -> ([u8; 20], [u8; 12]) {
+pub(crate) fn build_stun_binding_request() -> ([u8; 20], [u8; 12]) {
     let mut req = [0u8; 20];
     req[0] = 0x00;
     req[1] = 0x01; // Binding Request
@@ -115,7 +115,7 @@ fn build_stun_binding_request() -> ([u8; 20], [u8; 12]) {
     (req, tx_id)
 }
 
-fn parse_stun_mapped_addr(buf: &[u8], expected_tx: &[u8; 12]) -> Option<SocketAddrV4> {
+pub(crate) fn parse_stun_mapped_addr(buf: &[u8], expected_tx: &[u8; 12]) -> Option<SocketAddrV4> {
     if buf.len() < 20 || &buf[8..20] != expected_tx {
         return None;
     }

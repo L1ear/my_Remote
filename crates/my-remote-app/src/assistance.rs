@@ -1,17 +1,18 @@
-use crate::{
-    desktop::{serve_assistance, HostStatusEvent},
-};
+use crate::desktop::{serve_assistance, serve_assistance_dual, HostStatusEvent};
 use anyhow::{bail, Context, Result};
 use my_remote_net::{
-    assistance::{bind_bridge, AssistanceSocket},
-    quic_transport::QuicHostServer,
+    assistance::{
+        bind_bridge, generate_punch_nonce, is_loopback_endpoint, prepare_p2p_socket, punch_udp,
+        AssistanceSocket, PunchRole, P2P_PUNCH_TIMEOUT,
+    },
+    quic_transport::{HostTlsMaterial, QuicHostServer},
 };
 use my_remote_proto::assistance::{valid_code, ClientSignal, ServerSignal, CODE_LIFETIME_SECONDS};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 
@@ -66,6 +67,44 @@ fn connection_qr(mode: &str, address: &str, code: &str) -> Result<QrGrid> {
     Ok(QrGrid::encode(link.as_str())?)
 }
 
+/// 生成供手机端「扫码同步电脑私人 P2P 网络」使用的二维码（`lucidesk://mesh?...`）
+pub fn mesh_sync_qr(
+    network_name: &str,
+    network_secret: &str,
+    bootstrap_peers: &[String],
+    desktop_port: u16,
+    assistance_endpoint: &str,
+) -> Option<QrGrid> {
+    let name = network_name.trim();
+    let secret = network_secret.trim();
+    if name.is_empty() || secret.is_empty() {
+        return None;
+    }
+    let mut link = reqwest::Url::parse("lucidesk://mesh").ok()?;
+    {
+        let mut pairs = link.query_pairs_mut();
+        pairs.append_pair("name", name);
+        pairs.append_pair("secret", secret);
+        let peers: Vec<&str> = bootstrap_peers
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !peers.is_empty() {
+            pairs.append_pair("peers", &peers.join(","));
+        }
+        if desktop_port > 0 {
+            pairs.append_pair("port", &desktop_port.to_string());
+        }
+        let assist = assistance_endpoint.trim();
+        if !assist.is_empty() {
+            pairs.append_pair("assist", assist);
+        }
+    }
+    QrGrid::encode(link.as_str()).ok()
+}
+
 fn random_token() -> String {
     let mut secret = [0; 16];
     OsRng.fill_bytes(&mut secret);
@@ -106,6 +145,7 @@ pub async fn share(
     mut allow: mpsc::Receiver<()>,
     update: Arc<dyn Fn(ShareStatus) + Send + Sync>,
 ) -> Result<()> {
+    let allow_loopback = is_loopback_endpoint(endpoint);
     let setup = async {
         let mut relay = AssistanceSocket::connect(endpoint).await?;
         relay.send(ClientSignal::Share).await?;
@@ -141,13 +181,26 @@ pub async fn share(
             }
         }
         update(ShareStatus::Connecting);
-        let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
-        let bridge = bind_bridge(server.local_addr()).await?;
+        let material = HostTlsMaterial::generate_self_signed()?;
+        let relay_server =
+            QuicHostServer::bind_with_material("127.0.0.1:0".parse()?, &material)?;
+        let bridge = bind_bridge(relay_server.local_addr()).await?;
         let token = random_token();
+
+        let p2p_socket = prepare_p2p_socket(allow_loopback).await.ok();
+        let (candidates, punch_nonce) = match p2p_socket.as_ref() {
+            Some(p2p) if !p2p.candidates.is_empty() => {
+                (p2p.candidates.clone(), Some(generate_punch_nonce()))
+            }
+            _ => (Vec::new(), None),
+        };
+
         relay
             .send(ClientSignal::Allow {
-                fingerprint: server.certificate_fingerprint().into(),
+                fingerprint: material.certificate_fingerprint().into(),
                 token: token.clone(),
+                candidates,
+                punch_nonce: punch_nonce.clone(),
             })
             .await?;
         if !matches!(
@@ -156,26 +209,117 @@ pub async fn share(
         ) {
             bail!("协助服务器未准备好中继");
         }
-        Ok::<_, anyhow::Error>((relay, server, bridge, token))
+        Ok::<_, anyhow::Error>((
+            relay,
+            material,
+            relay_server,
+            bridge,
+            token,
+            p2p_socket,
+            punch_nonce,
+        ))
     };
 
-    let (relay, server, bridge, token) = tokio::select! {
+    let (relay, material, relay_server, bridge, token, p2p_socket, punch_nonce) = tokio::select! {
         biased;
         _ = stop.changed() => return Ok(()),
         result = setup => result?,
     };
+
+    let (peer_cand_tx, peer_cand_rx) = oneshot::channel::<Vec<SocketAddr>>();
+    let (p2p_server_tx, p2p_server_rx) = oneshot::channel();
+    let (relay_stop_tx, mut relay_stop_rx) = oneshot::channel::<()>();
+
+    // Concurrently attempt UDP hole punching once the viewer sends its UDP candidates.
+    let punch_task = tokio::spawn(async move {
+        let (Some(p2p), Some(nonce)) = (p2p_socket, punch_nonce) else {
+            return;
+        };
+        let Ok(Ok(peer_candidates)) = timeout(Duration::from_secs(6), peer_cand_rx).await else {
+            return;
+        };
+        if peer_candidates.is_empty() {
+            return;
+        }
+        match punch_udp(
+            &p2p.socket,
+            PunchRole::Host,
+            &nonce,
+            &peer_candidates,
+            P2P_PUNCH_TIMEOUT,
+        )
+        .await
+        {
+            Ok(viewer_addr) => {
+                tracing::info!("临时协助被控端 UDP P2P 打洞成功，对端={viewer_addr}");
+                if let Ok(std_udp) = p2p.socket.into_std() {
+                    if let Ok(p2p_server) =
+                        QuicHostServer::from_udp_socket_with_material(std_udp, &material)
+                    {
+                        let _ = p2p_server_tx.send(p2p_server);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::info!("临时协助被控端 P2P 打洞未通，保持中继监听: {err:#}");
+            }
+        }
+    });
+
+    let relay_forward = async move {
+        tokio::select! {
+            biased;
+            _ = &mut relay_stop_rx => Ok(()),
+            res = relay.forward_with_candidates(bridge, Some(peer_cand_tx)) => res,
+        }
+    };
+
     let on_event = Arc::new(move |event| {
         if matches!(event, HostStatusEvent::ClientConnected { .. }) {
             update(ShareStatus::Active);
         }
     });
     let session_stop = stop.clone();
+    let mut relay_stop_slot = Some(relay_stop_tx);
     let result = tokio::select! {
         biased;
         _ = stop.changed() => Ok(()),
-        result = serve_assistance(&server, token, Duration::from_secs(30), session_stop, on_event) => result,
-        result = relay.forward(bridge) => result,
+        result = serve_assistance_dual(
+            &relay_server,
+            p2p_server_rx,
+            token,
+            Duration::from_secs(30),
+            session_stop,
+            on_event,
+            || {
+                if let Some(tx) = relay_stop_slot.take() {
+                    let _ = tx.send(());
+                }
+            },
+        ) => result,
+        result = relay_forward => result,
     };
-    server.close();
+    punch_task.abort();
+    relay_server.close();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mesh_sync_qr_encodes_credentials_and_peers() {
+        assert!(mesh_sync_qr("", "secret", &[], 21180, "").is_none());
+        let qr = mesh_sync_qr(
+            "my_lan",
+            "top_secret",
+            &["tcp://node1.test:11010".into(), "udp://node2.test:11010".into()],
+            21180,
+            "https://assist.lucidesk.app",
+        )
+        .expect("mesh sync qr");
+        assert!(qr.size >= 21);
+        assert_eq!(qr.modules.len(), qr.size * qr.size);
+    }
 }

@@ -266,6 +266,8 @@ pub struct HubUiPayload {
     pub peers: Vec<PeerDto>,
     pub session: SessionDto,
     pub share: crate::assistance::ShareStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_sync_qr: Option<crate::assistance::QrGrid>,
     pub doctor_summary: Option<String>,
     pub toast: Option<ToastDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -898,6 +900,13 @@ pub fn build_hub_payload(
         autostart_enabled: snap.autostart_enabled,
         virtual_display,
         share: snap.share_status.clone(),
+        mesh_sync_qr: crate::assistance::mesh_sync_qr(
+            &snap.config.network_name,
+            &snap.config.network_secret,
+            &snap.config.bootstrap_peers,
+            snap.config.desktop_port,
+            snap.config.assistance_endpoint(),
+        ),
         local_node: LocalNodeDto {
             hostname: host_name,
             os_kind: local_os_kind,

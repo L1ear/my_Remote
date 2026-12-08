@@ -1259,7 +1259,7 @@ impl EngineRuntime {
         let ctrl_cmd_tx_for_task = ctrl_cmd_tx.clone();
         let task = tokio::spawn(async move {
             let outcome = async {
-                let (client, target_addr, auth_token, password_supplied, relay_task, peer_modes) =
+                let (client, target_addr, preconnected, auth_token, password_supplied, _assist_guard, peer_modes) =
                     match request {
                         ViewerRequest::Mesh {
                             target_addr,
@@ -1268,55 +1268,65 @@ impl EngineRuntime {
                             auth_token,
                             password_supplied,
                         } => (
-                            Arc::new(QuicViewerClient::new_mesh_verified(
+                            Some(Arc::new(QuicViewerClient::new_mesh_verified(
                                 &network_token,
                                 expected_fingerprint.as_deref(),
-                            )?),
+                            )?)),
                             target_addr,
+                            None,
                             auth_token,
                             password_supplied,
                             None,
                             peer_modes,
                         ),
                         ViewerRequest::Assistance { endpoint, code } => {
-                            let (relay, fingerprint, token) = tokio::select! {
+                            let approved = tokio::select! {
                                 biased;
                                 _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
-                                result = my_remote_net::assistance::request(&endpoint, code, local_hostname()) => result?,
+                                result = my_remote_net::assistance::request_approval(&endpoint, code, local_hostname()) => result?,
                             };
-                            let client = Arc::new(QuicViewerClient::new_pinned(&fingerprint)?);
-                            let client_addr =
-                                SocketAddr::from(([127, 0, 0, 1], client.local_addr()?.port()));
-                            let bridge = my_remote_net::assistance::bind_bridge(client_addr).await?;
-                            let bridge_addr = bridge.local_addr()?;
-                            let relay_task =
-                                tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                                    if let Err(error) = relay.forward(bridge).await {
-                                        tracing::debug!("临时协助中继断开: {error:#}");
-                                    }
-                                    let _ = cancel_for_relay.send(true);
-                                }));
-                            let link = LinkMode::CloudRelay { endpoint };
-                            let modes = HashMap::from([(target_ip_clean.clone(), link)]);
+                            {
+                                state.lock().unwrap().session_status = SessionStatus::Connecting {
+                                    target_name: target_name.clone(),
+                                    target_ip: target_ip_clean.clone(),
+                                    stage: "对方已同意，正在尝试 P2P 直连打洞…".to_string(),
+                                    assisted: true,
+                                };
+                                (wake)(GuiWake::StateChanged);
+                            }
+                            let assist_session = tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
+                                result = my_remote_net::assistance::establish_viewer(approved, &endpoint) => result?,
+                            };
+                            let modes = HashMap::from([(
+                                target_ip_clean.clone(),
+                                assist_session.link_mode.clone(),
+                            )]);
+                            let conn = assist_session.connection.clone();
+                            let token = assist_session.token.clone();
                             (
-                                client,
-                                bridge_addr,
+                                None,
+                                conn.remote_address(),
+                                Some(conn),
                                 token,
                                 false,
-                                Some(relay_task),
+                                Some(assist_session),
                                 Arc::new(Mutex::new(modes)),
                             )
                         }
                     };
+                let _ = cancel_for_relay;
                 run_viewer_session_task(
                     target_name.clone(),
                     target_ip_clean.clone(),
                     target_addr,
                     client,
+                    preconnected,
                     auth_token,
                     password_supplied,
                     view_only,
-                    relay_task.is_some(),
+                    _assist_guard.is_some(),
                     cancel_rx,
                     ctrl_cmd_tx_for_task,
                     ctrl_cmd_rx,
@@ -1531,7 +1541,8 @@ async fn run_viewer_session_task(
     target_name: String,
     target_ip: String,
     target_addr: SocketAddr,
-    client: Arc<QuicViewerClient>,
+    client: Option<Arc<QuicViewerClient>>,
+    preconnected: Option<QuicConnection>,
     auth_token: String,
     password_supplied: bool,
     view_only: bool,
@@ -1558,7 +1569,14 @@ async fn run_viewer_session_task(
         (wake)(GuiWake::StateChanged);
     };
 
-    let mut conn = if assisted {
+    let mut conn = if let Some(ready) = preconnected {
+        set_stage("已建立端到端加密协助通道，正在握手…");
+        if *cancel_rx.borrow() {
+            return Ok(SessionEnd::ClosedByUser);
+        }
+        ready
+    } else if assisted {
+        let client = client.as_ref().ok_or_else(|| anyhow!("缺少 QUIC 客户端"))?;
         set_stage("正在建立端到端加密协助会话…");
         if *cancel_rx.borrow() {
             return Ok(SessionEnd::ClosedByUser);
@@ -1569,6 +1587,7 @@ async fn run_viewer_session_task(
             result = timeout(Duration::from_secs(12), client.connect(target_addr)) => result??,
         }
     } else {
+        let client = client.as_ref().ok_or_else(|| anyhow!("缺少 QUIC 客户端"))?;
         let initially_direct = {
             let map = peer_modes.lock().unwrap();
             is_direct_link_mode(map.get(&target_ip))
@@ -1672,7 +1691,7 @@ async fn run_viewer_session_task(
     };
     let (mut ctrl_tx, mut ctrl_rx, mut welcome) = exchange_desktop_hello(&conn, &hello).await?;
     if !assisted {
-        if let Some(legacy_version) = legacy_host_version(&welcome) {
+        if let (Some(legacy_version), Some(ref client)) = (legacy_host_version(&welcome), &client) {
             conn.close(0u32.into(), b"retry legacy desktop protocol");
             hello.protocol_version = legacy_version;
             conn = timeout(Duration::from_secs(10), client.connect(target_addr)).await??;
@@ -1703,7 +1722,10 @@ async fn run_viewer_session_task(
 
     // 私人网络首次通过 CA + IP SAN 校验后，将目标设备持久证书指纹钉扎至 SavedPeer，防范后续同网冒充
     if !assisted {
-        if let (Some(tx), Some(fp)) = (&engine_cmd_tx, client.verified_peer_fingerprint()) {
+        if let (Some(tx), Some(fp)) = (
+            &engine_cmd_tx,
+            client.as_ref().and_then(|c| c.verified_peer_fingerprint()),
+        ) {
             let _ = tx.send(EngineCommand::PinMeshPeerFingerprint {
                 virtual_ipv4: target_ip.clone(),
                 fingerprint: fp,

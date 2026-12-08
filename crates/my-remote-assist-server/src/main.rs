@@ -13,8 +13,8 @@ use axum::{
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use my_remote_proto::assistance::{
-    valid_code, valid_hex, ClientSignal, ServerSignal, ASSISTANCE_PATH, CODE_LIFETIME_SECONDS,
-    MAX_DATAGRAM_SIZE, MAX_MESSAGE_SIZE,
+    sanitize_candidates, valid_code, valid_hex, ClientSignal, ServerSignal, ASSISTANCE_PATH,
+    CODE_LIFETIME_SECONDS, MAX_DATAGRAM_SIZE, MAX_MESSAGE_SIZE, PUNCH_NONCE_HEX_LEN,
 };
 use rand::{rngs::OsRng, Rng};
 use std::{
@@ -93,6 +93,7 @@ impl Drop for Invitation {
 struct JoinRequest {
     socket: WebSocket,
     name: String,
+    is_loopback: bool,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -182,13 +183,18 @@ async fn upgrade(
     };
     ws.max_message_size(MAX_MESSAGE_SIZE)
         .max_frame_size(MAX_MESSAGE_SIZE)
-        .on_upgrade(move |socket| handle(socket, state, permit))
+        .on_upgrade(move |socket| handle(socket, state, ip.is_loopback(), permit))
         .into_response()
 }
 
-async fn handle(mut socket: WebSocket, state: RelayState, permit: OwnedSemaphorePermit) {
+async fn handle(
+    mut socket: WebSocket,
+    state: RelayState,
+    is_loopback: bool,
+    permit: OwnedSemaphorePermit,
+) {
     match timeout(HANDSHAKE_TIMEOUT, read_signal(&mut socket)).await {
-        Ok(Some(ClientSignal::Share)) => share(socket, state, permit).await,
+        Ok(Some(ClientSignal::Share)) => share(socket, state, is_loopback, permit).await,
         Ok(Some(ClientSignal::Join { code, name })) if valid_code(&code) => {
             if let Some(tx) = state.claim(&code) {
                 let name: String = name
@@ -199,6 +205,7 @@ async fn handle(mut socket: WebSocket, state: RelayState, permit: OwnedSemaphore
                 let _ = tx.send(JoinRequest {
                     socket,
                     name,
+                    is_loopback,
                     _permit: permit,
                 });
             } else {
@@ -209,7 +216,12 @@ async fn handle(mut socket: WebSocket, state: RelayState, permit: OwnedSemaphore
     }
 }
 
-async fn share(mut host: WebSocket, state: RelayState, _permit: OwnedSemaphorePermit) {
+async fn share(
+    mut host: WebSocket,
+    state: RelayState,
+    host_is_loopback: bool,
+    _permit: OwnedSemaphorePermit,
+) {
     let (invitation, joined) = state.invite();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(CODE_LIFETIME_SECONDS);
     if !send_signal(
@@ -254,7 +266,13 @@ async fn share(mut host: WebSocket, state: RelayState, _permit: OwnedSemaphorePe
         wait_for_decision(&mut host, &mut request.socket, heartbeat),
     )
     .await;
-    let Ok(Some(ClientSignal::Allow { fingerprint, token })) = decision else {
+    let Ok(Some(ClientSignal::Allow {
+        fingerprint,
+        token,
+        candidates,
+        punch_nonce,
+    })) = decision
+    else {
         send_error(&mut request.socket, "被控端拒绝、取消或未及时确认").await;
         return;
     };
@@ -263,21 +281,31 @@ async fn share(mut host: WebSocket, state: RelayState, _permit: OwnedSemaphorePe
         send_error(&mut request.socket, "远控码已过期").await;
         return;
     }
-    if !valid_hex(&fingerprint, 64) || !valid_hex(&token, 32) {
+    let valid_nonce = punch_nonce
+        .as_deref()
+        .map_or(true, |nonce| valid_hex(nonce, PUNCH_NONCE_HEX_LEN));
+    if !valid_hex(&fingerprint, 64) || !valid_hex(&token, 32) || !valid_nonce {
         send_error(&mut host, "会话凭据无效").await;
         send_error(&mut request.socket, "会话凭据无效").await;
         return;
     }
+    let allow_loopback = host_is_loopback && request.is_loopback;
+    let candidates = sanitize_candidates(candidates, allow_loopback);
 
     // Put the host in relay mode before exposing the certificate pin and token.
     if send_signal(&mut host, ServerSignal::Ready).await
         && send_signal(
             &mut request.socket,
-            ServerSignal::Approved { fingerprint, token },
+            ServerSignal::Approved {
+                fingerprint,
+                token,
+                candidates,
+                punch_nonce,
+            },
         )
         .await
     {
-        relay(host, request.socket).await;
+        relay(host, request.socket, allow_loopback).await;
     }
 }
 
@@ -336,25 +364,48 @@ async fn send_error(socket: &mut WebSocket, message: &str) {
     send_message(socket, Message::Close(None)).await;
 }
 
-async fn relay(host: WebSocket, viewer: WebSocket) {
+async fn relay(host: WebSocket, viewer: WebSocket, allow_loopback: bool) {
     let (host_out, host_in) = host.split();
     let (viewer_out, viewer_in) = viewer.split();
     tokio::select! {
-        _ = relay_one_way(host_in, viewer_out) => {}
-        _ = relay_one_way(viewer_in, host_out) => {}
+        _ = relay_one_way(host_in, viewer_out, allow_loopback) => {}
+        _ = relay_one_way(viewer_in, host_out, allow_loopback) => {}
     }
 }
 
 async fn relay_one_way(
     mut input: futures_util::stream::SplitStream<WebSocket>,
     mut output: futures_util::stream::SplitSink<WebSocket, Message>,
+    allow_loopback: bool,
 ) {
     let mut heartbeat = interval(Duration::from_secs(15));
+    let mut forwarded_candidate_msgs = 0u8;
     loop {
         let message = tokio::select! {
             message = input.next() => match message {
                 Some(Ok(Message::Binary(data))) if data.len() <= MAX_DATAGRAM_SIZE => {
                     Message::Binary(data)
+                }
+                Some(Ok(Message::Text(text))) => {
+                    if forwarded_candidate_msgs >= 4 {
+                        continue;
+                    }
+                    let Ok(ClientSignal::Candidates { candidates }) =
+                        serde_json::from_str::<ClientSignal>(text.as_str())
+                    else {
+                        return;
+                    };
+                    let sanitized = sanitize_candidates(candidates, allow_loopback);
+                    if sanitized.is_empty() {
+                        continue;
+                    }
+                    let Ok(encoded) = serde_json::to_string(&ServerSignal::PeerCandidates {
+                        candidates: sanitized,
+                    }) else {
+                        continue;
+                    };
+                    forwarded_candidate_msgs += 1;
+                    Message::Text(encoded.into())
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 _ => return,
@@ -425,9 +476,11 @@ mod tests {
             host.send(ClientSignal::Allow {
                 fingerprint: server.certificate_fingerprint().into(),
                 token: "b".repeat(32),
+                candidates: Vec::new(),
+                punch_nonce: None,
             }).await?;
             assert!(matches!(host.receive().await?, ServerSignal::Ready));
-            let ServerSignal::Approved { fingerprint, token } = viewer.receive().await? else {
+            let ServerSignal::Approved { fingerprint, token, .. } = viewer.receive().await? else {
                 anyhow::bail!("expected approval");
             };
             assert_eq!(token, "b".repeat(32));
@@ -462,6 +515,183 @@ mod tests {
                 result = host.forward(host_bridge) => anyhow::bail!("host relay ended: {result:?}"),
                 result = viewer.forward(viewer_bridge) => anyhow::bail!("viewer relay ended: {result:?}"),
             }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn assistance_prefers_p2p_punch_and_falls_back_to_relay_when_unreachable() -> Result<()> {
+        use my_remote_net::{
+            assistance::{
+                bind_bridge, establish_viewer, generate_punch_nonce, prepare_p2p_socket, punch_udp,
+                request_approval, AssistanceSocket, PunchRole,
+            },
+            quic_transport::{HostTlsMaterial, QuicHostServer},
+        };
+        use my_remote_proto::LinkMode;
+
+        timeout(Duration::from_secs(20), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let endpoint = format!("http://{}", listener.local_addr()?);
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    router(false).into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+
+            // 1. P2P direct path succeeds over assist-server signaling
+            {
+                let mut host = AssistanceSocket::connect(&endpoint).await?;
+                host.send(ClientSignal::Share).await?;
+                let ServerSignal::Invitation { code } = host.receive().await? else {
+                    anyhow::bail!("expected invitation");
+                };
+
+                let viewer_approval = tokio::spawn({
+                    let ep = endpoint.clone();
+                    async move { request_approval(&ep, code, "p2p-viewer".into()).await }
+                });
+                assert!(matches!(
+                    host.receive().await?,
+                    ServerSignal::Request { name } if name == "p2p-viewer"
+                ));
+
+                let material = HostTlsMaterial::generate_self_signed()?;
+                let relay_server =
+                    QuicHostServer::bind_with_material("127.0.0.1:0".parse()?, &material)?;
+                let host_bridge = bind_bridge(relay_server.local_addr()).await?;
+                let host_p2p = prepare_p2p_socket(true).await?;
+                let nonce = generate_punch_nonce();
+                let token = "c".repeat(32);
+
+                host.send(ClientSignal::Allow {
+                    fingerprint: material.certificate_fingerprint().into(),
+                    token: token.clone(),
+                    candidates: host_p2p.candidates.clone(),
+                    punch_nonce: Some(nonce.clone()),
+                })
+                .await?;
+                assert!(matches!(host.receive().await?, ServerSignal::Ready));
+
+                let (cand_tx, cand_rx) = oneshot::channel();
+                let relay_fwd = tokio::spawn(async move {
+                    let _ = host.forward_with_candidates(host_bridge, Some(cand_tx)).await;
+                });
+
+                let viewer_fut = async {
+                    let approved = viewer_approval.await??;
+                    let session = establish_viewer(approved, &endpoint).await?;
+                    assert_eq!(session.token, token);
+                    assert!(
+                        matches!(session.link_mode, LinkMode::LanDirect | LinkMode::P2pDirect),
+                        "expected direct link mode, got {:?}",
+                        session.link_mode
+                    );
+                    let (mut tx, mut rx) = session.connection.open_bi().await?;
+                    tx.write_all(b"direct-ping").await?;
+                    tx.finish()?;
+                    assert_eq!(rx.read_to_end(32).await?, b"direct-pong");
+                    session.connection.close(0u32.into(), b"done");
+                    Ok::<_, anyhow::Error>(())
+                };
+
+                let host_fut = async {
+                    let peer_cands = cand_rx.await?;
+                    let _ = punch_udp(
+                        &host_p2p.socket,
+                        PunchRole::Host,
+                        &nonce,
+                        &peer_cands,
+                        Duration::from_secs(3),
+                    )
+                    .await?;
+                    let p2p_server = QuicHostServer::from_udp_socket_with_material(
+                        host_p2p.socket.into_std()?,
+                        &material,
+                    )?;
+                    let incoming = p2p_server.accept().await.expect("p2p incoming");
+                    let conn = incoming.await?;
+                    let (mut tx, mut rx) = conn.accept_bi().await?;
+                    assert_eq!(rx.read_to_end(32).await?, b"direct-ping");
+                    tx.write_all(b"direct-pong").await?;
+                    tx.finish()?;
+                    let _ = conn.closed().await;
+                    Ok::<_, anyhow::Error>(())
+                };
+
+                tokio::try_join!(host_fut, viewer_fut)?;
+                relay_fwd.abort();
+            }
+
+            // 2. Relay fallback succeeds when host provides no reachable P2P candidates
+            {
+                let mut host = AssistanceSocket::connect(&endpoint).await?;
+                host.send(ClientSignal::Share).await?;
+                let ServerSignal::Invitation { code } = host.receive().await? else {
+                    anyhow::bail!("expected invitation");
+                };
+
+                let viewer_approval = tokio::spawn({
+                    let ep = endpoint.clone();
+                    async move { request_approval(&ep, code, "relay-viewer".into()).await }
+                });
+                assert!(matches!(
+                    host.receive().await?,
+                    ServerSignal::Request { name } if name == "relay-viewer"
+                ));
+
+                let material = HostTlsMaterial::generate_self_signed()?;
+                let relay_server =
+                    QuicHostServer::bind_with_material("127.0.0.1:0".parse()?, &material)?;
+                let host_bridge = bind_bridge(relay_server.local_addr()).await?;
+                let token = "d".repeat(32);
+
+                host.send(ClientSignal::Allow {
+                    fingerprint: material.certificate_fingerprint().into(),
+                    token: token.clone(),
+                    // Unreachable blackhole candidate -> viewer times out punch and falls back to WS relay
+                    candidates: vec!["127.0.0.1:1".parse()?],
+                    punch_nonce: Some(generate_punch_nonce()),
+                })
+                .await?;
+                assert!(matches!(host.receive().await?, ServerSignal::Ready));
+
+                let relay_fwd = tokio::spawn(async move {
+                    let _ = host.forward(host_bridge).await;
+                });
+
+                let viewer_fut = async {
+                    let approved = viewer_approval.await??;
+                    let session = establish_viewer(approved, &endpoint).await?;
+                    assert!(matches!(session.link_mode, LinkMode::CloudRelay { .. }));
+                    let (mut tx, mut rx) = session.connection.open_bi().await?;
+                    tx.write_all(b"relay-ping").await?;
+                    tx.finish()?;
+                    assert_eq!(rx.read_to_end(32).await?, b"relay-pong");
+                    session.connection.close(0u32.into(), b"done");
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok::<_, anyhow::Error>(())
+                };
+
+                let host_fut = async {
+                    let incoming = relay_server.accept().await.expect("relay incoming");
+                    let conn = incoming.await?;
+                    let (mut tx, mut rx) = conn.accept_bi().await?;
+                    assert_eq!(rx.read_to_end(32).await?, b"relay-ping");
+                    tx.write_all(b"relay-pong").await?;
+                    tx.finish()?;
+                    let _ = conn.closed().await;
+                    Ok::<_, anyhow::Error>(())
+                };
+
+                tokio::try_join!(host_fut, viewer_fut)?;
+                relay_fwd.abort();
+            }
+
+            Ok::<_, anyhow::Error>(())
         })
         .await?
     }

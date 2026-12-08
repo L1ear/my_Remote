@@ -198,6 +198,61 @@ pub(crate) async fn serve_assistance(
     .await
 }
 
+/// Accept a single authenticated assistance viewer from either the P2P-punched
+/// UDP server or the WebSocket-relayed fallback server (whichever connects first).
+pub(crate) async fn serve_assistance_dual(
+    relay_server: &QuicHostServer,
+    p2p_server_rx: tokio::sync::oneshot::Receiver<QuicHostServer>,
+    token: String,
+    invitation_lifetime: Duration,
+    shutdown: watch::Receiver<bool>,
+    on_event: Arc<dyn Fn(HostStatusEvent) + Send + Sync>,
+    on_direct_connected: impl FnOnce(),
+) -> Result<()> {
+    let auth = HostAuthPolicy::Assistance(token);
+    let p2p_accept = async {
+        let p2p_server = p2p_server_rx
+            .await
+            .map_err(|_| anyhow!("未建立 P2P 打洞通道"))?;
+        let client = accept_assistance_client(&p2p_server, &auth, invitation_lifetime).await?;
+        Ok::<_, anyhow::Error>((p2p_server, client))
+    };
+    let relay_accept = accept_assistance_client(relay_server, &auth, invitation_lifetime);
+    tokio::pin!(relay_accept);
+
+    let (_keep_p2p_server, conn, hello) = tokio::select! {
+        res = p2p_accept => match res {
+            Ok((p2p_server, (conn, hello))) => {
+                tracing::info!("临时协助被控端已通过 P2P 直连接入: {}", conn.remote_address());
+                on_direct_connected();
+                (Some(p2p_server), conn, hello)
+            }
+            Err(_) => {
+                let (conn, hello) = relay_accept.await?;
+                tracing::info!("临时协助被控端已通过中继接入");
+                (None, conn, hello)
+            }
+        },
+        res = &mut relay_accept => {
+            let (conn, hello) = res?;
+            tracing::info!("临时协助被控端已通过中继接入");
+            (None, conn, hello)
+        }
+    };
+
+    let announced = AtomicBool::new(false);
+    session_with_hello(
+        &conn,
+        hello,
+        &auth,
+        Arc::new(Semaphore::new(1)),
+        shutdown,
+        Some(on_event),
+        &announced,
+    )
+    .await
+}
+
 async fn accept_assistance_client(
     server: &QuicHostServer,
     auth: &HostAuthPolicy,
