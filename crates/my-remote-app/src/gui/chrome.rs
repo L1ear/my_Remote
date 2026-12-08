@@ -1,11 +1,11 @@
 //! 独立远控桌面窗口的 40px Apple 风格一体化状态标题栏与无边框边缘缩放热区。
 //!
-//! - 居中显示锁定图标、设备名、虚拟 IP 与实时链路状态胶囊；多屏标签收进右侧分段控件
+//! - 多屏标签从左排列，右侧保留设备和连接状态
 //! - Windows：右上角 46×40 标题栏按钮（关闭悬停为系统红 `#C42B1C`），左侧显示应用图标
 //! - Linux（GNOME 风格）：右上角 24px 圆形按钮
 //! - macOS：保留系统原生红黄绿按钮（透明标题栏 + 全尺寸内容视图），左侧留出 78px 安全区
 
-use super::display_tabs::TAB_HEIGHT;
+use super::display_tabs::{self, PRIMARY_DISPLAY, TAB_HEIGHT, TAB_WIDTH};
 use super::icons::{self, Icon};
 use super::state::{UiLocalState, WindowCmd};
 use super::theme::*;
@@ -141,7 +141,7 @@ pub fn render_session_bar(
                 );
             }
 
-            // 先登记整条标题栏的拖拽区域，后续渲染的多屏分段按钮自动拥有更高点击优先级
+            // 标签和窗口按钮优先响应，标题栏空白处仍可拖动窗口。
             drag_region(ui, bar_rect, "session_bar", ui_state);
 
             let cy = snap(bar_rect.center().y, ppp);
@@ -160,18 +160,34 @@ pub fn render_session_bar(
                 left_content_x = snap(left_content_x + 26.0, ppp);
             }
 
-            // 右侧多屏分段控件（靠近窗口控制按钮左侧）
-            let mut right_limit = (bar_rect.right() - right_pad).max(left_content_x + 40.0);
+            let right_limit = (bar_rect.right() - right_pad).max(left_content_x + 40.0);
+            let tab_rect = |width| {
+                Rect::from_min_size(
+                    pos2(left_content_x, bar_rect.bottom() - TAB_HEIGHT),
+                    vec2(width, TAB_HEIGHT),
+                )
+            };
+            let mut has_tabs = false;
             if let Some(tabs) = ui_state.display_tabs.as_ref().filter(|t| t.visible(info)) {
-                let max_tabs_w = (right_limit - left_content_x - 160.0).max(0.0);
-                let tab_width = tabs.strip_width(info, max_tabs_w);
-                if tab_width > 0.0 {
-                    let tab_left = snap(right_limit - tab_width, ppp);
-                    let tab_top = snap(cy - TAB_HEIGHT * 0.5, ppp);
-                    let rect = Rect::from_min_size(pos2(tab_left, tab_top), vec2(tab_width, TAB_HEIGHT));
-                    tabs.render_styled(ui, rect, info, &mut ui_state.display_tab_action, false);
-                    right_limit = snap(tab_left - 12.0, ppp);
+                let width = tabs.strip_width(info, (right_limit - left_content_x - 150.0).max(0.0));
+                if width > 0.0 {
+                    tabs.render_styled(
+                        ui,
+                        tab_rect(width),
+                        info,
+                        &mut ui_state.display_tab_action,
+                        false,
+                    );
+                    left_content_x = snap(left_content_x + width + 14.0, ppp);
+                    has_tabs = true;
                 }
+            } else if ui_state.display_tabs.is_none() {
+                let id = ui_state.remote_monitor_id.unwrap_or(PRIMARY_DISPLAY);
+                if display_tabs::render_detached(ui, tab_rect(TAB_WIDTH), id) {
+                    ui_state.window_cmd = Some(WindowCmd::Close);
+                }
+                left_content_x = snap(left_content_x + TAB_WIDTH + 14.0, ppp);
+                has_tabs = true;
             }
 
             let p = ui.painter();
@@ -208,8 +224,11 @@ pub fn render_session_bar(
             }
             cluster_w += vo_chip_w;
 
-            // 宽屏严格居中；窄屏自动夹紧至左右安全区之间，绝不与标签或窗口按钮重叠
-            let ideal_x = bar_rect.center().x - cluster_w * 0.5;
+            let ideal_x = if has_tabs {
+                right_limit - cluster_w
+            } else {
+                bar_rect.center().x - cluster_w * 0.5
+            };
             let max_start_x = (right_limit - cluster_w).max(left_content_x);
             let start_x = snap(ideal_x.clamp(left_content_x, max_start_x), ppp);
 

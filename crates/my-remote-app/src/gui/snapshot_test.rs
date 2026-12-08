@@ -702,7 +702,7 @@ fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
             );
         }
         let output = run(&mut state, Vec::new());
-        let tab_center = |name: &str| {
+        let tab_center = |output: &egui::FullOutput, name: &str| {
             output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == name => {
                     Some(text.pos + text.galley.size() / 2.0)
@@ -710,9 +710,12 @@ fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
                 _ => None,
             })
         };
-        let main = tab_center("屏幕 1").expect("primary display tab");
-        let secondary = tab_center("屏幕 2").expect("secondary display tab");
+        let main = tab_center(&output, "屏幕 1").expect("primary display tab");
+        let secondary = tab_center(&output, "屏幕 2").expect("secondary display tab");
         assert!(secondary.x > main.x);
+        if !fullscreen {
+            assert!(main.x < 130.0);
+        }
         assert!(
             secondary.y
                 < if fullscreen {
@@ -727,7 +730,7 @@ fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        let close = secondary + egui::vec2(39.0, 0.0);
+        let close = secondary + egui::vec2(secondary.x - main.x - 62.0, 0.0);
         let outside_window = egui::pos2(760.0, 140.0);
         let scenarios = [
             (secondary, secondary, Some(DisplayTabAction::Select(2))),
@@ -763,6 +766,38 @@ fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
             );
             assert!(state.window_cmd.is_none());
             assert!(!state.hud.show_display);
+        }
+
+        state.display_tabs.as_mut().unwrap().hide(2);
+        let output = run(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(320.0, 3.0))],
+        );
+        assert!(tab_center(&output, "屏幕 2").is_none());
+        let plus = tab_center(&output, "+").expect("reopen button");
+        run(&mut state, vec![egui::Event::PointerMoved(plus)]);
+        run(&mut state, vec![mouse_button(plus, true)]);
+        run(&mut state, vec![mouse_button(plus, false)]);
+        let output = run(&mut state, Vec::new());
+        let item = tab_center(&output, "屏幕 2 · 2560×1440").expect("closed display menu item");
+        run(&mut state, vec![egui::Event::PointerMoved(item)]);
+        run(&mut state, vec![mouse_button(item, true)]);
+        run(&mut state, vec![mouse_button(item, false)]);
+        assert_eq!(
+            state.display_tab_action.take(),
+            Some(DisplayTabAction::Select(2))
+        );
+
+        if !fullscreen {
+            state.display_tabs = None;
+            state.remote_monitor_id = Some(2);
+            let output = run(&mut state, Vec::new());
+            let standalone = tab_center(&output, "屏幕 2").expect("standalone tab");
+            let close = standalone + egui::vec2(display_tabs::TAB_WIDTH - 62.0, 0.0);
+            run(&mut state, vec![egui::Event::PointerMoved(close)]);
+            run(&mut state, vec![mouse_button(close, true)]);
+            run(&mut state, vec![mouse_button(close, false)]);
+            assert!(matches!(state.window_cmd.take(), Some(WindowCmd::Close)));
         }
     }
 }
