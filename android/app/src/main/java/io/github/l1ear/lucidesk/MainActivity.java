@@ -1,10 +1,16 @@
 package io.github.l1ear.lucidesk;
 
-import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputFilter;
@@ -12,16 +18,30 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-public final class MainActivity extends Activity implements NativeSession.Listener {
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.fragment.app.FragmentActivity;
+import androidx.lifecycle.Lifecycle;
+
+import com.journeyapps.barcodescanner.ScanContract;
+import com.journeyapps.barcodescanner.ScanOptions;
+
+import org.json.JSONException;
+
+import java.io.IOException;
+
+public final class MainActivity extends FragmentActivity implements NativeSession.Listener {
     private static final int BACKGROUND = 0xfff2f5f8;
     private static final int TEXT = 0xff142638;
     private static final int MUTED_TEXT = 0xff426078;
@@ -53,13 +73,22 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private EditText credential;
     private TextView hint;
     private TextView status;
+    private Button scan;
+    private Button update;
     private Button connect;
+    private Button cancel;
+    private FrameLayout remoteStage;
     private LinearLayout toolbar;
+    private Button tools;
+    private Button fit;
+    private TextView remoteStatus;
     private RemoteView desktop;
     private NativeSession active;
     private SharedPreferences preferences;
-    private String connectedHost;
     private boolean showingRelay;
+    private boolean immersive;
+    private final ActivityResultLauncher<ScanOptions> scanner =
+        registerForActivityResult(new ScanContract(), result -> connectScanned(result.getContents()));
 
     @Override
     public void onCreate(Bundle savedState) {
@@ -69,7 +98,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BACKGROUND);
         root.setOnApplyWindowInsetsListener((view, windowInsets) -> {
-            if (Build.VERSION.SDK_INT >= 30) {
+            if (immersive) {
+                view.setPadding(0, 0, 0, 0);
+            } else if (Build.VERSION.SDK_INT >= 30) {
                 Insets insets = windowInsets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
                 );
@@ -90,18 +121,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         root.addView(status);
         addConnectionForm();
 
-        desktop = new RemoteView(this);
-        desktop.setVisibility(View.GONE);
-        root.addView(desktop, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        toolbar = new LinearLayout(this);
-        toolbar.setPadding(dp(4), dp(2), dp(4), dp(2));
-        addControl("键盘", this::openKeyboard);
-        addControl("快捷键", this::openShortcuts);
-        addControl("适应", desktop::fit);
-        addControl("断开", () -> disconnect("已断开连接"));
-        toolbar.setVisibility(View.GONE);
-        root.addView(toolbar);
+        addRemoteStage();
 
         setContentView(root);
         root.requestApplyInsets();
@@ -119,6 +139,38 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         fields.addView(title);
 
+        scan = new Button(this);
+        scan.setText("扫码连接");
+        scan.setOnClickListener(view -> scanConnection());
+        fields.addView(scan);
+        fields.addView(text("用 App 扫描电脑「设备 → 手机远控」里的连接码。", 14, MUTED_TEXT));
+
+        LinearLayout actions = new LinearLayout(this);
+        Button manual = new Button(this);
+        manual.setText("手动输入");
+        actions.addView(manual, new LinearLayout.LayoutParams(0, -2, 1));
+        update = new Button(this);
+        update.setText("检查更新");
+        update.setOnClickListener(view -> checkUpdates());
+        actions.addView(update, new LinearLayout.LayoutParams(0, -2, 1));
+        fields.addView(actions);
+
+        cancel = new Button(this);
+        cancel.setText("取消连接");
+        cancel.setOnClickListener(view -> disconnect("已取消连接"));
+        cancel.setVisibility(View.GONE);
+        fields.addView(cancel);
+
+        LinearLayout manualFields = new LinearLayout(this);
+        manualFields.setOrientation(LinearLayout.VERTICAL);
+        manualFields.setVisibility(View.GONE);
+        fields.addView(manualFields);
+        manual.setOnClickListener(view -> {
+            boolean opening = manualFields.getVisibility() == View.GONE;
+            manualFields.setVisibility(opening ? View.VISIBLE : View.GONE);
+            manual.setText(opening ? "收起手动输入" : "手动输入");
+        });
+
         RadioGroup modes = new RadioGroup(this);
         modes.setOrientation(RadioGroup.HORIZONTAL);
         directChoice = new RadioButton(this);
@@ -129,30 +181,29 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         relayChoice.setId(View.generateViewId());
         relayChoice.setText("临时协助");
         modes.addView(relayChoice);
-        fields.addView(modes);
+        manualFields.addView(modes);
 
         address = new EditText(this);
         address.setSingleLine();
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        fields.addView(address);
+        manualFields.addView(address);
 
         credential = new EditText(this);
         credential.setSingleLine();
         credential.setSaveEnabled(false);
         credential.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        fields.addView(credential);
+        manualFields.addView(credential);
 
         hint = text("", 14, MUTED_TEXT);
         hint.setPadding(0, dp(8), 0, dp(10));
-        fields.addView(hint);
+        manualFields.addView(hint);
 
         connect = new Button(this);
         connect.setText("连接");
-        connect.setOnClickListener(view -> {
-            if (active == null) startConnection();
-            else disconnect("已取消连接");
-        });
-        fields.addView(connect);
+        connect.setOnClickListener(view -> startConnection(
+            showingRelay, address.getText().toString().trim(), credential.getText().toString().trim()
+        ));
+        manualFields.addView(connect);
 
         boolean relay = preferences.getBoolean("relay", false);
         modes.check(relay ? relayChoice.getId() : directChoice.getId());
@@ -160,6 +211,54 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         modes.setOnCheckedChangeListener((group, checkedId) -> changeMode(checkedId == relayChoice.getId()));
         form.addView(fields);
         root.addView(form, new LinearLayout.LayoutParams(-1, 0, 1));
+    }
+
+    private void addRemoteStage() {
+        remoteStage = new FrameLayout(this);
+        remoteStage.setVisibility(View.GONE);
+        root.addView(remoteStage, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        desktop = new RemoteView(this);
+        remoteStage.addView(desktop, new FrameLayout.LayoutParams(-1, -1));
+
+        remoteStatus = text("", 14, Color.WHITE);
+        remoteStatus.setPadding(dp(12), dp(6), dp(12), dp(6));
+        remoteStatus.setBackgroundColor(0xc0000000);
+        remoteStage.addView(remoteStatus, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        controls.setGravity(Gravity.END);
+        FrameLayout.LayoutParams position = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        remoteStage.addView(controls, position);
+        controls.setOnApplyWindowInsetsListener((view, insets) -> {
+            int top = 0;
+            int right = 0;
+            if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                top = insets.getDisplayCutout().getSafeInsetTop();
+                right = insets.getDisplayCutout().getSafeInsetRight();
+            }
+            view.setPadding(dp(6), dp(6) + top, dp(6) + right, dp(6));
+            return insets;
+        });
+        tools = new Button(this);
+        tools.setText("工具");
+        controls.addView(tools);
+        toolbar = new LinearLayout(this);
+        toolbar.setVisibility(View.GONE);
+        controls.addView(toolbar);
+        tools.setOnClickListener(view -> {
+            boolean opening = toolbar.getVisibility() == View.GONE;
+            toolbar.setVisibility(opening ? View.VISIBLE : View.GONE);
+            tools.setText(opening ? "收起工具" : "工具");
+        });
+        addControl("键盘", this::openKeyboard);
+        addControl("快捷键", this::openShortcuts);
+        fit = new Button(this);
+        fit.setText("完整画面");
+        toolbar.addView(fit);
+        fit.setOnClickListener(view -> fit.setText(desktop.toggleFill() ? "完整画面" : "铺满屏幕"));
+        addControl("断开", () -> disconnect("已断开连接"));
     }
 
     private void changeMode(boolean relay) {
@@ -174,26 +273,110 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         credential.setFilters(new InputFilter[] {new InputFilter.LengthFilter(relay ? 8 : 256)});
         hint.setText(relay
             ? "电脑生成远控码后，请电脑端确认本次请求。两端使用同一台协助服务器。"
-            : "输入电脑使用 desktop-host 启动时显示的配对码。");
+            : "打开电脑「设备 → 手机远控」，生成连接码后展开「手动输入」。");
     }
 
-    private void startConnection() {
-        String endpoint = address.getText().toString().trim();
-        String code = credential.getText().toString().trim();
+    private void scanConnection() {
+        if (active != null) return;
+        if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            setStatus("设备没有可用摄像头，请使用手动输入");
+            return;
+        }
+        scanner.launch(new ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt("扫描电脑上的 Lucidesk 连接二维码")
+            .setOrientationLocked(false)
+            .setBeepEnabled(false)
+            .setBarcodeImageEnabled(false));
+    }
+
+    private void connectScanned(String value) {
+        if (value == null || active != null) return;
+        final ConnectionInvite invitation;
+        try {
+            invitation = ConnectionInvite.parse(value);
+        } catch (IllegalArgumentException error) {
+            setStatus("请扫描电脑「手机远控」里生成的连接二维码");
+            return;
+        }
+        (invitation.relay() ? relayChoice : directChoice).setChecked(true);
+        address.setText(invitation.address());
+        startConnection(invitation.relay(), invitation.address(), invitation.code());
+    }
+
+    private void checkUpdates() {
+        update.setEnabled(false);
+        setStatus("正在检查更新…");
+        new Thread(() -> {
+            try {
+                AppUpdate release = AppUpdate.check();
+                PackageInfo installed = getPackageManager().getPackageInfo(getPackageName(), 0);
+                long installedCode = Build.VERSION.SDK_INT >= 28 ? installed.getLongVersionCode() : installed.versionCode;
+                runOnUiThread(() -> showUpdate(release, installedCode));
+            } catch (IOException | JSONException | PackageManager.NameNotFoundException error) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    update.setEnabled(true);
+                    if (active != null) return;
+                    setStatus("暂时无法检查更新");
+                    if (!getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) return;
+                    new AlertDialog.Builder(this)
+                        .setMessage("请检查手机能否访问 GitHub，也可以直接打开发布页查看。")
+                        .setPositiveButton("打开发布页", (dialog, which) -> openWebsite(Uri.parse(AppUpdate.RELEASES)))
+                        .setNegativeButton("关闭", null)
+                        .show();
+                });
+            }
+        }, "lucidesk-update-check").start();
+    }
+
+    private void showUpdate(AppUpdate release, long installedCode) {
+        if (isFinishing() || isDestroyed()) return;
+        update.setEnabled(true);
+        if (active != null) return;
+        if (release.versionCode() <= installedCode) {
+            setStatus("当前已是最新版本");
+        } else if (release.apk() == null) {
+            setStatus(release.tag() + " 暂无 Android 安装包");
+        } else {
+            boolean debug = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            setStatus("发现新版本 " + release.tag());
+            if (!getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) return;
+            new AlertDialog.Builder(this)
+                .setTitle("更新到 " + release.tag())
+                .setMessage(debug
+                    ? "浏览器将下载官方 APK。若手机提示签名不同，请卸载测试版后安装。"
+                    : "浏览器将下载官方 APK。下载完成后，打开 APK 并确认安装。")
+                .setPositiveButton("下载 APK", (dialog, which) -> openWebsite(release.apk()))
+                .setNegativeButton("取消", null)
+                .show();
+        }
+    }
+
+    private void openWebsite(Uri uri) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+        } catch (ActivityNotFoundException error) {
+            setStatus("当前设备没有可打开下载链接的浏览器");
+        }
+    }
+
+    private void startConnection(boolean relay, String endpoint, String code) {
+        if (active != null) return;
         if (endpoint.isEmpty() || code.isEmpty()) {
             setStatus("请输入地址和配对凭据");
             return;
         }
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(credential.getWindowToken(), 0);
-        preferences.edit().putBoolean("relay", showingRelay)
-            .putString(showingRelay ? "server" : "address", endpoint).apply();
+        preferences.edit().putBoolean("relay", relay)
+            .putString(relay ? "server" : "address", endpoint).apply();
         try {
             NativeSession session = new NativeSession(this);
             active = session;
             desktop.setSession(session);
             setConnecting(true);
             setStatus("正在连接…");
-            session.start(showingRelay, endpoint, code);
+            session.start(relay, endpoint, code);
             credential.setText("");
         } catch (RuntimeException | LinkageError error) {
             disconnect(error.getMessage() == null ? "无法启动远控连接" : error.getMessage());
@@ -205,7 +388,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         relayChoice.setEnabled(!connecting);
         address.setEnabled(!connecting);
         credential.setEnabled(!connecting);
-        connect.setText(connecting ? "取消" : "连接");
+        scan.setEnabled(!connecting);
+        connect.setEnabled(!connecting);
+        cancel.setVisibility(connecting ? View.VISIBLE : View.GONE);
     }
 
     @Override
@@ -215,12 +400,13 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             switch (state) {
                 case NativeSession.WAITING_APPROVAL -> setStatus(message);
                 case NativeSession.CONNECTED -> {
-                    connectedHost = message;
-                    setStatus(message + " · 等待画面");
+                    setStatus("");
                     form.setVisibility(View.GONE);
-                    desktop.setVisibility(View.VISIBLE);
+                    remoteStatus.setText(message + " · 等待画面");
+                    remoteStatus.setVisibility(desktop.hasFrame() ? View.GONE : View.VISIBLE);
+                    remoteStage.setVisibility(View.VISIBLE);
                     desktop.setKeepScreenOn(true);
-                    toolbar.setVisibility(View.VISIBLE);
+                    setImmersive(true);
                 }
                 case NativeSession.CLOSED -> disconnect(message.isEmpty() ? "已断开连接" : message);
             }
@@ -232,7 +418,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if (desktop.applyFrame(id, width, height, regions, colors)) {
             runOnUiThread(() -> {
                 if (active != null && active.id == id) {
-                    setStatus(connectedHost);
+                    remoteStatus.setVisibility(View.GONE);
                 }
             });
         }
@@ -284,9 +470,12 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if (previous != null) previous.close();
         desktop.setSession(null);
         desktop.setKeepScreenOn(false);
-        desktop.setVisibility(View.GONE);
+        remoteStage.setVisibility(View.GONE);
         toolbar.setVisibility(View.GONE);
+        tools.setText("工具");
+        fit.setText("完整画面");
         form.setVisibility(View.VISIBLE);
+        setImmersive(false);
         setConnecting(false);
         setStatus(message);
     }
@@ -295,6 +484,48 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     protected void onStop() {
         if (active != null) disconnect("应用转入后台，连接已结束");
         super.onStop();
+    }
+
+    private void setImmersive(boolean remote) {
+        if (remote == immersive) return;
+        immersive = remote;
+        setRequestedOrientation(remote
+            ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            attributes.layoutInDisplayCutoutMode = remote
+                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+            getWindow().setAttributes(attributes);
+        }
+        applySystemBars();
+        root.requestApplyInsets();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && immersive) applySystemBars();
+    }
+
+    private void applySystemBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller == null) return;
+            if (immersive) {
+                controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                controller.hide(WindowInsets.Type.systemBars());
+            } else {
+                controller.show(WindowInsets.Type.systemBars());
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(immersive
+                ? View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                : 0);
+        }
     }
 
     private void setStatus(String message) {
@@ -314,7 +545,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         Button button = new Button(this);
         button.setText(label);
         button.setOnClickListener(view -> action.run());
-        toolbar.addView(button, new LinearLayout.LayoutParams(0, -2, 1));
+        toolbar.addView(button, new LinearLayout.LayoutParams(-2, -2));
     }
 
     private int dp(int value) {

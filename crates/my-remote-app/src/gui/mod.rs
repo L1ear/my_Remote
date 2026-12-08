@@ -1168,6 +1168,9 @@ impl HybridGuiController {
                 WebIpcCommand::StartAssistance => {
                     self.engine.send(EngineCommand::StartAssistance);
                 }
+                WebIpcCommand::StartLanPairing => {
+                    self.engine.send(EngineCommand::StartLanPairing);
+                }
                 WebIpcCommand::AllowAssistance => {
                     self.engine.send(EngineCommand::AllowAssistance);
                 }
