@@ -16,15 +16,17 @@ pub enum ThemeKind {
     Light,
 }
 
-/// 5 组品牌强调色预设（与 ui_preview.html 外观页完全一致）
+/// 强调色预设：对齐 Apple macOS 6 色（蓝 / 紫 / 粉 / 橙 / 绿 / 石墨），同时保留 Cyan 兼容旧配置
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum AccentPreset {
     #[default]
     Blue,
     Cyan,
     Purple,
+    Pink,
     Green,
     Amber,
+    Graphite,
 }
 
 impl AccentPreset {
@@ -35,6 +37,8 @@ impl AccentPreset {
             Self::Purple => 2,
             Self::Green => 3,
             Self::Amber => 4,
+            Self::Pink => 5,
+            Self::Graphite => 6,
         }
     }
 
@@ -44,72 +48,98 @@ impl AccentPreset {
             2 => Self::Purple,
             3 => Self::Green,
             4 => Self::Amber,
+            5 => Self::Pink,
+            6 => Self::Graphite,
             _ => Self::Blue,
         }
     }
 
-    /// 返回 `(accent, accent_hi, accent_lo, accent_text)`，严格对齐 ui_preview.html 深/浅色令牌
+    /// 返回 `(accent, accent_hi, accent_lo, accent_text)`，对齐 Apple HIG 语义色板
     fn quad(self, light: bool) -> (Color32, Color32, Color32, Color32) {
         match (self, light) {
             (Self::Blue, false) => (
-                Color32::from_rgb(59, 130, 246),  // #3B82F6
-                Color32::from_rgb(96, 157, 250),  // #609DFA
-                Color32::from_rgb(37, 99, 235),   // #2563EB
-                Color32::from_rgb(138, 184, 255), // #8AB8FF
+                Color32::from_rgb(10, 132, 255),  // #0A84FF
+                Color32::from_rgb(64, 156, 255),  // #409CFF
+                Color32::from_rgb(0, 113, 227),   // #0071E3
+                Color32::from_rgb(100, 178, 255), // #64B2FF
             ),
             (Self::Blue, true) => (
-                Color32::from_rgb(37, 99, 235),  // #2563EB
-                Color32::from_rgb(59, 130, 246), // #3B82F6
-                Color32::from_rgb(29, 78, 216),  // #1D4ED8
-                Color32::from_rgb(29, 78, 216),  // #1D4ED8
+                Color32::from_rgb(0, 122, 255),  // #007AFF
+                Color32::from_rgb(26, 137, 255), // #1A89FF
+                Color32::from_rgb(0, 100, 214),  // #0064D6
+                Color32::from_rgb(0, 100, 214),  // #0064D6
             ),
             (Self::Cyan, false) => (
-                Color32::from_rgb(6, 182, 212),
-                Color32::from_rgb(34, 211, 238),
-                Color32::from_rgb(8, 145, 178),
-                Color32::from_rgb(103, 232, 249),
+                Color32::from_rgb(64, 200, 224),  // #40C8E0
+                Color32::from_rgb(102, 212, 232),
+                Color32::from_rgb(48, 176, 199),
+                Color32::from_rgb(112, 215, 255),
             ),
             (Self::Cyan, true) => (
-                Color32::from_rgb(8, 145, 178),
-                Color32::from_rgb(6, 182, 212),
-                Color32::from_rgb(14, 116, 144),
-                Color32::from_rgb(14, 116, 144),
+                Color32::from_rgb(48, 176, 199), // #30B0C7
+                Color32::from_rgb(64, 200, 224),
+                Color32::from_rgb(24, 138, 160),
+                Color32::from_rgb(24, 138, 160),
             ),
             (Self::Purple, false) => (
-                Color32::from_rgb(139, 92, 246),
-                Color32::from_rgb(167, 139, 250),
-                Color32::from_rgb(124, 58, 237),
-                Color32::from_rgb(196, 181, 253),
+                Color32::from_rgb(191, 90, 242),  // #BF5AF2
+                Color32::from_rgb(218, 143, 255),
+                Color32::from_rgb(162, 69, 224),
+                Color32::from_rgb(218, 143, 255),
             ),
             (Self::Purple, true) => (
-                Color32::from_rgb(124, 58, 237),
-                Color32::from_rgb(139, 92, 246),
-                Color32::from_rgb(109, 40, 217),
-                Color32::from_rgb(109, 40, 217),
+                Color32::from_rgb(175, 82, 222), // #AF52DE
+                Color32::from_rgb(191, 90, 242),
+                Color32::from_rgb(137, 52, 184),
+                Color32::from_rgb(137, 52, 184),
+            ),
+            (Self::Pink, false) => (
+                Color32::from_rgb(255, 55, 95),   // #FF375F
+                Color32::from_rgb(255, 100, 130),
+                Color32::from_rgb(215, 36, 72),
+                Color32::from_rgb(255, 114, 142),
+            ),
+            (Self::Pink, true) => (
+                Color32::from_rgb(255, 45, 85),  // #FF2D55
+                Color32::from_rgb(255, 79, 112),
+                Color32::from_rgb(211, 28, 66),
+                Color32::from_rgb(211, 28, 66),
             ),
             (Self::Green, false) => (
-                Color32::from_rgb(34, 197, 94),
-                Color32::from_rgb(74, 222, 128),
-                Color32::from_rgb(22, 163, 74),
-                Color32::from_rgb(134, 239, 172),
+                Color32::from_rgb(48, 209, 88),   // #30D158
+                Color32::from_rgb(90, 222, 122),
+                Color32::from_rgb(36, 173, 72),
+                Color32::from_rgb(99, 227, 132),
             ),
             (Self::Green, true) => (
-                Color32::from_rgb(22, 163, 74),
-                Color32::from_rgb(34, 197, 94),
-                Color32::from_rgb(21, 128, 61),
-                Color32::from_rgb(21, 128, 61),
+                Color32::from_rgb(52, 199, 89),  // #34C759
+                Color32::from_rgb(66, 212, 102),
+                Color32::from_rgb(36, 138, 61),
+                Color32::from_rgb(36, 138, 61),
             ),
             (Self::Amber, false) => (
-                Color32::from_rgb(245, 158, 11),
-                Color32::from_rgb(251, 191, 36),
-                Color32::from_rgb(217, 119, 6),
-                Color32::from_rgb(252, 211, 77),
+                Color32::from_rgb(255, 159, 10),  // #FF9F0A
+                Color32::from_rgb(255, 179, 64),
+                Color32::from_rgb(217, 128, 0),
+                Color32::from_rgb(255, 196, 98),
             ),
             (Self::Amber, true) => (
-                Color32::from_rgb(217, 119, 6),
-                Color32::from_rgb(245, 158, 11),
-                Color32::from_rgb(180, 83, 9),
-                Color32::from_rgb(180, 83, 9),
+                Color32::from_rgb(255, 149, 0),  // #FF9500
+                Color32::from_rgb(255, 166, 38),
+                Color32::from_rgb(198, 108, 0),
+                Color32::from_rgb(198, 108, 0),
+            ),
+            (Self::Graphite, false) => (
+                Color32::from_rgb(152, 152, 157), // #98989D
+                Color32::from_rgb(174, 174, 178),
+                Color32::from_rgb(120, 120, 126),
+                Color32::from_rgb(199, 199, 204),
+            ),
+            (Self::Graphite, true) => (
+                Color32::from_rgb(142, 142, 147), // #8E8E93
+                Color32::from_rgb(162, 162, 168),
+                Color32::from_rgb(99, 99, 102),
+                Color32::from_rgb(99, 99, 102),
             ),
         }
     }
@@ -151,6 +181,7 @@ pub fn apply_appearance(ctx: &egui::Context, kind: ThemeKind, accent: AccentPres
     }
 }
 
+#[allow(dead_code)]
 struct Palette {
     canvas: Color32,
     sidebar: Color32,
@@ -171,41 +202,41 @@ struct Palette {
 }
 
 const DARK: Palette = Palette {
-    canvas: Color32::from_rgb(9, 12, 18),         // #090C12
-    sidebar: Color32::from_rgb(14, 19, 29),       // #0E131D
-    surface: Color32::from_rgb(19, 26, 38),       // #131A26
-    raised: Color32::from_rgb(25, 34, 50),        // #192232
-    inset: Color32::from_rgb(12, 16, 25),         // #0C1019
-    border: Color32::from_rgb(31, 41, 59),        // #1F293B
-    border_soft: Color32::from_rgb(25, 33, 48),   // #192130
-    border_strong: Color32::from_rgb(46, 66, 102), // #2E4266
-    text: Color32::from_rgb(236, 241, 248),
-    text_2: Color32::from_rgb(150, 164, 186),
-    text_3: Color32::from_rgb(98, 113, 138),
-    green: Color32::from_rgb(34, 197, 94),
-    cyan: Color32::from_rgb(34, 211, 238),
-    amber: Color32::from_rgb(245, 158, 11),
-    red: Color32::from_rgb(239, 68, 68),
-    red_deep: Color32::from_rgb(220, 38, 38),
+    canvas: Color32::from_rgb(28, 28, 30),        // #1C1C1E Apple systemBackground
+    sidebar: Color32::from_rgb(36, 36, 38),       // #242426 macOS translucent bar dark
+    surface: Color32::from_rgb(37, 37, 39),       // #252527 secondarySystemGroupedBackground
+    raised: Color32::from_rgb(48, 48, 52),        // #303034 tertiarySystemBackground
+    inset: Color32::from_rgb(22, 22, 24),         // #161618 grouped canvas
+    border: Color32::from_rgb(56, 56, 58),        // #38383A opaqueSeparator
+    border_soft: Color32::from_rgb(44, 44, 46),   // #2C2C2E
+    border_strong: Color32::from_rgb(72, 72, 74), // #48484A
+    text: Color32::from_rgb(245, 245, 247),
+    text_2: Color32::from_rgb(174, 174, 178),
+    text_3: Color32::from_rgb(110, 110, 115),
+    green: Color32::from_rgb(48, 209, 88),        // #30D158
+    cyan: Color32::from_rgb(64, 200, 224),        // #40C8E0
+    amber: Color32::from_rgb(255, 159, 10),       // #FF9F0A
+    red: Color32::from_rgb(255, 69, 58),          // #FF453A
+    red_deep: Color32::from_rgb(220, 46, 38),
 };
 
 const LIGHT_PAL: Palette = Palette {
-    canvas: Color32::from_rgb(243, 245, 249),        // #F3F5F9 清透冷白画布，烘托纯白卡片层次
-    sidebar: Color32::from_rgb(236, 239, 245),       // #ECEFF5
-    surface: Color32::from_rgb(255, 255, 255),       // #FFFFFF
-    raised: Color32::from_rgb(248, 250, 253),        // #F8FAFD
-    inset: Color32::from_rgb(242, 245, 249),         // #F2F5F9
-    border: Color32::from_rgb(232, 236, 243),        // #E8ECF3 柔和微对比细线
-    border_soft: Color32::from_rgb(239, 242, 247),   // #EFF2F7 内嵌凹槽极弱边线
-    border_strong: Color32::from_rgb(209, 217, 230), // #D1D9E6
-    text: Color32::from_rgb(11, 18, 32),             // #0B1220
-    text_2: Color32::from_rgb(74, 85, 104),          // #4A5568
-    text_3: Color32::from_rgb(135, 146, 166),        // #8792A6
-    green: Color32::from_rgb(22, 163, 74),
-    cyan: Color32::from_rgb(8, 145, 178),
-    amber: Color32::from_rgb(217, 119, 6),
-    red: Color32::from_rgb(220, 38, 38),
-    red_deep: Color32::from_rgb(185, 28, 28),
+    canvas: Color32::from_rgb(255, 255, 255),     // #FFFFFF Apple content
+    sidebar: Color32::from_rgb(245, 245, 247),    // #F5F5F7 macOS chrome bar light
+    surface: Color32::from_rgb(255, 255, 255),    // #FFFFFF
+    raised: Color32::from_rgb(242, 242, 247),     // #F2F2F7
+    inset: Color32::from_rgb(235, 235, 240),      // #EBEBF0
+    border: Color32::from_rgb(218, 218, 224),     // subtle hairline
+    border_soft: Color32::from_rgb(229, 229, 234), // #E5E5EA
+    border_strong: Color32::from_rgb(199, 199, 204),
+    text: Color32::from_rgb(29, 29, 31),          // #1D1D1F
+    text_2: Color32::from_rgb(99, 99, 102),       // #636366
+    text_3: Color32::from_rgb(142, 142, 147),     // #8E8E93
+    green: Color32::from_rgb(52, 199, 89),        // #34C759
+    cyan: Color32::from_rgb(48, 176, 199),        // #30B0C7
+    amber: Color32::from_rgb(255, 149, 0),        // #FF9500
+    red: Color32::from_rgb(255, 59, 48),          // #FF3B30
+    red_deep: Color32::from_rgb(215, 38, 30),
 };
 
 #[inline]
@@ -220,7 +251,7 @@ fn pal() -> &'static Palette {
 macro_rules! palette_fns {
     ($($name:ident => $field:ident),* $(,)?) => {
         $(
-            #[allow(non_snake_case)]
+            #[allow(non_snake_case, dead_code)]
             #[inline]
             pub fn $name() -> Color32 {
                 pal().$field
@@ -301,7 +332,7 @@ pub fn lift(c: Color32, t: f32) -> Color32 {
 }
 
 /// 悬停态最高对比文字
-#[allow(non_snake_case)]
+#[allow(non_snake_case, dead_code)]
 pub fn TEXT_STRONG() -> Color32 {
     if is_light() {
         Color32::from_rgb(2, 6, 23)
@@ -319,21 +350,37 @@ pub fn inset_border() -> Color32 {
     }
 }
 
-/// 远控悬浮胶囊 / 浮层的玻璃底色（严格匹配 ui_preview.html --hud）
+/// 远控悬浮胶囊 / 浮层的深色玻璃底色（Apple 风格：会话内浮窗与远端画面独立，始终使用高对比深色液态玻璃质感）
 pub fn glass(a: u8) -> Color32 {
-    if is_light() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, a)
-    } else {
-        Color32::from_rgba_unmultiplied(11, 15, 24, a)
-    }
+    Color32::from_rgba_unmultiplied(24, 24, 28, a)
 }
 
 pub fn glass_stroke() -> Color32 {
-    if is_light() {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 26)
-    } else {
-        Color32::from_rgba_unmultiplied(146, 178, 228, 61)
-    }
+    Color32::from_rgba_premultiplied(28, 28, 32, 28)
+}
+
+pub fn glass_top_sheen() -> Color32 {
+    Color32::from_rgba_premultiplied(44, 44, 48, 44)
+}
+
+pub fn hud_text() -> Color32 {
+    Color32::from_rgba_premultiplied(245, 245, 247, 255)
+}
+
+pub fn hud_text_2() -> Color32 {
+    Color32::from_rgba_premultiplied(178, 178, 186, 255)
+}
+
+pub fn hud_text_3() -> Color32 {
+    Color32::from_rgba_premultiplied(128, 128, 136, 255)
+}
+
+pub fn hud_tile_bg() -> Color32 {
+    Color32::from_rgb(42, 42, 46)
+}
+
+pub fn hud_tile_hover() -> Color32 {
+    Color32::from_rgb(56, 56, 62)
 }
 
 /// 阴影强度系数（浅色主题阴影更轻）
@@ -345,9 +392,11 @@ pub fn shadow_alpha(a: u8) -> u8 {
     }
 }
 
-// ── 尺度 ──
+// ── 尺度（对齐设计规范：6 控件 / 8 按钮 / 12 分组 / 14 卡片 / 16 Tile / 20 面板） ──
 pub const R_CARD: f32 = 14.0;
-pub const R_CTRL: f32 = 9.0;
+pub const R_CTRL: f32 = 8.0;
+pub const R_TILE: f32 = 16.0;
+pub const R_PANEL: f32 = 20.0;
 
 pub const SEMIBOLD_FAMILY: &str = "ui_semibold";
 pub const BOLD_FAMILY: &str = "ui_bold";
@@ -394,6 +443,7 @@ pub fn soft_shadow() -> Shadow {
     }
 }
 
+#[allow(dead_code)]
 pub fn modal_shadow() -> Shadow {
     Shadow {
         offset: Vec2::new(0.0, 18.0),

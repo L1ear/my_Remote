@@ -119,9 +119,9 @@ fn android_download_uses_releases_unless_an_https_url_is_provided() {
 
 fn canvas_rgba(light: bool) -> (u8, u8, u8, u8) {
     if light {
-        (245, 247, 250, 255) // #F5F7FA
+        (255, 255, 255, 255) // #FFFFFF Apple systemBackground
     } else {
-        (9, 12, 18, 255) // #090C12
+        (28, 28, 30, 255) // #1C1C1E Apple systemBackground (dark)
     }
 }
 

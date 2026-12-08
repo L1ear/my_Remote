@@ -306,6 +306,10 @@ fn web_ipc_commands_deserialize_all_variants() {
         r#"{"cmd":"window_close"}"#,
         r#"{"cmd":"set_theme_mode","mode":"light"}"#,
         r#"{"cmd":"set_accent","accent":"purple"}"#,
+        r#"{"cmd":"set_accent","accent":"pink"}"#,
+        r#"{"cmd":"set_accent","accent":"graphite"}"#,
+        r#"{"cmd":"set_net_overlay_prefs","show":true,"style":"card"}"#,
+        r#"{"cmd":"set_net_overlay_prefs","show":false,"style":"single"}"#,
         r#"{"cmd":"copy_text","text":"10.126.126.1"}"#,
         r#"{"cmd":"focus_session_window"}"#,
         r#"{"cmd":"open_file_transfer"}"#,
@@ -1141,6 +1145,7 @@ fn ui_snapshot_render() {
         &snap,
         &info,
         |s| {
+            s.hud.expanded = true;
             s.hud.show_stats = true;
             s.hud.show_net_overlay = true;
             for v in [2.2, 2.0, 2.4, 1.9, 2.1, 1.8, 2.3, 2.0, 1.9, 1.7, 2.2, 2.6, 2.1, 1.9, 1.8] {
@@ -1164,10 +1169,37 @@ fn ui_snapshot_render() {
         &snap,
         &info,
         |s| {
+            s.hud.expanded = true;
             s.hud.show_more = true;
             s.hud.show_net_overlay = true;
         },
         &out_dir.join("after_session_more_dark.png"),
+    );
+
+    let mut priv_info = info.clone();
+    priv_info.privacy_state = Some(my_remote_proto::RemotePrivacyState {
+        supports_privacy_curtain: true,
+        supports_auto_lock: true,
+        privacy_curtain_enabled: true,
+        privacy_curtain_active: true,
+        auto_lock_on_disconnect: true,
+        last_notice: Some("已在 2 块物理屏幕开启隐私遮挡".to_string()),
+    });
+    render_offscreen_session_png(
+        &device,
+        &queue,
+        fmt,
+        1.25,
+        1180.0,
+        740.0,
+        &snap,
+        &priv_info,
+        |s| {
+            s.hud.expanded = true;
+            s.hud.show_privacy = true;
+            s.hud.show_net_overlay = true;
+        },
+        &out_dir.join("after_session_privacy_dark.png"),
     );
 
     render_offscreen_session_png(
@@ -1182,10 +1214,38 @@ fn ui_snapshot_render() {
         |s| {
             s.hud.expanded = false;
             s.hud.dock_edge = state::HudDockEdge::Right;
-            s.hud.pos = Some(egui::pos2(1130.0, 220.0));
+            s.hud.pos = Some(egui::pos2(1100.0, 50.0));
             s.hud.show_net_overlay = true;
+            s.hud.net_overlay_compact_card = true;
+            for v in [8.4, 7.9, 9.2, 8.1, 7.6, 8.8, 7.5, 8.0, 8.3, 7.9] {
+                s.hud.rtt_history.push_back(v);
+            }
         },
-        &out_dir.join("after_session_side_orb_dark.png"),
+        &out_dir.join("after_session_corner_card_dark.png"),
+    );
+
+    let mut bad_info = info.clone();
+    bad_info.rtt_ms = 132.0;
+    bad_info.telemetry.loss_rate_pct = 6.2;
+    bad_info.fps = 41.0;
+    bad_info.mbps = 8.7;
+    render_offscreen_session_png(
+        &device,
+        &queue,
+        fmt,
+        1.25,
+        1180.0,
+        740.0,
+        &snap,
+        &bad_info,
+        |s| {
+            s.hud.expanded = false;
+            s.hud.dock_edge = state::HudDockEdge::Top;
+            s.hud.pos = None;
+            s.hud.show_net_overlay = true;
+            s.hud.net_overlay_compact_card = false;
+        },
+        &out_dir.join("after_session_osd_alert_dark.png"),
     );
 
     let mut info = info;
@@ -1201,6 +1261,7 @@ fn ui_snapshot_render() {
         &info,
         |s| {
             s.theme_mode = state::ThemeMode::Light;
+            s.hud.expanded = true;
             s.remote_monitor_id = Some(2);
             s.display_tabs
                 .as_mut()
@@ -1648,6 +1709,7 @@ fn network_telemetry_math_and_ui_prefs_backwards_compat() {
         serde_json::from_str(r#"{"theme_mode":"Light","accent":"Cyan"}"#).unwrap();
     assert_eq!(legacy.theme_mode, state::ThemeMode::Light);
     assert!(!legacy.show_net_overlay);
+    assert!(!legacy.net_overlay_compact_card);
     assert_eq!(legacy.net_overlay_opacity_pct, state::DEFAULT_NET_OVERLAY_OPACITY_PCT);
     assert!(!legacy.auto_hide_hud_fullscreen);
     assert!(!legacy.pin_hud);
@@ -1655,6 +1717,7 @@ fn network_telemetry_math_and_ui_prefs_backwards_compat() {
 
     let mut full = legacy;
     full.show_net_overlay = true;
+    full.net_overlay_compact_card = true;
     full.net_overlay_opacity_pct = 65;
     full.auto_hide_hud_fullscreen = true;
     full.pin_hud = true;
@@ -1663,6 +1726,7 @@ fn network_telemetry_math_and_ui_prefs_backwards_compat() {
     let rt: state::UiPrefs = serde_json::from_str(&json).unwrap();
     assert!(
         rt.show_net_overlay
+            && rt.net_overlay_compact_card
             && rt.net_overlay_opacity_pct == 65
             && rt.auto_hide_hud_fullscreen
             && rt.pin_hud

@@ -2,10 +2,11 @@ use super::icons::{self, Icon};
 use super::state::UiLocalState;
 use super::theme::*;
 use crate::engine::{ConnectedSessionInfo, EngineCommand, EngineHandle, RemoteDisplayStream};
-use egui::{pos2, vec2, Align2, Id, Rect, Rounding, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, CursorIcon, Id, Rect, Rounding, Sense, Stroke, Ui};
 
-const TAB_WIDTH: f32 = 76.0;
-pub(super) const TAB_HEIGHT: f32 = 30.0;
+const TAB_WIDTH: f32 = 72.0;
+const SEG_PAD: f32 = 2.0;
+pub(super) const TAB_HEIGHT: f32 = 26.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DisplayTabAction {
@@ -79,18 +80,27 @@ impl DisplayTabs {
 
     pub(super) fn strip_width(&self, info: &ConnectedSessionInfo, width: f32) -> f32 {
         let count = info.monitors.len() + 1;
-        let slots = (width / TAB_WIDTH).floor() as usize;
-        count.min(slots) as f32 * TAB_WIDTH
+        let inner_avail = (width - SEG_PAD * 2.0).max(0.0);
+        let slots = (inner_avail / TAB_WIDTH).floor() as usize;
+        if slots == 0 {
+            return 0.0;
+        }
+        count.min(slots) as f32 * TAB_WIDTH + SEG_PAD * 2.0
     }
 
-    pub(super) fn render(
+    pub(super) fn render_styled(
         &self,
         ui: &mut Ui,
         rect: Rect,
         info: &ConnectedSessionInfo,
         action: &mut Option<DisplayTabAction>,
+        dark_glass: bool,
     ) {
-        let slots = (rect.width() / TAB_WIDTH).floor() as usize;
+        let inner_w = (rect.width() - SEG_PAD * 2.0).max(0.0);
+        let slots = (inner_w / TAB_WIDTH).floor() as usize;
+        if slots == 0 {
+            return;
+        }
         let count = info.monitors.len() + 1;
         let overflow = slots < count;
         let visible = slots.saturating_sub(usize::from(overflow)).min(count);
@@ -112,10 +122,30 @@ impl DisplayTabs {
                 }
             }
         }
+
+        // Apple 分段控件外槽（深色态为内凹暗槽，浅色态为柔和浅灰槽）
+        let track_fill = if dark_glass {
+            Color32::from_black_alpha(84)
+        } else if is_light() {
+            Color32::from_rgb(228, 228, 234)
+        } else {
+            Color32::from_rgb(24, 24, 26)
+        };
+        let track_stroke = if dark_glass {
+            Stroke::new(0.8_f32, Color32::from_white_alpha(18))
+        } else if is_light() {
+            Stroke::NONE
+        } else {
+            Stroke::new(0.8_f32, Color32::from_white_alpha(14))
+        };
+        ui.painter()
+            .rect(rect, Rounding::same(8.0), track_fill, track_stroke);
+
+        let inner_h = (rect.height() - SEG_PAD * 2.0).max(16.0);
         for (index, &(id, size)) in displays.iter().take(visible).enumerate() {
             let tab = Rect::from_min_size(
-                rect.min + vec2(index as f32 * TAB_WIDTH, 0.0),
-                vec2(TAB_WIDTH - 2.0, TAB_HEIGHT),
+                rect.min + vec2(SEG_PAD + index as f32 * TAB_WIDTH, SEG_PAD),
+                vec2(TAB_WIDTH - 1.5, inner_h),
             );
             let label = format!("屏幕 {}", id.unwrap_or(1));
             let response = ui.interact(
@@ -128,24 +158,55 @@ impl DisplayTabs {
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, is_selected, &label)
             });
-            if is_selected || response.hovered() || response.has_focus() {
-                ui.painter().rect_filled(
-                    tab,
-                    Rounding {
-                        nw: 8.0,
-                        ne: 8.0,
-                        ..Rounding::ZERO
-                    },
-                    if is_selected { SURFACE() } else { hl(14) },
-                );
-            }
+
             if is_selected {
-                ui.painter().line_segment(
-                    [tab.left_bottom(), tab.right_bottom()],
-                    Stroke::new(2.0_f32, ACCENT()),
-                );
+                let (sel_bg, sel_stroke) = if dark_glass {
+                    (
+                        Color32::from_white_alpha(44),
+                        Stroke::new(0.8_f32, Color32::from_white_alpha(32)),
+                    )
+                } else if is_light() {
+                    (
+                        Color32::WHITE,
+                        Stroke::new(0.6_f32, Color32::from_black_alpha(18)),
+                    )
+                } else {
+                    (
+                        Color32::from_rgb(64, 64, 68),
+                        Stroke::new(0.6_f32, Color32::from_white_alpha(22)),
+                    )
+                };
+                ui.painter()
+                    .rect(tab, Rounding::same(6.0), sel_bg, sel_stroke);
+            } else if response.hovered() || response.has_focus() {
+                let hov = if dark_glass {
+                    Color32::from_white_alpha(18)
+                } else {
+                    hl(14)
+                };
+                ui.painter().rect_filled(tab, Rounding::same(6.0), hov);
             }
-            let color = if is_selected { ACCENT_TEXT() } else { TEXT() };
+
+            let color = if dark_glass {
+                if is_selected {
+                    Color32::WHITE
+                } else {
+                    hud_text_2()
+                }
+            } else if is_selected {
+                TEXT()
+            } else {
+                TEXT_2()
+            };
+            let icon_col = if is_selected {
+                if dark_glass {
+                    Color32::WHITE
+                } else {
+                    ACCENT()
+                }
+            } else {
+                color
+            };
             let icon = if detached {
                 Icon::OneToOne
             } else {
@@ -153,17 +214,20 @@ impl DisplayTabs {
             };
             icons::paint(
                 ui.painter(),
-                Rect::from_center_size(pos2(tab.left() + 16.0, tab.center().y), vec2(14.0, 14.0)),
+                Rect::from_center_size(pos2(tab.left() + 14.0, tab.center().y), vec2(12.5, 12.5)),
                 icon,
-                color,
+                icon_col,
             );
             ui.painter().text(
-                pos2(tab.left() + 28.0, tab.center().y),
+                pos2(tab.left() + 25.0, tab.center().y),
                 Align2::LEFT_CENTER,
                 &label,
-                semibold(12.0),
+                if is_selected { semibold(11.5) } else { font(11.5) },
                 color,
             );
+            if response.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
             if response.clicked() {
                 response.surrender_focus();
                 *action = Some(DisplayTabAction::Select(id));
@@ -177,7 +241,7 @@ impl DisplayTabs {
             };
             let tooltip = match id {
                 Some(_) => format!("{}×{}{hint}", size.0, size.1),
-                None => "远端主屏幕".into(),
+                None => format!("远端主屏幕 · {}×{}", size.0, size.1),
             };
             let response = response.on_hover_text(tooltip);
             if let Some(id) = id.filter(|_| !detached) {
@@ -191,8 +255,8 @@ impl DisplayTabs {
         }
         if overflow && slots > 0 {
             let overflow_rect = Rect::from_min_size(
-                rect.min + vec2(visible as f32 * TAB_WIDTH, 2.0),
-                vec2(TAB_WIDTH, TAB_HEIGHT - 2.0),
+                rect.min + vec2(SEG_PAD + visible as f32 * TAB_WIDTH, SEG_PAD),
+                vec2(TAB_WIDTH, inner_h),
             );
             ui.allocate_ui_at_rect(overflow_rect, |ui| {
                 ui.menu_button("更多屏幕", |ui| {
@@ -229,17 +293,20 @@ pub(super) fn render_waiting(
         .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::none()
-                .fill(SURFACE())
-                .stroke(Stroke::new(1.0_f32, BORDER()))
-                .rounding(Rounding::same(10.0))
-                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                .fill(glass(234))
+                .stroke(Stroke::new(1.0_f32, glass_stroke()))
+                .rounding(Rounding::same(R_CARD))
+                .shadow(soft_shadow())
+                .inner_margin(egui::Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_max_width(360.0);
                     if let Some(error) = error {
                         ui.label(
-                            egui::RichText::new(format!("屏幕 {} 无法显示", request.id)).strong(),
+                            egui::RichText::new(format!("屏幕 {} 无法显示", request.id))
+                                .font(semibold(13.0))
+                                .color(hud_text()),
                         );
-                        ui.label(error);
+                        ui.label(egui::RichText::new(error).font(font(12.0)).color(hud_text_2()));
                         if ui.button("重试").clicked() {
                             ui_state.display_tab_action =
                                 Some(DisplayTabAction::Select(Some(request.id)));
@@ -247,7 +314,11 @@ pub(super) fn render_waiting(
                     } else {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(format!("正在打开屏幕 {}…", request.id));
+                            ui.label(
+                                egui::RichText::new(format!("正在打开屏幕 {}…", request.id))
+                                    .font(font(12.5))
+                                    .color(hud_text()),
+                            );
                         });
                     }
                 });

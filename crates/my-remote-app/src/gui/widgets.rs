@@ -365,6 +365,7 @@ impl<'a> Btn<'a> {
 }
 
 /// 方形图标按钮（Ghost 风格）
+#[allow(dead_code)]
 pub fn icon_button(ui: &mut Ui, icon: Icon, side: f32, color: Color32, active: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -407,6 +408,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, side: f32, color: Color32, active: b
 // ───────────────────────────── 开关 ─────────────────────────────
 
 /// 34×20 胶囊开关（严格匹配 ui_preview.html `.tog`）
+#[allow(dead_code)]
 pub fn paint_toggle(ui: &Ui, rect: Rect, id: egui::Id, on: bool, hovered: bool) {
     let t = ui.ctx().animate_bool_with_time(id, on, 0.15);
     let p = ui.painter();
@@ -428,6 +430,7 @@ pub fn paint_toggle(ui: &Ui, rect: Rect, id: egui::Id, on: bool, hovered: bool) 
 }
 
 /// 整行可点击的「图标 + 标题 + 副标题 …… 开关」设置项（用于远控显示浮层面板）
+#[allow(dead_code)]
 pub fn toggle_row(
     ui: &mut Ui,
     icon: Icon,
@@ -495,6 +498,7 @@ pub enum Lead {
 }
 
 /// 胶囊状态徽章（严格对齐 ui_preview.html `.badge`：22px 高、无边框、14% 柔和淡底、600 字重）
+#[allow(dead_code)]
 pub fn badge(ui: &mut Ui, lead: Lead, s: &str, color: Color32) -> Response {
     let h = 22.0;
     let g = ui
@@ -564,6 +568,7 @@ pub fn glow_dot(ui: &Ui, center: Pos2, r: f32, color: Color32, pulse: bool) {
 }
 
 /// 细分隔线
+#[allow(dead_code)]
 pub fn divider(ui: &mut Ui, pad_y: f32) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(w, pad_y * 2.0 + 1.0), Sense::hover());
