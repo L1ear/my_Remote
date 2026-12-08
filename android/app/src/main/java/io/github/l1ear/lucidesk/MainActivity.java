@@ -406,7 +406,7 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
                     remoteStatus.setVisibility(desktop.hasFrame() ? View.GONE : View.VISIBLE);
                     remoteStage.setVisibility(View.VISIBLE);
                     desktop.setKeepScreenOn(true);
-                    setImmersive(true);
+                    setRemotePresentation(true);
                 }
                 case NativeSession.CLOSED -> disconnect(message.isEmpty() ? "已断开连接" : message);
             }
@@ -475,7 +475,7 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         tools.setText("工具");
         fit.setText("完整画面");
         form.setVisibility(View.VISIBLE);
-        setImmersive(false);
+        setRemotePresentation(false);
         setConnecting(false);
         setStatus(message);
     }
@@ -486,7 +486,7 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         super.onStop();
     }
 
-    private void setImmersive(boolean remote) {
+    private void setRemotePresentation(boolean remote) {
         if (remote == immersive) return;
         immersive = remote;
         setRequestedOrientation(remote
