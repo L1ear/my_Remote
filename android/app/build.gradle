@@ -5,6 +5,19 @@ plugins {
 def repository = rootProject.projectDir.parentFile
 def rustLibraries = layout.buildDirectory.dir("generated/lucideskJniLibs")
 def minAndroidApi = 26
+def releaseVersion = providers.gradleProperty("lucideskReleaseVersion").orNull
+def apkVersionCode = 1
+if (releaseVersion != null) {
+    def version = releaseVersion =~ /^([0-9]{1,4})\.([0-9]{1,3})\.([0-9]{1,3})(?:[-+][0-9A-Za-z.-]+)?$/
+    if (!version.matches()) {
+        throw new GradleException("Invalid Android release version: ${releaseVersion}")
+    }
+    def (_, major, minor, patch) = version[0]
+    apkVersionCode = major.toInteger() * 1_000_000 + minor.toInteger() * 1_000 + patch.toInteger()
+    if (apkVersionCode < 1 || apkVersionCode > 2_100_000_000) {
+        throw new GradleException("Android versionCode out of range for ${releaseVersion}")
+    }
+}
 
 android {
     namespace "io.github.l1ear.lucidesk"
@@ -16,8 +29,8 @@ android {
         applicationId "io.github.l1ear.lucidesk"
         minSdk minAndroidApi
         targetSdk 36
-        versionCode 1
-        versionName "0.1.0"
+        versionCode apkVersionCode
+        versionName(releaseVersion ?: "0.1.0")
         ndk {
             abiFilters "arm64-v8a", "x86_64"
         }

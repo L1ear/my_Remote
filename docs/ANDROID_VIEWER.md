@@ -2,6 +2,10 @@
 
 Lucidesk Android 可打开电脑主屏并发送鼠标、滚轮、文字和快捷键。连接复用桌面 QUIC 协议及 4:4:4 瓦片串流。APK 面向 Android 8.0 或更新版本，包含 arm64 和 x86_64。
 
+## 下载
+
+在电脑的「设备 → 手机远控」扫码打开 GitHub 发布页，从 **Assets** 下载 `my-remote-android.apk`。该文件随启用 Android 签名的版本发布。
+
 ## 连接电脑
 
 ### 局域网配对
@@ -36,6 +40,17 @@ gradle --project-dir android :app:assembleDebug
 ```
 
 调试 APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Android 构建会先生成两种 ABI 的 Rust 库，再打包到 APK。
+
+### 发布签名 APK
+
+维护者可在 GitHub 仓库的 Actions secrets 中配置以下两项。后续 Release 会附上签名后的 `my-remote-android.apk`。
+
+- `ANDROID_RELEASE_KEYSTORE_BASE64` 为单行 Base64 编码的 PKCS#12 密钥库，包含一个签名私钥条目。
+- `ANDROID_RELEASE_KEYSTORE_PASSWORD` 为密钥库和私钥条目的共同密码。
+
+后续版本使用同一签名密钥，用户即可覆盖安装。两项都为空时仅发布桌面安装包。
+
+发布流程使用 Release 版本作为 Android 的 `versionName`。`versionCode` 由主版本乘以 1,000,000、次版本乘以 1,000、再加上补丁版本得到。次版本和补丁版本各最多三位，`versionCode` 范围为 1 到 2,100,000,000。
 
 ## 真机验收
 

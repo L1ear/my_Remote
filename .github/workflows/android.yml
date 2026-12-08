@@ -13,6 +13,17 @@ on:
       - "crates/my-remote-proto/**"
       - "Cargo.*"
       - ".github/workflows/android.yml"
+      - ".github/workflows/release.yml"
+  workflow_call:
+    inputs:
+      release-version:
+        required: true
+        type: string
+    secrets:
+      ANDROID_RELEASE_KEYSTORE_BASE64:
+        required: true
+      ANDROID_RELEASE_KEYSTORE_PASSWORD:
+        required: true
 
 permissions:
   contents: read
@@ -40,9 +51,57 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked --version 4.1.2
       - name: Assemble and lint Android client
-        run: gradle --project-dir android :app:assembleDebug :app:lintDebug
-      - name: Verify APK native libraries
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
         run: |
-          apk=android/app/build/outputs/apk/debug/app-debug.apk
-          unzip -Z1 "$apk" | grep -Fx lib/arm64-v8a/libmy_remote_android.so
-          unzip -Z1 "$apk" | grep -Fx lib/x86_64/libmy_remote_android.so
+          if [[ -n "$RELEASE_VERSION" ]]; then
+            gradle --project-dir android "-PlucideskReleaseVersion=$RELEASE_VERSION" :app:assembleRelease :app:lintRelease
+            apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          else
+            gradle --project-dir android :app:assembleDebug :app:lintDebug
+            apk=android/app/build/outputs/apk/debug/app-debug.apk
+          fi
+
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx lib/arm64-v8a/libmy_remote_android.so "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx lib/x86_64/libmy_remote_android.so "$RUNNER_TEMP/apk-entries.txt"
+          echo "ANDROID_APK=$apk" >> "$GITHUB_ENV"
+
+      - name: Check Android release build in pull requests
+        if: github.event_name == 'pull_request'
+        run: gradle --project-dir android -PlucideskReleaseVersion=1.2.3 :app:assembleRelease :app:lintRelease
+
+      - name: Sign and verify Android release APK
+        if: inputs.release-version != ''
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          build_tools="$ANDROID_HOME/build-tools/35.0.0"
+          keystore="$(mktemp)"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+
+          apk="$RUNNER_TEMP/my-remote-android.apk"
+          "$build_tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
+            --ks-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD \
+            --out "$apk" "$ANDROID_APK"
+          "$build_tools/apksigner" verify --verbose "$apk"
+
+      - name: Upload signed Android installer
+        if: inputs.release-version != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-android
+          path: ${{ runner.temp }}/my-remote-android.apk
+          if-no-files-found: error
+
+      - name: Upload Android test APK
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-debug
+          path: ${{ env.ANDROID_APK }}
+          if-no-files-found: error
+          retention-days: 7
