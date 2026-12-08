@@ -31,6 +31,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       notes: ${{ steps.meta.outputs.notes }}
       pubkey: ${{ steps.pubkey.outputs.pubkey }}
+      android-enabled: ${{ steps.android.outputs.enabled }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -69,6 +70,21 @@ jobs:
             printf '%s\n' "${NOTES}"
             echo "EOF_NOTES"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Check Android signing configuration
+        id: android
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD != '' }}
+        run: |
+          if [[ "$HAS_KEYSTORE" != "$HAS_PASSWORD" ]]; then
+            echo "::error::Configure both ANDROID_RELEASE_KEYSTORE_BASE64 and ANDROID_RELEASE_KEYSTORE_PASSWORD."
+            exit 1
+          fi
+          if [[ "$HAS_KEYSTORE" == 'false' ]]; then
+            echo "::notice::Android signing is unconfigured. Publishing desktop installers only."
+          fi
+          echo "enabled=$HAS_KEYSTORE" >> "$GITHUB_OUTPUT"
 
       - name: Derive Ed25519 public key from MY_REMOTE_SIGNING_KEY secret
         id: pubkey
@@ -245,9 +261,25 @@ jobs:
           path: target/${{ matrix.target }}/release/my-remote-app
           if-no-files-found: error
 
+  build-android:
+    name: Build Android APK
+    needs: prepare
+    if: needs.prepare.outputs.android-enabled == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/android.yml
+    with:
+      release-version: ${{ needs.prepare.outputs.version }}
+    secrets:
+      ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+      ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+
   publish:
     name: Sign Manifest & Publish GitHub Release
-    needs: [prepare, build]
+    needs: [prepare, build, build-android]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success'
+      && (needs.prepare.outputs.android-enabled == 'false' || needs.build-android.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform bundles
@@ -324,13 +356,16 @@ jobs:
             ${{ needs.prepare.outputs.notes }}
 
             ---
-            ### 全平台正式安装包（自动安装并启动系统后台守护服务，免提权即用）
+            ### 桌面正式安装包（自动安装并启动系统后台守护服务，免提权即用）
             - **Windows x64**: `my-remote-win-x64-setup.exe`（自动安装 `MyRemoteService` LocalSystem 服务，支持锁屏解锁、UAC 控制与开机无人值守）
             - **macOS Apple Silicon (M1–M4)**: `my-remote-macos-arm64.pkg`（自动安装 `my_Remote.app` + root `LaunchDaemon` 负责 `utun` 组网，桌面端以普通用户运行完整保留录屏/辅助功能权限）
             - **macOS Intel (x86_64)**: `my-remote-macos-x64.pkg`
             - **Linux Debian / Ubuntu (x86_64)**: `my-remote-linux-x64.deb`（自动启用并启动 `my-remote.service` systemd 后台组网服务）
 
             > 注：`*.zip`、`*.tar.gz` 与 `latest.json` 仅供客户端内置自动更新引擎使用（SHA-256 + Ed25519 验签热替换并自动重启系统服务），首次安装请直接下载上方正式安装包。
+
+            ${{ needs.build-android.result == 'success' && '### Android 主控端' || '' }}
+            ${{ needs.build-android.result == 'success' && '在手机上从下方 Assets 下载 `my-remote-android.apk`（Android 8.0+，支持 arm64-v8a 和 x86_64）。' || '' }}
           files: |
             release-assets/my-remote-win-x64-setup.exe
             release-assets/my-remote-macos-arm64.pkg
@@ -341,4 +376,5 @@ jobs:
             release-assets/my-remote-macos-x64.tar.gz
             release-assets/my-remote-linux-x64.tar.gz
             release-assets/latest.json
+            ${{ needs.build-android.result == 'success' && 'release-assets/my-remote-android.apk' || '' }}
           fail_on_unmatched_files: true
