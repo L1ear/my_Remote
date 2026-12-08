@@ -80,7 +80,7 @@ jobs:
           build_tools="$ANDROID_HOME/build-tools/35.0.0"
           keystore="$(mktemp)"
           trap 'rm -f "$keystore"' EXIT
-          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore"
 
           apk="$RUNNER_TEMP/my-remote-android.apk"
           "$build_tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
