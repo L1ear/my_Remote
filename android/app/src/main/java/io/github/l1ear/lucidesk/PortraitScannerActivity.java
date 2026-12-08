@@ -17,6 +17,7 @@ public final class PortraitScannerActivity extends CaptureActivity {
         setContentView(R.layout.lucidesk_scanner);
 
         View chrome = findViewById(R.id.scanner_chrome);
+        WindowCompat.getInsetsController(getWindow(), chrome).setAppearanceLightNavigationBars(false);
         int horizontal = chrome.getPaddingLeft();
         int top = chrome.getPaddingTop();
         int bottom = chrome.getPaddingBottom();
