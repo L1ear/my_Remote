@@ -117,8 +117,8 @@ impl FileTransferWindow {
     ) -> Result<Self> {
         let window = WindowBuilder::new()
             .with_title("Lucidesk · 文件传输")
-            .with_inner_size(LogicalSize::new(1030.0, 660.0))
-            .with_min_inner_size(LogicalSize::new(720.0, 490.0))
+            .with_inner_size(LogicalSize::new(1120.0, 680.0))
+            .with_min_inner_size(LogicalSize::new(760.0, 490.0))
             .with_window_icon(super::load_window_icon())
             .with_visible(false)
             .build(target)?;

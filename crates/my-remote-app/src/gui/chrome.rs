@@ -1,21 +1,23 @@
-//! 独立远控桌面窗口的 36px 超薄一体化状态标题栏（`.sbar`）与无边框边缘缩放热区。
+//! 独立远控桌面窗口的 40px Apple 风格一体化状态标题栏与无边框边缘缩放热区。
 //!
-//! - Windows：右上角 46×36 方形标题栏按钮（关闭悬停为系统红 `#C42B1C`）
-//! - Linux（GNOME 风格）：右上角 20px 圆形按钮
+//! - 居中显示锁定图标、设备名、虚拟 IP 与实时链路状态胶囊；多屏标签收进右侧分段控件
+//! - Windows：右上角 46×40 标题栏按钮（关闭悬停为系统红 `#C42B1C`），左侧显示应用图标
+//! - Linux（GNOME 风格）：右上角 24px 圆形按钮
 //! - macOS：保留系统原生红黄绿按钮（透明标题栏 + 全尺寸内容视图），左侧留出 78px 安全区
 
 use super::display_tabs::TAB_HEIGHT;
-use super::icons;
+use super::icons::{self, Icon};
 use super::state::{UiLocalState, WindowCmd};
 use super::theme::*;
 use crate::engine::ConnectedSessionInfo;
 use egui::{
-    pos2, vec2, Color32, CursorIcon, Id, Order, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2,
+    pos2, vec2, CursorIcon, Id, Order, Pos2, Rect, Rounding, Sense, Stroke, Ui, Vec2,
 };
+use my_remote_proto::LinkMode;
 use winit::window::ResizeDirection;
 
-/// 窗口化远控时的超薄一体化状态标题栏高度（与 ui_preview.html `.sbar` 一致）
-pub const SESSION_BAR_H: f32 = 36.0;
+/// 窗口化远控时的统一状态标题栏高度（对齐 Apple 40px toolbar）
+pub const SESSION_BAR_H: f32 = 40.0;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,9 +35,9 @@ const CHROME: Chrome = Chrome::Mac;
 const CHROME: Chrome = Chrome::Linux;
 
 const WIN_BTN_W: f32 = 46.0;
-const GNOME_SESSION_BTN: f32 = 20.0;
-const GNOME_GAP: f32 = 10.0;
-const GNOME_PAD: f32 = 14.0;
+const GNOME_SESSION_BTN: f32 = 24.0;
+const GNOME_GAP: f32 = 8.0;
+const GNOME_PAD: f32 = 12.0;
 
 #[inline]
 fn snap(v: f32, ppp: f32) -> f32 {
@@ -102,7 +104,7 @@ fn render_session_window_controls(ctx: &egui::Context, ui_state: &mut UiLocalSta
                             pos2(right - GNOME_SESSION_BTN * 0.5, cy),
                             vec2(GNOME_SESSION_BTN, GNOME_SESSION_BTN),
                         );
-                        gnome_button(ui, r, kind, ui_state, 7.5);
+                        gnome_button(ui, r, kind, ui_state, 8.0);
                     }
                 }
                 Chrome::Mac => {}
@@ -110,7 +112,7 @@ fn render_session_window_controls(ctx: &egui::Context, ui_state: &mut UiLocalSta
         });
 }
 
-/// 窗口化远控时的 36px 超薄一体化状态标题栏（与 ui_preview.html `.sbar` 1:1 对齐）
+/// 窗口化远控时的 40px Apple 风格一体化状态标题栏
 pub fn render_session_bar(
     ctx: &egui::Context,
     info: &ConnectedSessionInfo,
@@ -129,96 +131,170 @@ pub fn render_session_bar(
         .fixed_pos(bar_rect.min)
         .interactable(true)
         .show(ctx, |ui| {
-            let p = ui.painter();
-            p.rect_filled(bar_rect, Rounding::ZERO, SIDEBAR());
-            let line_y = ((bar_rect.bottom() * ppp).round() - 0.5) / ppp;
-            p.line_segment(
-                [pos2(bar_rect.left(), line_y), pos2(bar_rect.right(), line_y)],
-                Stroke::new(1.0 / ppp, BORDER()),
-            );
+            {
+                let p = ui.painter();
+                p.rect_filled(bar_rect, Rounding::ZERO, SIDEBAR());
+                let line_y = ((bar_rect.bottom() * ppp).round() - 0.5) / ppp;
+                p.line_segment(
+                    [pos2(bar_rect.left(), line_y), pos2(bar_rect.right(), line_y)],
+                    Stroke::new(1.0 / ppp, BORDER()),
+                );
+            }
 
+            // 先登记整条标题栏的拖拽区域，后续渲染的多屏分段按钮自动拥有更高点击优先级
             drag_region(ui, bar_rect, "session_bar", ui_state);
 
-            let rtt_col = if info.rtt_ms < 25.0 {
-                GREEN()
-            } else if info.rtt_ms < 60.0 {
-                AMBER()
-            } else {
-                RED()
-            };
-            let res_txt = format!("{}×{}", info.desktop_size.0, info.desktop_size.1);
-            let rtt_txt = format!("{:.1}ms", info.rtt_ms);
-            let fps_txt = format!("{:.0} FPS", info.fps);
-
-            let left_pad = if CHROME == Chrome::Mac { 78.0 } else { 12.0 };
+            let cy = snap(bar_rect.center().y, ppp);
+            let left_pad = if CHROME == Chrome::Mac { 78.0 } else { 14.0 };
             let right_pad = match CHROME {
-                Chrome::Windows => WIN_BTN_W * 3.0 + 8.0,
+                Chrome::Windows => WIN_BTN_W * 3.0 + 10.0,
                 Chrome::Linux => GNOME_SESSION_BTN * 3.0 + GNOME_GAP * 2.0 + GNOME_PAD + 12.0,
                 Chrome::Mac => 14.0,
             };
-            let max_x = (bar_rect.right() - right_pad).max(bar_rect.left() + left_pad + 40.0);
-            let cp = ui.painter().with_clip_rect(Rect::from_min_max(
-                pos2(bar_rect.left() + left_pad, bar_rect.top()),
-                pos2(max_x, bar_rect.bottom()),
-            ));
-            let cy = snap(bar_rect.center().y, ppp);
-            let mut x = snap(bar_rect.left() + left_pad, ppp);
 
-            let logo_r = Rect::from_center_size(pos2(x + 8.0, cy), Vec2::splat(16.0));
-            icons::paint_logo(&cp, logo_r);
-            x = snap(x + 16.0 + 10.0, ppp);
+            let mut left_content_x = snap(bar_rect.left() + left_pad, ppp);
+            if CHROME != Chrome::Mac {
+                let logo_r =
+                    Rect::from_center_size(pos2(left_content_x + 8.0, cy), Vec2::splat(16.0));
+                icons::paint_logo(ui.painter(), logo_r);
+                left_content_x = snap(left_content_x + 26.0, ppp);
+            }
 
+            // 右侧多屏分段控件（靠近窗口控制按钮左侧）
+            let mut right_limit = (bar_rect.right() - right_pad).max(left_content_x + 40.0);
             if let Some(tabs) = ui_state.display_tabs.as_ref().filter(|t| t.visible(info)) {
-                let tab_width = tabs.strip_width(info, (max_x - x - 170.0).max(0.0));
-                let rect = Rect::from_min_size(
-                    pos2(x, bar_rect.bottom() - TAB_HEIGHT),
-                    vec2(tab_width, TAB_HEIGHT),
-                );
-                tabs.render(ui, rect, info, &mut ui_state.display_tab_action);
-                x = snap(rect.right() + 10.0, ppp);
+                let max_tabs_w = (right_limit - left_content_x - 160.0).max(0.0);
+                let tab_width = tabs.strip_width(info, max_tabs_w);
+                if tab_width > 0.0 {
+                    let tab_left = snap(right_limit - tab_width, ppp);
+                    let tab_top = snap(cy - TAB_HEIGHT * 0.5, ppp);
+                    let rect = Rect::from_min_size(pos2(tab_left, tab_top), vec2(tab_width, TAB_HEIGHT));
+                    tabs.render_styled(ui, rect, info, &mut ui_state.display_tab_action, false);
+                    right_limit = snap(tab_left - 12.0, ppp);
+                }
             }
 
-            let draw_seg =
-                |cp: &egui::Painter, x: &mut f32, text: &str, f: egui::FontId, col: Color32| {
-                    let g = cp.layout_no_wrap(text.to_string(), f, col);
-                    let w = g.size().x;
-                    let gy = snap(cy - g.size().y * 0.5, ppp);
-                    cp.galley(pos2(snap(*x, ppp), gy), g, col);
-                    *x += w;
-                };
-            let draw_dot = |cp: &egui::Painter, x: &mut f32| {
-                *x += 10.0;
-                cp.circle_filled(pos2(snap(*x + 1.5, ppp), cy), 1.35, TEXT_3());
-                *x += 3.0 + 10.0;
+            let p = ui.painter();
+
+            // 居中状态标题簇：锁图标 + 主机名 + 虚拟 IP + 链路质量胶囊 [+ 只读]
+            let (link_lbl, link_col) = match info.link_mode {
+                LinkMode::LanDirect => ("局域网", GREEN()),
+                LinkMode::P2pDirect => ("P2P 直连", GREEN()),
+                LinkMode::MeshRelay { .. } | LinkMode::CloudRelay { .. } => ("中继", AMBER()),
+                LinkMode::Connecting => ("连接中", ACCENT_TEXT()),
             };
+            let bars_level = icons::rtt_level(Some(info.rtt_ms));
 
-            draw_seg(&cp, &mut x, &info.host_name, semibold(12.0), TEXT());
-            x += 10.0;
-            draw_seg(&cp, &mut x, &info.host_ip, mono(11.5), TEXT_2());
-            draw_dot(&cp, &mut x);
-            draw_seg(&cp, &mut x, &res_txt, mono(11.5), TEXT_2());
-            draw_dot(&cp, &mut x);
-            draw_seg(&cp, &mut x, &rtt_txt, mono(11.5), rtt_col);
-            x += 10.0;
-            draw_seg(&cp, &mut x, &fps_txt, mono(11.5), TEXT_2());
-            if info.telemetry.loss_rate_pct >= 0.5 {
-                let loss_col = if info.telemetry.loss_rate_pct >= 3.0 {
-                    RED()
-                } else {
-                    AMBER()
-                };
-                x += 10.0;
-                draw_seg(
-                    &cp,
-                    &mut x,
-                    &format!("{:.1}% loss", info.telemetry.loss_rate_pct),
-                    mono(11.0),
-                    loss_col,
-                );
+            let host_g = p.layout_no_wrap(info.host_name.clone(), semibold(12.5), TEXT());
+            let ip_g = p.layout_no_wrap(info.host_ip.clone(), mono(11.0), TEXT_3());
+            let link_g = p.layout_no_wrap(link_lbl.to_string(), semibold(11.0), link_col);
+            let vo_g = info
+                .view_only
+                .then(|| p.layout_no_wrap("只读".to_string(), semibold(10.5), AMBER()));
+
+            let lock_w = 12.0;
+            let link_chip_w = 8.0 + 13.0 + 5.0 + link_g.size().x + 8.0;
+            let vo_chip_w = vo_g.as_ref().map(|g| 6.0 + g.size().x + 12.0).unwrap_or(0.0);
+            let avail_w = (right_limit - left_content_x).max(0.0);
+            let show_ip = avail_w >= lock_w + 5.0 + host_g.size().x + 8.0 + ip_g.size().x + 10.0 + link_chip_w + vo_chip_w;
+            let show_link = avail_w >= lock_w + 5.0 + host_g.size().x + 10.0 + link_chip_w;
+
+            let mut cluster_w = lock_w + 5.0 + host_g.size().x;
+            if show_ip {
+                cluster_w += 8.0 + ip_g.size().x;
             }
-            if info.view_only {
-                draw_dot(&cp, &mut x);
-                draw_seg(&cp, &mut x, "只读", semibold(11.0), AMBER());
+            if show_link {
+                cluster_w += 10.0 + link_chip_w;
+            }
+            cluster_w += vo_chip_w;
+
+            // 宽屏严格居中；窄屏自动夹紧至左右安全区之间，绝不与标签或窗口按钮重叠
+            let ideal_x = bar_rect.center().x - cluster_w * 0.5;
+            let max_start_x = (right_limit - cluster_w).max(left_content_x);
+            let start_x = snap(ideal_x.clamp(left_content_x, max_start_x), ppp);
+
+            let cp = ui.painter().with_clip_rect(Rect::from_min_max(
+                pos2(left_content_x, bar_rect.top()),
+                pos2(right_limit.max(left_content_x), bar_rect.bottom()),
+            ));
+
+            let mut x = start_x;
+            icons::paint(
+                &cp,
+                Rect::from_center_size(pos2(x + 6.0, cy), Vec2::splat(11.5)),
+                Icon::Lock,
+                TEXT_3(),
+            );
+            x += lock_w + 5.0;
+
+            cp.galley(
+                pos2(snap(x, ppp), snap(cy - host_g.size().y * 0.5, ppp)),
+                host_g.clone(),
+                TEXT(),
+            );
+            x += host_g.size().x;
+
+            if show_ip {
+                x += 8.0;
+                cp.galley(
+                    pos2(snap(x, ppp), snap(cy - ip_g.size().y * 0.5, ppp)),
+                    ip_g.clone(),
+                    TEXT_3(),
+                );
+                x += ip_g.size().x;
+            }
+
+            if show_link {
+                x += 10.0;
+                let chip_h = 20.0;
+                let chip_r = Rect::from_min_size(
+                    pos2(snap(x, ppp), snap(cy - chip_h * 0.5, ppp)),
+                    vec2(link_chip_w, chip_h),
+                );
+                cp.rect_filled(
+                    chip_r,
+                    Rounding::same(chip_h * 0.5),
+                    alpha(link_col, if is_light() { 26 } else { 36 }),
+                );
+                icons::signal_bars(
+                    &cp,
+                    Rect::from_min_size(pos2(chip_r.left() + 8.0, cy - 4.5), vec2(12.0, 9.0)),
+                    bars_level,
+                    link_col,
+                    alpha(link_col, 72),
+                );
+                cp.galley(
+                    pos2(
+                        snap(chip_r.left() + 8.0 + 13.0 + 5.0, ppp),
+                        snap(cy - link_g.size().y * 0.5, ppp),
+                    ),
+                    link_g,
+                    link_col,
+                );
+                x += link_chip_w;
+            }
+
+            if let Some(vg) = vo_g {
+                x += 6.0;
+                let chip_h = 20.0;
+                let w = vg.size().x + 12.0;
+                let chip_r = Rect::from_min_size(
+                    pos2(snap(x, ppp), snap(cy - chip_h * 0.5, ppp)),
+                    vec2(w, chip_h),
+                );
+                cp.rect_filled(
+                    chip_r,
+                    Rounding::same(chip_h * 0.5),
+                    alpha(AMBER(), if is_light() { 28 } else { 38 }),
+                );
+                cp.galley(
+                    pos2(
+                        snap(chip_r.center().x - vg.size().x * 0.5, ppp),
+                        snap(cy - vg.size().y * 0.5, ppp),
+                    ),
+                    vg,
+                    AMBER(),
+                );
             }
         });
 

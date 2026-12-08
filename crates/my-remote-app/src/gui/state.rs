@@ -33,6 +33,9 @@ pub struct UiPrefs {
     /// UU 远程同款：是否在远控窗口右下角纯叠加显示极简网络状态 OSD（鼠标完全穿透）
     #[serde(default)]
     pub show_net_overlay: bool,
+    /// 右下角网络状态 OSD 样式：false = 单行分段玻璃胶囊（默认），true = 双行紧凑卡片（带延迟曲线）
+    #[serde(default)]
+    pub net_overlay_compact_card: bool,
     /// 右下角网络状态 OSD 底衬不透明度百分比（20..=80，默认 50%）
     #[serde(default = "default_net_overlay_opacity_pct")]
     pub net_overlay_opacity_pct: u8,
@@ -53,6 +56,7 @@ impl Default for UiPrefs {
             theme_mode: ThemeMode::default(),
             accent: AccentPreset::default(),
             show_net_overlay: false,
+            net_overlay_compact_card: false,
             net_overlay_opacity_pct: DEFAULT_NET_OVERLAY_OPACITY_PCT,
             auto_hide_hud_fullscreen: false,
             pin_hud: false,
@@ -85,6 +89,7 @@ impl UiPrefs {
 
     pub fn save_hud_prefs(
         show_net_overlay: bool,
+        net_overlay_compact_card: bool,
         net_overlay_opacity_pct: u8,
         auto_hide_hud_fullscreen: bool,
         pin_hud: bool,
@@ -94,6 +99,7 @@ impl UiPrefs {
             net_overlay_opacity_pct.clamp(MIN_NET_OVERLAY_OPACITY_PCT, MAX_NET_OVERLAY_OPACITY_PCT);
         let mut prefs = Self::load();
         if prefs.show_net_overlay == show_net_overlay
+            && prefs.net_overlay_compact_card == net_overlay_compact_card
             && prefs.net_overlay_opacity_pct == clamped_pct
             && prefs.auto_hide_hud_fullscreen == auto_hide_hud_fullscreen
             && prefs.pin_hud == pin_hud
@@ -102,6 +108,7 @@ impl UiPrefs {
             return;
         }
         prefs.show_net_overlay = show_net_overlay;
+        prefs.net_overlay_compact_card = net_overlay_compact_card;
         prefs.net_overlay_opacity_pct = clamped_pct;
         prefs.auto_hide_hud_fullscreen = auto_hide_hud_fullscreen;
         prefs.pin_hud = pin_hud;
@@ -191,8 +198,10 @@ pub struct HudState {
     pub show_privacy: bool,
     /// 是否展开「更多与工具」浮层面板（释键 / CAD / 只读 / 悬浮窗偏好）
     pub show_more: bool,
-    /// UU 远程同款：是否在画面右下角纯叠加显示极简网络与性能状态 OSD（鼠标完全穿透）
+    /// 是否在画面右下角纯叠加显示极简网络与性能状态 OSD（鼠标完全穿透）
     pub show_net_overlay: bool,
+    /// 右下角网络状态 OSD 样式：false = 单行分段玻璃胶囊（默认），true = 双行紧凑卡片（带延迟曲线）
+    pub net_overlay_compact_card: bool,
     /// 右下角网络状态 OSD 底衬不透明度百分比（20..=80，默认 50%）
     pub net_overlay_opacity_pct: u8,
     /// UU 远程同款：全屏时自动隐藏主悬浮窗（仅保留顶部极细呼吸条，鼠标贴顶即呼出）
@@ -230,6 +239,7 @@ impl Default for HudState {
             show_privacy: false,
             show_more: false,
             show_net_overlay: false,
+            net_overlay_compact_card: false,
             net_overlay_opacity_pct: DEFAULT_NET_OVERLAY_OPACITY_PCT,
             auto_hide_fullscreen: false,
             start_collapsed: false,
@@ -250,6 +260,7 @@ impl Default for HudState {
 impl HudState {
     pub fn apply_prefs(&mut self, prefs: &UiPrefs) {
         self.show_net_overlay = prefs.show_net_overlay;
+        self.net_overlay_compact_card = prefs.net_overlay_compact_card;
         self.net_overlay_opacity_pct = prefs
             .net_overlay_opacity_pct
             .clamp(MIN_NET_OVERLAY_OPACITY_PCT, MAX_NET_OVERLAY_OPACITY_PCT);
@@ -262,6 +273,7 @@ impl HudState {
     pub fn persist_prefs(&self) {
         UiPrefs::save_hud_prefs(
             self.show_net_overlay,
+            self.net_overlay_compact_card,
             self.net_overlay_opacity_pct,
             self.auto_hide_fullscreen,
             self.pinned,

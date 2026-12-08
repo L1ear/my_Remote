@@ -38,6 +38,13 @@ pub enum WebIpcCommand {
     SetThemeMode { mode: String },
     /// 切换强调色（立即持久化 `ui_prefs.json` 并同步双窗口）
     SetAccent { accent: String },
+    /// 切换远控右下角网络状态 OSD 开关或样式（single / card）
+    SetNetOverlayPrefs {
+        #[serde(default)]
+        show: Option<bool>,
+        #[serde(default)]
+        style: Option<String>,
+    },
     /// 复制文本到系统剪贴板
     CopyText { text: String },
     /// 唤起并聚焦当前独立远控窗口
@@ -202,8 +209,10 @@ pub fn parse_accent(s: &str) -> Option<AccentPreset> {
         "blue" => Some(AccentPreset::Blue),
         "cyan" => Some(AccentPreset::Cyan),
         "purple" => Some(AccentPreset::Purple),
+        "pink" => Some(AccentPreset::Pink),
         "green" => Some(AccentPreset::Green),
-        "amber" => Some(AccentPreset::Amber),
+        "amber" | "orange" => Some(AccentPreset::Amber),
+        "graphite" => Some(AccentPreset::Graphite),
         _ => None,
     }
 }
@@ -213,8 +222,10 @@ pub fn accent_key(accent: AccentPreset) -> &'static str {
         AccentPreset::Blue => "blue",
         AccentPreset::Cyan => "cyan",
         AccentPreset::Purple => "purple",
+        AccentPreset::Pink => "pink",
         AccentPreset::Green => "green",
         AccentPreset::Amber => "amber",
+        AccentPreset::Graphite => "graphite",
     }
 }
 
@@ -254,6 +265,8 @@ pub struct HubUiPayload {
     pub theme_mode: &'static str,
     pub effective_theme: &'static str,
     pub accent: &'static str,
+    pub show_net_overlay: bool,
+    pub net_overlay_style: &'static str,
     pub has_tray: bool,
     pub autostart_enabled: bool,
     pub virtual_display: VirtualDisplayInfoDto,
@@ -893,6 +906,8 @@ pub fn build_hub_payload(
         theme_mode: theme_mode_key(theme_mode),
         effective_theme: if effective_light { "light" } else { "dark" },
         accent: accent_key(accent),
+        show_net_overlay: false,
+        net_overlay_style: "single",
         has_tray,
         autostart_enabled: snap.autostart_enabled,
         virtual_display,

@@ -582,7 +582,7 @@ impl HybridGuiController {
         if !self.hub_visible && !force {
             return;
         }
-        let payload = ipc::build_hub_payload(
+        let mut payload = ipc::build_hub_payload(
             snap,
             self.appearance.theme_mode,
             self.appearance.effective_light(),
@@ -590,6 +590,13 @@ impl HybridGuiController {
             self.hub_maximized,
             self.tray_handle.is_some(),
         );
+        let prefs = state::UiPrefs::load();
+        payload.show_net_overlay = prefs.show_net_overlay;
+        payload.net_overlay_style = if prefs.net_overlay_compact_card {
+            "card"
+        } else {
+            "single"
+        };
         self.webview_hub.push_state(&payload, force);
     }
 
@@ -1110,6 +1117,23 @@ impl HybridGuiController {
                         let snap = self.engine.snapshot();
                         self.sync_hub_state(&snap, true);
                     }
+                }
+                WebIpcCommand::SetNetOverlayPrefs { show, style } => {
+                    let mut prefs = state::UiPrefs::load();
+                    if let Some(v) = show {
+                        prefs.show_net_overlay = v;
+                    }
+                    if let Some(st) = style.as_deref() {
+                        prefs.net_overlay_compact_card = st == "card";
+                    }
+                    prefs.save();
+                    for sess in &mut self.session_windows {
+                        sess.ui_state.hud.show_net_overlay = prefs.show_net_overlay;
+                        sess.ui_state.hud.net_overlay_compact_card = prefs.net_overlay_compact_card;
+                        sess.window.request_redraw();
+                    }
+                    let snap = self.engine.snapshot();
+                    self.sync_hub_state(&snap, true);
                 }
                 WebIpcCommand::CopyText { text } => {
                     if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -2304,7 +2328,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
     sync_window_theme(&hub_window, appearance.theme_mode, effective_light);
 
     let hub_maximized = hub_window.is_maximized();
-    let initial_payload = ipc::build_hub_payload(
+    let mut initial_payload = ipc::build_hub_payload(
         &initial_snap,
         appearance.theme_mode,
         effective_light,
@@ -2312,6 +2336,13 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         hub_maximized,
         tray_handle.is_some(),
     );
+    let init_prefs = state::UiPrefs::load();
+    initial_payload.show_net_overlay = init_prefs.show_net_overlay;
+    initial_payload.net_overlay_style = if init_prefs.net_overlay_compact_card {
+        "card"
+    } else {
+        "single"
+    };
     let webview_hub = WebViewHub::new(&hub_window, &initial_payload, wake_fn.clone())?;
     if !hub_visible {
         webview_hub.set_visible(false);
