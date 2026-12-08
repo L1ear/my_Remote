@@ -124,6 +124,15 @@ pub fn is_simulated_headless_target_info(
         && device_path.trim().is_empty()
 }
 
+/// 判断 Windows 显示适配器或监视器描述字符串是否属于 Parsec 自家虚拟显示器驱动。
+pub fn is_parsec_display_descriptor(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("parsec") || lower.contains("pscdd")
+}
+
 /// 判断 Windows 显示适配器或监视器描述字符串是否属于虚拟显示器驱动（无物理屏幕面板）。
 /// 绝不误匹配真实物理 GPU（NVIDIA/AMD/Intel）或物理显示器（Generic PnP Monitor 等）。
 pub fn is_virtual_display_descriptor(text: &str) -> bool {
@@ -131,10 +140,12 @@ pub fn is_virtual_display_descriptor(text: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
-    lower.contains("parsec")
-        || lower.contains("pscdd")
+    is_parsec_display_descriptor(&lower)
         || lower.contains("gameviewer")
         || lower.contains("orayidd")
+        || lower.contains("todesk")
+        || lower.contains("tdidd")
+        || lower.contains("mumuidd")
         || lower.contains("virtual display")
         || lower.contains("indirect display")
         || lower.contains("iddsample")
@@ -144,10 +155,17 @@ pub fn is_virtual_display_descriptor(text: &str) -> bool {
         || lower.contains("sudomaker")
 }
 
+/// 判断显示适配器/监视器描述是否属于第三方远控虚拟屏（如 UU 远程 GameViewer / ToDesk / 向日葵 Oray / MuMu 等，非 Parsec VDD）：
+/// 这类第三方后台进程常驻时会每数秒强行重置其虚拟屏分辨率并触发 `0x887A0026` DXGI 中断。
+pub fn is_third_party_virtual_display_descriptor(text: &str) -> bool {
+    is_virtual_display_descriptor(text) && !is_parsec_display_descriptor(text)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{
-        build_parsec_vdd_preset_modes, encode_remove_index_be, is_simulated_headless_target_info,
+        build_parsec_vdd_preset_modes, encode_remove_index_be, is_parsec_display_descriptor,
+        is_simulated_headless_target_info, is_third_party_virtual_display_descriptor,
         is_virtual_display_descriptor, ParsecVddConfigStatus, VirtualDisplayDriverStatus,
         DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK, LUCIDESK_VDD_CONFIG_REV,
         MAX_SESSION_VIRTUAL_DISPLAYS, VDD_IOCTL_ADD, VDD_IOCTL_REMOVE, VDD_IOCTL_UPDATE,
@@ -632,6 +650,85 @@ mod imp {
             }
         }
         false
+    }
+
+    /// 若指定 Windows GDI 显示器（如 `\\.\DISPLAY173`）属于第三方虚拟显示器驱动（如 UU 远程 GameViewer / ToDesk / Oray / MuMu，非 Parsec VDD），
+    /// 返回其适配器名称；物理显示器与 Parsec 自家虚拟屏均返回 `None`。
+    pub fn third_party_virtual_display_name(device_name: &[u16; 32]) -> Option<String> {
+        let target_str = utf16_z_to_string(device_name);
+        if target_str.is_empty() {
+            return None;
+        }
+        unsafe {
+            let mut idx = 0u32;
+            loop {
+                let mut dd = DISPLAY_DEVICEW {
+                    cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                if !EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() {
+                    break;
+                }
+                idx += 1;
+                let name = utf16_z_to_string(&dd.DeviceName);
+                if !name.eq_ignore_ascii_case(&target_str) {
+                    continue;
+                }
+                let adapter_str = utf16_z_to_string(&dd.DeviceString);
+                let adapter_id = utf16_z_to_string(&dd.DeviceID);
+                if is_parsec_display_descriptor(&adapter_str)
+                    || is_parsec_display_descriptor(&adapter_id)
+                {
+                    return None;
+                }
+                if is_third_party_virtual_display_descriptor(&adapter_str)
+                    || is_third_party_virtual_display_descriptor(&adapter_id)
+                {
+                    return Some(if !adapter_str.is_empty() {
+                        adapter_str
+                    } else {
+                        adapter_id
+                    });
+                }
+                let mut mon_idx = 0u32;
+                loop {
+                    let mut mon = DISPLAY_DEVICEW {
+                        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                        ..Default::default()
+                    };
+                    if !EnumDisplayDevicesW(PCWSTR(dd.DeviceName.as_ptr()), mon_idx, &mut mon, 0)
+                        .as_bool()
+                    {
+                        break;
+                    }
+                    mon_idx += 1;
+                    let mon_str = utf16_z_to_string(&mon.DeviceString);
+                    let mon_id = utf16_z_to_string(&mon.DeviceID);
+                    if is_parsec_display_descriptor(&mon_str)
+                        || is_parsec_display_descriptor(&mon_id)
+                    {
+                        return None;
+                    }
+                    if is_third_party_virtual_display_descriptor(&mon_str)
+                        || is_third_party_virtual_display_descriptor(&mon_id)
+                    {
+                        return Some(if !adapter_str.is_empty() {
+                            adapter_str
+                        } else if !mon_str.is_empty() {
+                            mon_str
+                        } else {
+                            mon_id
+                        });
+                    }
+                }
+                break;
+            }
+        }
+        None
+    }
+
+    pub fn is_third_party_virtual_display_device_name(device_name: &[u16; 32]) -> bool {
+        third_party_virtual_display_name(device_name).is_some()
     }
 
     fn restart_parsec_vda_device() -> Result<()> {
@@ -1181,6 +1278,59 @@ mod imp {
         found_primary
     }
 
+    fn is_third_party_virtual_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
+        if is_parsec_target(path.targetInfo.adapterId, path.targetInfo.id) {
+            return false;
+        }
+        let Some(gdi) = path_source_gdi_name(path) else {
+            return false;
+        };
+        let mut buf = [0u16; 32];
+        for (dst, ch) in buf.iter_mut().zip(gdi.encode_utf16()) {
+            *dst = ch;
+        }
+        is_third_party_virtual_display_device_name(&buf)
+    }
+
+    /// 判断当前桌面是否处于「无任何真实物理显示器，仅由第三方远控虚拟屏（如 UU 远程 GameViewer / ToDesk / Oray / MuMu）占据 `(0, 0)` 主屏」状态：
+    /// 此时第三方后台服务常会每数秒强行重置该虚拟屏分辨率并引发 `0x887A0026` 中断，应自动切换至本程序可控的 Parsec 虚拟屏！
+    pub fn is_primary_display_third_party_virtual_only() -> bool {
+        let Ok((paths, modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
+            return false;
+        };
+        let mut primary_has_third_party = false;
+        for p in &paths {
+            let is_parsec = is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id);
+            let is_sim = is_simulated_headless_path(p);
+            let is_third_party = !is_parsec && !is_sim && is_third_party_virtual_path(p);
+            // 只要存在任一真实物理显示器，绝不自动抢占用户物理屏幕拓扑
+            if !is_parsec && !is_sim && !is_third_party {
+                return false;
+            }
+            let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx as usize };
+            let is_primary = modes.get(idx).is_some_and(|m| {
+                m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && {
+                    let pos = unsafe { m.Anonymous.sourceMode.position };
+                    pos.x == 0 && pos.y == 0
+                }
+            });
+            if is_primary {
+                if is_parsec {
+                    return false;
+                }
+                if is_third_party {
+                    primary_has_third_party = true;
+                }
+            }
+        }
+        primary_has_third_party
+    }
+
+    /// 判断当前主屏是否需要被自动无头虚拟屏兜底接管（Windows 13 FPS 模拟屏，或无物理屏时被第三方远控虚拟屏独占）
+    pub fn should_auto_replace_primary_with_parsec_vdd() -> bool {
+        is_primary_display_simulated_headless() || is_primary_display_third_party_virtual_only()
+    }
+
     fn has_active_parsec_primary_path() -> bool {
         let Ok((paths, modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
             return false;
@@ -1341,10 +1491,11 @@ mod imp {
         }
     }
 
-    /// 无头兜底专用：挂载一块 Parsec 虚拟显示器并确保其接管 `(0, 0)` 主屏（彻底替代 Windows 13 FPS 模拟屏或无输出黑屏）。
+    /// 无头兜底专用：挂载一块 Parsec 虚拟显示器并确保其接管 `(0, 0)` 主屏（彻底替代 Windows 13 FPS 模拟屏、第三方冲突虚拟屏或无输出黑屏）。
     pub fn plug_in_and_activate_primary() -> Result<VirtualDisplayGuard> {
         let can_restart = list_available_parsec_targets().is_empty();
         let _ = configure_parsec_vdd_driver(None, can_restart);
+        let replacing_third_party = is_primary_display_third_party_virtual_only();
 
         let before_targets = list_available_parsec_targets();
         let guard = VirtualDisplayGuard::plug_in()?;
@@ -1352,7 +1503,7 @@ mod imp {
         let deadline = Instant::now() + Duration::from_millis(2800);
         let mut chosen_target: Option<TargetKey> = None;
         while Instant::now() < deadline {
-            if has_active_parsec_primary_path() && !is_primary_display_simulated_headless() {
+            if has_active_parsec_primary_path() && !should_auto_replace_primary_with_parsec_vdd() {
                 std::thread::sleep(Duration::from_millis(120));
                 return Ok(guard);
             }
@@ -1367,15 +1518,19 @@ mod imp {
             chosen_target = list_available_parsec_targets().into_iter().next();
         }
 
-        // 先给 Windows 400ms 窗口观察是否会自动撤掉模拟屏并将 Parsec 虚拟屏升为主屏；
-        // 若系统仍停留在模拟屏或未激活 Parsec 路径，则显式通过 CCD 将其设为独占主屏！
-        let auto_promote_deadline = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < auto_promote_deadline {
-            if has_active_parsec_primary_path() && !is_primary_display_simulated_headless() {
-                std::thread::sleep(Duration::from_millis(100));
-                return Ok(guard);
+        // 若替换的是 Windows 模拟屏，先给系统 400ms 窗口观察是否会自动撤掉模拟屏并提升 Parsec 为主屏；
+        // 若替换的是第三方虚拟屏（如 GameViewer/ToDesk），Windows 不会自动停用它，直接执行 CCD 独占切换！
+        if !replacing_third_party {
+            let auto_promote_deadline = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < auto_promote_deadline {
+                if has_active_parsec_primary_path()
+                    && !should_auto_replace_primary_with_parsec_vdd()
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                    return Ok(guard);
+                }
+                std::thread::sleep(Duration::from_millis(80));
             }
-            std::thread::sleep(Duration::from_millis(80));
         }
 
         if let Some(target) = chosen_target {
@@ -1386,7 +1541,7 @@ mod imp {
                     let settle_deadline = Instant::now() + Duration::from_millis(2000);
                     while Instant::now() < settle_deadline {
                         if has_active_parsec_primary_path()
-                            && !is_primary_display_simulated_headless()
+                            && !should_auto_replace_primary_with_parsec_vdd()
                         {
                             break;
                         }
@@ -1528,7 +1683,7 @@ mod imp {
             if auto_fallback_active
                 && non_parsec_active == 0
                 && self.guards.is_empty()
-                && !is_primary_display_simulated_headless()
+                && !should_auto_replace_primary_with_parsec_vdd()
             {
                 let cfg_diag = inspect_parsec_vdd_config(preferred_size);
                 self.last_notice = Some(if !cfg_diag.is_fully_configured() {
@@ -1836,11 +1991,27 @@ mod imp {
         false
     }
 
+    pub fn third_party_virtual_display_name(_device_name: &[u16; 32]) -> Option<String> {
+        None
+    }
+
+    pub fn is_third_party_virtual_display_device_name(_device_name: &[u16; 32]) -> bool {
+        false
+    }
+
     pub fn is_simulated_display_device_name(_device_name: &[u16; 32]) -> bool {
         false
     }
 
     pub fn is_primary_display_simulated_headless() -> bool {
+        false
+    }
+
+    pub fn is_primary_display_third_party_virtual_only() -> bool {
+        false
+    }
+
+    pub fn should_auto_replace_primary_with_parsec_vdd() -> bool {
         false
     }
 
@@ -1947,9 +2118,11 @@ pub use imp::{
     configure_parsec_vdd_driver, configure_parsec_vdd_driver_force,
     detect_preferred_hardware_gpu_info, detect_preferred_hardware_gpu_vendor_id,
     inspect_parsec_vdd_config, is_primary_display_simulated_headless,
-    is_simulated_display_device_name, is_virtual_display_device_name,
-    plug_in_and_activate_primary, query_driver_status, VirtualDisplayGuard,
-    VirtualDisplaySessionController,
+    is_primary_display_third_party_virtual_only, is_simulated_display_device_name,
+    is_third_party_virtual_display_device_name, is_virtual_display_device_name,
+    plug_in_and_activate_primary, query_driver_status,
+    should_auto_replace_primary_with_parsec_vdd, third_party_virtual_display_name,
+    VirtualDisplayGuard, VirtualDisplaySessionController,
 };
 
 #[cfg(test)]
@@ -2086,6 +2259,48 @@ mod tests {
             "",
             r"\\?\DISPLAY#PSCDD00#..."
         ));
+    }
+
+    #[test]
+    fn third_party_virtual_display_descriptor_excludes_parsec_and_physical_displays() {
+        // 第三方远控虚拟屏（可能每 5 秒强行锁回分辨率并触发 0x887A0026）
+        assert!(is_third_party_virtual_display_descriptor(
+            "GameViewer Virtual Display Adapter"
+        ));
+        assert!(is_third_party_virtual_display_descriptor(
+            r"Root\GameViewerIddDriver"
+        ));
+        assert!(is_third_party_virtual_display_descriptor(
+            "Todesk Virtual Display Adapter"
+        ));
+        assert!(is_third_party_virtual_display_descriptor(r"Root\tdIdd"));
+        assert!(is_third_party_virtual_display_descriptor(
+            "OrayIddDriver Device"
+        ));
+        assert!(is_third_party_virtual_display_descriptor(
+            "MuMu Virtual Display Adapter"
+        ));
+        assert!(is_third_party_virtual_display_descriptor(
+            r"Root\MuMuIddDriver"
+        ));
+
+        // Parsec 自家虚拟屏绝不误判为第三方冲突虚拟屏
+        assert!(!is_third_party_virtual_display_descriptor(
+            "Parsec Virtual Display Adapter"
+        ));
+        assert!(!is_third_party_virtual_display_descriptor(
+            r"ROOT\PARSEC\VDA"
+        ));
+        assert!(!is_third_party_virtual_display_descriptor(
+            r"MONITOR\PSCDD00"
+        ));
+
+        // 真实物理显卡与物理显示器绝不误判
+        assert!(!is_third_party_virtual_display_descriptor(
+            "NVIDIA GeForce RTX 4070 SUPER"
+        ));
+        assert!(!is_third_party_virtual_display_descriptor("DELL S2719DGF"));
+        assert!(!is_third_party_virtual_display_descriptor(""));
     }
 
     #[test]

@@ -361,6 +361,7 @@ struct DxgiCore {
     adapter_name: String,
     is_software_adapter: bool,
     is_simulated_headless: bool,
+    third_party_virtual_name: Option<String>,
     context: ID3D11DeviceContext,
     staging: ID3D11Texture2D,
     staging_format: DXGI_FORMAT,
@@ -655,9 +656,9 @@ pub fn has_attached_primary_output() -> bool {
         .unwrap_or(false)
 }
 
-/// 检查当前是否存在真实的活动主显示器输出（排除无物理屏时 Windows 伪造的 `FORCED_AVAILABILITY` 13 FPS 模拟屏）
+/// 检查当前是否存在真实的活动主显示器输出（排除无物理屏时 Windows 伪造的 13 FPS 模拟屏，以及独占主屏的第三方冲突虚拟屏）
 pub fn has_real_attached_primary_output() -> bool {
-    has_attached_primary_output() && !win_vdd::is_primary_display_simulated_headless()
+    has_attached_primary_output() && !win_vdd::should_auto_replace_primary_with_parsec_vdd()
 }
 
 pub fn additional_displays() -> Result<Vec<([u16; 32], u32, u32)>> {
@@ -705,11 +706,19 @@ impl DxgiCore {
                 })
                 .unwrap_or_else(|| ("Unknown".to_string(), false));
             let is_virtual_output = win_vdd::is_virtual_display_device_name(&desc.DeviceName);
+            let third_party_virtual_name =
+                win_vdd::third_party_virtual_display_name(&desc.DeviceName);
             let is_simulated_headless =
                 !is_virtual_output && win_vdd::is_simulated_display_device_name(&desc.DeviceName);
             if is_simulated_headless {
                 tracing::warn!(
                     "DXGI 采集输出正运行在 Windows 无头模拟屏 [{}] (约 13 FPS 且无 2K/4K)；启用 Parsec 虚拟屏后将自动切回 60fps 硬件渲染",
+                    adapter_name
+                );
+            } else if let Some(ref third_name) = third_party_virtual_name {
+                tracing::warn!(
+                    "DXGI 采集输出正绑定在第三方虚拟屏 [{}] (render={})，第三方后台可能强行重置分辨率或每 5 秒触发 0x887A0026 中断",
+                    third_name,
                     adapter_name
                 );
             } else if is_software_adapter {
@@ -834,6 +843,7 @@ impl DxgiCore {
                 adapter_name,
                 is_software_adapter,
                 is_simulated_headless,
+                third_party_virtual_name,
                 context: context.context("D3D11 context missing")?,
                 staging,
                 staging_format: initial_format,
@@ -1182,21 +1192,29 @@ impl DxgiCapturer {
         let mut initial_dxgi_err: Option<String> = None;
 
         if !on_secure {
-            // 物理显示器全断开/关机时，Windows 往往伪造一个 FORCED_AVAILABILITY 模拟屏 (1024×768 / ~13 FPS / 无 2K/4K)；
-            // 若已开启无头虚拟屏自动兜底且 Parsec VDD 就绪，立即切入真正的 60fps 硬件虚拟屏，绝不落入 13 FPS 模拟屏陷阱！
+            // 物理显示器全断开/关机时：
+            // 1) Windows 往往伪造 FORCED_AVAILABILITY 模拟屏 (1024×768 / ~13 FPS / 无 2K/4K)；
+            // 2) 或者第三方远控（如 UU 远程 GameViewer / ToDesk / Oray）残留其虚拟屏并每 5 秒强行锁回分辨率 + 触发 0x887A0026；
+            // 若已开启无头虚拟屏自动兜底且 Parsec VDD 就绪，立即切入本程序可控的 60fps 硬件虚拟屏！
             if auto_virtual_display
                 && win_vdd::query_driver_status().is_ready()
-                && win_vdd::is_primary_display_simulated_headless()
+                && win_vdd::should_auto_replace_primary_with_parsec_vdd()
             {
-                tracing::info!(
-                    "检测到远端仅存在 Windows 无头模拟屏（约 13 FPS 且无 2K/4K），正在自动挂载并切换至 Parsec 60fps 虚拟显示器..."
-                );
+                let reason = if win_vdd::is_primary_display_third_party_virtual_only() {
+                    "检测到远端无真实物理屏且主屏正被第三方虚拟屏占据（可能导致分辨率被强行锁回及 5 秒中断）"
+                } else {
+                    "检测到远端仅存在 Windows 无头模拟屏（约 13 FPS 且无 2K/4K）"
+                };
+                tracing::info!("{reason}，正在自动挂载并切换至 Parsec 60fps 虚拟显示器...");
                 match win_vdd::plug_in_and_activate_primary() {
                     Ok(guard) => {
                         vdd_guard = Some(guard);
                         for _ in 0..25 {
                             match DxgiCore::new(None) {
-                                Ok(core) if !core.is_simulated_headless => {
+                                Ok(core)
+                                    if !core.is_simulated_headless
+                                        && core.third_party_virtual_name.is_none() =>
+                                {
                                     tracing::info!(
                                         "Parsec 虚拟显示器已接管主屏 ({}×{})，已切入 60fps DXGI 采集",
                                         core.width,
@@ -1220,7 +1238,7 @@ impl DxgiCapturer {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!("替换 Windows 模拟屏挂载 Parsec 虚拟显示器失败: {e:#}");
+                        tracing::warn!("替换模拟屏/第三方虚拟屏挂载 Parsec 虚拟显示器失败: {e:#}");
                     }
                 }
             }
@@ -1243,7 +1261,7 @@ impl DxgiCapturer {
                 for _ in 0..3 {
                     std::thread::sleep(Duration::from_millis(100));
                     if let Ok(core) = DxgiCore::new(None) {
-                        if !core.is_simulated_headless {
+                        if !core.is_simulated_headless && core.third_party_virtual_name.is_none() {
                             return Ok(Self::from_dxgi_core(
                                 core,
                                 None,
@@ -1472,15 +1490,16 @@ impl DxgiCapturer {
             self.vdd_guard = None;
         }
 
-        // 若主屏掉回 Windows 无头模拟屏（如物理屏断电或 ParsecVDA 重载刚完成），先无缝挂载 Parsec 虚拟屏再绑定 DXGI！
+        // 若主屏掉回 Windows 无头模拟屏，或在无物理屏时（例如锁屏解锁后）仅剩第三方冲突虚拟屏，
+        // 先无缝挂载并切换至本程序可控的 Parsec 60fps 虚拟屏再绑定 DXGI！
         if self.output_name.is_none()
             && self.auto_virtual_display
             && self.vdd_guard.is_none()
             && win_vdd::query_driver_status().is_ready()
-            && win_vdd::is_primary_display_simulated_headless()
+            && win_vdd::should_auto_replace_primary_with_parsec_vdd()
         {
             tracing::info!(
-                "会话恢复期间检测到仅剩 Windows 无头模拟屏（约 13 FPS），正在无缝切回 Parsec 60fps 虚拟显示器..."
+                "会话恢复期间检测到主屏为 Windows 模拟屏或无物理屏第三方虚拟屏，正在无缝切换至 Parsec 60fps 虚拟显示器..."
             );
             match win_vdd::plug_in_and_activate_primary() {
                 Ok(guard) => {
@@ -1488,7 +1507,7 @@ impl DxgiCapturer {
                     self.dxgi_retry_backoff_ms = 250;
                 }
                 Err(vdd_err) => {
-                    tracing::warn!("恢复期间替换 Windows 模拟屏失败: {vdd_err:#}");
+                    tracing::warn!("恢复期间切换 Parsec 虚拟显示器失败: {vdd_err:#}");
                 }
             }
         }
@@ -1625,11 +1644,15 @@ impl DxgiCapturer {
         } else if self.output_name.is_none()
             && self.auto_virtual_display
             && self.vdd_guard.is_none()
-            && self.dxgi.as_ref().is_some_and(|c| c.is_simulated_headless)
+            && self
+                .dxgi
+                .as_ref()
+                .is_some_and(|c| c.is_simulated_headless || c.third_party_virtual_name.is_some())
             && self.last_dxgi_retry.elapsed() >= Duration::from_secs(2)
             && win_vdd::query_driver_status().is_ready()
+            && win_vdd::should_auto_replace_primary_with_parsec_vdd()
         {
-            // 若会话中途新装/重载好了 Parsec VDD 驱动，自动从 13 FPS Windows 模拟屏无缝升级至 60fps 虚拟屏
+            // 若会话中途新装/重载好了 Parsec VDD 驱动，自动从模拟屏/冲突第三方虚拟屏无缝升级至 60fps Parsec 虚拟屏
             if self.try_recover_dxgi() {
                 return Ok(None);
             }
@@ -1821,6 +1844,11 @@ impl ScreenCapturer for DxgiCapturer {
                     "⚠ 当前远端未接物理显示器，正运行在 Windows 模拟屏（约 13 FPS 且最高 1080p），请安装虚拟显示器驱动或开启「仅用虚拟屏」以解锁 2K/4K 与 60 FPS"
                         .to_string(),
                 );
+            }
+            if let Some(ref third_name) = core.third_party_virtual_name {
+                return Some(format!(
+                    "⚠ 当前主屏由第三方虚拟屏 [{third_name}] 接管，第三方后台可能强行锁回分辨率并每 5 秒触发画面中断；请点击「仅用虚拟屏」或安装/启用本程序虚拟屏驱动"
+                ));
             }
             if core.is_software_adapter {
                 return Some(format!(
