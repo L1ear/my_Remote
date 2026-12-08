@@ -3,7 +3,6 @@
 use anyhow::Result;
 use my_remote_proto::{ColorMode, LinkMode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub const NEED_PASSWORD_MARKER: &str = "NEED_PASSWORD";
@@ -463,14 +462,7 @@ pub fn derive_mesh_auth_token(
     network_secret: &str,
     access_password: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"my-remote-mesh-auth-v1:");
-    hasher.update(network_name.trim().as_bytes());
-    hasher.update(b":");
-    hasher.update(network_secret.trim().as_bytes());
-    hasher.update(b":");
-    hasher.update(access_password.trim().as_bytes());
-    format!("{:x}", hasher.finalize())
+    my_remote_net::mesh::derive_mesh_auth_token(network_name, network_secret, access_password)
 }
 
 pub fn local_hostname() -> String {

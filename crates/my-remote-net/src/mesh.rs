@@ -7,10 +7,30 @@
 use crate::bootstrap_pool::BootstrapNodeStatus;
 use my_remote_proto::LinkMode;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// 派生同私人网络鉴权令牌（共用网络名 + 密钥，叠加可选 6~8 位固定访问密码）
+/// 桌面端与手机端共用同一派生公式，保证跨端免密/短密码鉴权完全一致。
+pub fn derive_mesh_auth_token(
+    network_name: &str,
+    network_secret: &str,
+    access_password: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"my-remote-mesh-auth-v1:");
+    hasher.update(network_name.trim().as_bytes());
+    hasher.update(b":");
+    hasher.update(network_secret.trim().as_bytes());
+    hasher.update(b":");
+    hasher.update(access_password.trim().as_bytes());
+    format!("{:x}", hasher.finalize())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshLaunchOptions {
     pub instance_name: String,
+    #[serde(default)]
+    pub hostname: Option<String>,
     pub network_name: String,
     pub network_secret: String,
     pub ipv4_opt: Option<String>,
@@ -19,7 +39,7 @@ pub struct MeshLaunchOptions {
     pub lazy_p2p: bool,
     pub private_mode: bool,
     pub bind_physical_device: bool,
-    /// 为未来无 TUN 直连 / 避免与 VPN 冲突预留
+    /// 无 TUN 用户态模式（移动端默认开启，避免抢占系统 VPN，通过动态本地 UDP 端口转发直连同网设备）
     pub no_tun: bool,
 }
 
@@ -27,6 +47,7 @@ impl Default for MeshLaunchOptions {
     fn default() -> Self {
         Self {
             instance_name: "my_remote".to_string(),
+            hostname: None,
             network_name: "my_remote_lan".to_string(),
             network_secret: "CHANGE_ME".to_string(),
             ipv4_opt: None,
@@ -67,6 +88,10 @@ pub struct MeshRuntimeSnapshot {
     pub peers: Vec<MeshPeerSnapshot>,
 }
 
+fn escape_toml_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// 生成经过加固（DoH 真实 IP、warn 日志防写爆硬盘、强制物理网卡）的 EasyTier TOML 配置
 pub fn render_hardened_easytier_toml(
     opts: &MeshLaunchOptions,
@@ -77,27 +102,61 @@ pub fn render_hardened_easytier_toml(
         if let Some(resolved) = &node.resolved_uri {
             peers_block.push_str(&format!(
                 "[[peer]]\nuri = \"{}\" # source: {} ({:.1} ms)\n\n",
-                resolved,
+                escape_toml_str(resolved),
                 node.original_uri,
                 node.rtt_ms.unwrap_or(0.0)
             ));
         }
     }
+    render_toml_with_peers_block(opts, &peers_block)
+}
 
+/// 直接以引导节点 URI 列表生成 EasyTier TOML（供移动端等无物理网卡探测或离线兜底场景使用）
+pub fn render_easytier_toml_for_uris(opts: &MeshLaunchOptions, peer_uris: &[String]) -> String {
+    let mut peers_block = String::new();
+    for uri in peer_uris {
+        let trimmed = uri.trim();
+        if !trimmed.is_empty() {
+            peers_block.push_str(&format!(
+                "[[peer]]\nuri = \"{}\"\n\n",
+                escape_toml_str(trimmed)
+            ));
+        }
+    }
+    render_toml_with_peers_block(opts, &peers_block)
+}
+
+fn render_toml_with_peers_block(opts: &MeshLaunchOptions, peers_block: &str) -> String {
     let ipv4_line = match &opts.ipv4_opt {
-        Some(ip) => format!("ipv4 = \"{}\"\ndhcp = false", ip),
-        None => "dhcp = true".to_string(),
+        Some(ip) if !ip.trim().is_empty() => {
+            format!("ipv4 = \"{}\"\ndhcp = false", escape_toml_str(ip.trim()))
+        }
+        _ => "dhcp = true".to_string(),
+    };
+    let hostname_line = match &opts.hostname {
+        Some(h) if !h.trim().is_empty() => {
+            format!("hostname = \"{}\"\n", escape_toml_str(h.trim()))
+        }
+        _ => String::new(),
+    };
+    let listeners_block = if opts.no_tun {
+        r#"listeners = [
+    "udp://0.0.0.0:0",
+    "tcp://0.0.0.0:0",
+]"#
+    } else {
+        r#"listeners = [
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
+    "wg://0.0.0.0:11011",
+]"#
     };
 
     format!(
         r#"# Auto-generated hardened EasyTier config by my-remote-net
 instance_name = "{instance_name}"
-{ipv4_line}
-listeners = [
-    "tcp://0.0.0.0:11010",
-    "udp://0.0.0.0:11010",
-    "wg://0.0.0.0:11011",
-]
+{hostname_line}{ipv4_line}
+{listeners_block}
 stun_servers = [
     "stun.miwifi.com:3478",
     "stun.chat.bilibili.com:3478",
@@ -123,10 +182,12 @@ multi_thread = true
 disable_sym_hole_punching = false
 mtu = 1380
 "#,
-        instance_name = opts.instance_name,
+        instance_name = escape_toml_str(&opts.instance_name),
+        hostname_line = hostname_line,
         ipv4_line = ipv4_line,
-        network_name = opts.network_name,
-        network_secret = opts.network_secret,
+        listeners_block = listeners_block,
+        network_name = escape_toml_str(&opts.network_name),
+        network_secret = escape_toml_str(&opts.network_secret),
         peers_block = peers_block,
         bind_device = opts.bind_physical_device,
         p2p_only = opts.p2p_only,
@@ -140,10 +201,15 @@ mtu = 1380
 #[cfg(feature = "embedded-easytier")]
 pub mod embedded {
     use super::*;
-    use anyhow::{Context, Result};
+    use anyhow::{anyhow, Context, Result};
     use easytier::common::config::{ConfigFileControl, TomlConfigLoader};
     use easytier::launcher::NetworkInstance;
-    use std::net::Ipv4Addr;
+    use easytier::proto::api::config::{
+        ConfigPatchAction, InstanceConfigPatch, PatchConfigRequest, PortForwardPatch,
+    };
+    use easytier::proto::common::{PortForwardConfigPb, SocketType};
+    use easytier::proto::rpc_types::controller::BaseController;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
     /// 进程内嵌 EasyTier 实例句柄（直接链接本地打过补丁的 vendor/easytier）
     pub struct EmbeddedEasyTierMesh {
@@ -161,6 +227,75 @@ pub mod embedded {
 
         pub fn is_running(&self) -> bool {
             self.instance.is_easytier_running()
+        }
+
+        /// 在无 TUN（`no_tun`）模式下，动态分配一条本机回环 UDP 端口转发（`127.0.0.1:<port>` -> `dst_addr`），
+        /// 使 QUIC 客户端无需系统 VPN/TUN 即可直达私人网络内任意 PC 的虚拟 IP:端口。
+        pub async fn add_udp_port_forward(&self, dst_addr: SocketAddr) -> Result<SocketAddr> {
+            let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .context("分配本机回环 UDP 转发端口失败")?;
+            let bind_addr = SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                probe.local_addr()?.port(),
+            ));
+            drop(probe);
+
+            let api = self
+                .instance
+                .get_api_service()
+                .ok_or_else(|| anyhow!("EasyTier 运行时服务尚未就绪，请稍后重试"))?;
+            let req = PatchConfigRequest {
+                instance: None,
+                patch: Some(InstanceConfigPatch {
+                    port_forwards: vec![PortForwardPatch {
+                        action: ConfigPatchAction::Add as i32,
+                        cfg: Some(PortForwardConfigPb {
+                            bind_addr: Some(bind_addr.into()),
+                            dst_addr: Some(dst_addr.into()),
+                            socket_type: SocketType::Udp as i32,
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+            };
+            api.get_config_service()
+                .patch_config(BaseController::default(), req)
+                .await
+                .map_err(|e| anyhow!("动态添加 EasyTier UDP 端口转发失败: {e:?}"))?;
+            // 等待 smoltcp 用户态协议栈在首条转发生效时完成初始化
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            Ok(bind_addr)
+        }
+
+        /// 移除已建立的本机回环 UDP 端口转发，释放本地监听端口
+        pub async fn remove_udp_port_forward(
+            &self,
+            bind_addr: SocketAddr,
+            dst_addr: SocketAddr,
+        ) -> Result<()> {
+            let Some(api) = self.instance.get_api_service() else {
+                return Ok(());
+            };
+            let req = PatchConfigRequest {
+                instance: None,
+                patch: Some(InstanceConfigPatch {
+                    port_forwards: vec![PortForwardPatch {
+                        action: ConfigPatchAction::Remove as i32,
+                        cfg: Some(PortForwardConfigPb {
+                            bind_addr: Some(bind_addr.into()),
+                            dst_addr: Some(dst_addr.into()),
+                            socket_type: SocketType::Udp as i32,
+                        }),
+                    }],
+                    ..Default::default()
+                }),
+            };
+            api.get_config_service()
+                .patch_config(BaseController::default(), req)
+                .await
+                .map_err(|e| anyhow!("移除 EasyTier UDP 端口转发失败: {e:?}"))?;
+            Ok(())
         }
 
         /// 拉取实时 Peer / NAT / RTT / P2P直连状态快照
@@ -258,6 +393,7 @@ pub mod embedded {
         fn hardened_toml_parses_cleanly_in_easytier_v2_6() {
             let opts = MeshLaunchOptions {
                 instance_name: "my_remote_test".to_string(),
+                hostname: Some("Lucidesk-Android".to_string()),
                 network_name: "my_lan".to_string(),
                 network_secret: "test_secret".to_string(),
                 ipv4_opt: Some("10.126.126.2/24".to_string()),
@@ -296,6 +432,77 @@ pub mod embedded {
                     "stun.hitv.com:3478".to_string(),
                 ]
             );
+
+            // Verify mobile no_tun config parses cleanly with ephemeral listeners
+            let mobile_opts = MeshLaunchOptions {
+                instance_name: "lucidesk_android".to_string(),
+                hostname: Some("Android-Phone".to_string()),
+                network_name: "my_lan".to_string(),
+                network_secret: "test_secret".to_string(),
+                ipv4_opt: None,
+                p2p_only: false,
+                lazy_p2p: true,
+                private_mode: true,
+                bind_physical_device: false,
+                no_tun: true,
+            };
+            let mobile_toml = render_easytier_toml_for_uris(
+                &mobile_opts,
+                &["tcp://150.158.142.253:11010".to_string()],
+            );
+            let mobile_cfg = TomlConfigLoader::new_from_str(&mobile_toml).unwrap();
+            assert!(mobile_cfg.get_flags().no_tun);
+            assert!(!mobile_cfg.get_flags().bind_device);
+            assert_eq!(mobile_cfg.get_hostname(), "Android-Phone");
+        }
+
+        #[tokio::test]
+        async fn notun_mesh_supports_dynamic_udp_port_forward_add_and_remove() {
+            let opts = MeshLaunchOptions {
+                instance_name: "lucidesk_notun_ut".to_string(),
+                hostname: Some("UT-Android".to_string()),
+                network_name: "ut_notun_net".to_string(),
+                network_secret: "ut_notun_secret".to_string(),
+                ipv4_opt: Some("10.127.127.9/24".to_string()),
+                p2p_only: false,
+                lazy_p2p: true,
+                private_mode: true,
+                bind_physical_device: false,
+                no_tun: true,
+            };
+            let toml = render_easytier_toml_for_uris(&opts, &[]);
+            let mesh = EmbeddedEasyTierMesh::start_from_toml(&toml)
+                .expect("start no_tun embedded easytier");
+            // Wait up to 3s for runtime RPC service to come up
+            let mut ready = false;
+            for _ in 0..30 {
+                if mesh.snapshot().await.is_ok() {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(ready, "no_tun EasyTier instance did not become ready");
+
+            let dst: SocketAddr = "10.127.127.2:21180".parse().unwrap();
+            let fwd1 = mesh
+                .add_udp_port_forward(dst)
+                .await
+                .expect("add first udp port forward");
+            assert!(fwd1.ip().is_loopback() && fwd1.port() > 0);
+            mesh.remove_udp_port_forward(fwd1, dst)
+                .await
+                .expect("remove first udp port forward");
+
+            // Second cycle verifies Patch 11 (prev_ipv4 reset when cancel_tokens empties)
+            let fwd2 = mesh
+                .add_udp_port_forward(dst)
+                .await
+                .expect("add second udp port forward");
+            assert!(fwd2.ip().is_loopback() && fwd2.port() > 0);
+            mesh.remove_udp_port_forward(fwd2, dst)
+                .await
+                .expect("remove second udp port forward");
         }
 
         #[tokio::test]

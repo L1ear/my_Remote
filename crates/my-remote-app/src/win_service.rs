@@ -676,6 +676,7 @@ mod unix_imp {
                     };
                     let opts = MeshLaunchOptions {
                         instance_name: "my_remote_svc".to_string(),
+                        hostname: None,
                         network_name: cfg.network_name.trim().to_string(),
                         network_secret: cfg.network_secret.trim().to_string(),
                         ipv4_opt,
@@ -1715,6 +1716,7 @@ mod imp {
                     };
                     let opts = MeshLaunchOptions {
                         instance_name: "my_remote_svc".to_string(),
+                        hostname: None,
                         network_name: cfg.network_name.trim().to_string(),
                         network_secret: cfg.network_secret.trim().to_string(),
                         ipv4_opt,

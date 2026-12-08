@@ -7,13 +7,21 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+embedded-easytier = ["my-remote-net/embedded-easytier"]
+
 [target.'cfg(target_os = "android")'.dependencies]
 anyhow.workspace = true
 jni = "0.21"
 my-remote-media = { path = "../my-remote-media" }
 my-remote-net = { path = "../my-remote-net" }
 my-remote-proto = { path = "../my-remote-proto" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
@@ -21,4 +29,8 @@ jni = "0.21"
 my-remote-media = { path = "../my-remote-media" }
 my-remote-net = { path = "../my-remote-net" }
 my-remote-proto = { path = "../my-remote-proto" }
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

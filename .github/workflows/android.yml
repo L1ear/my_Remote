@@ -11,6 +11,7 @@ on:
       - "crates/my-remote-media/**"
       - "crates/my-remote-net/**"
       - "crates/my-remote-proto/**"
+      - "vendor/easytier/**"
       - "Cargo.*"
       - ".github/workflows/android.yml"
       - ".github/workflows/release.yml"
@@ -40,6 +41,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
+      - name: Install protoc for embedded EasyTier
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
       - uses: gradle/actions/setup-gradle@v4
         with:

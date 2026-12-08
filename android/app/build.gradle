@@ -55,7 +55,8 @@ def buildRust = tasks.register("buildRust", Exec) {
     commandLine "cargo", "ndk", "--platform", minAndroidApi.toString(),
         "--target", "arm64-v8a", "--target", "x86_64",
         "--output-dir", rustLibraries.get().asFile.absolutePath,
-        "build", "--release", "--locked", "--package", "my-remote-android"
+        "build", "--release", "--locked", "--package", "my-remote-android",
+        "--features", "embedded-easytier"
 
     doFirst {
         environment "ANDROID_NDK_HOME", android.ndkDirectory.absolutePath
@@ -67,6 +68,9 @@ def buildRust = tasks.register("buildRust", Exec) {
             include "Cargo.toml", "build.rs", "src/**"
         })
     }
+    inputs.files(fileTree(new File(repository, "vendor/easytier/easytier")) {
+        include "Cargo.toml", "build.rs", "src/**"
+    })
     outputs.dir(rustLibraries)
 }
 

@@ -1,36 +1,32 @@
-# Android 主控端
+# Android 完整主控端
 
-Lucidesk Android 可打开电脑主屏并发送鼠标、滚轮、文字和快捷键。连接复用桌面 QUIC 协议及 4:4:4 瓦片串流。APK 面向 Android 8.0 或更新版本，包含 arm64 和 x86_64。
+Lucidesk Android 定位为**与桌面端能力对齐的完整主控端**（仅手机连电脑，不含任何被控端或系统服务功能）。支持私人 P2P 自动发现、无 VPN 用户态直连、扫码同步网络配置、P2P 优先临时协助、多屏/虚拟屏、远端隐私屏保与锁屏、硬件 H.264 + 4:4:4 混合串流、实时网络遥测与 OSD、双向文件传输与剪贴板同步，以及应用内检查更新。APK 面向 Android 8.0（API 26）或更新版本，包含 `arm64-v8a` 与 `x86_64`。
 
-## 下载
+## 核心能力
 
-在电脑的「设备 → 手机远控」展开「下载 Android App」，扫码打开 GitHub 发布页，从 **Assets** 下载 `my-remote-android.apk`。安装后可在 Android 首页点击「检查更新」，发现新版时可下载官方 APK，再用系统安装器确认升级。
+### 1. 私人 P2P 网络（免抢占系统 VPN）
+- 内嵌 `vendor/easytier` 并运行在 **`no_tun` 用户态模式**，不申请 Android `VpnService`，不干扰手机原有代理/VPN 应用。
+- 发起远控或文件传输时，自动通过 EasyTier `ConfigRpc` 动态创建本地回环 UDP 端口转发（`127.0.0.1:<ephemeral> -> <pc_virtual_ip>:21180`），配合自定义 TLS SNI 校验（真实虚拟 IP SAN + 私人网络根 CA / TOFU 指纹固定），断开后自动清理转发规则。
+- 在「设置 → 扫码同步电脑网络配置」或首页扫码按钮扫描电脑端生成的 `lucidesk://mesh?...` 二维码，即可一键同步网络名、密钥、引导节点与协助服务器并自动发现同网电脑。
 
-## 连接电脑
+### 2. 扫码与临时协助（P2P 优先、中继兜底）
+- 兼容 `lucidesk://connect?mode=lan&...`（局域网配对）、`lucidesk://connect?mode=assist&...`（8 位临时协助）及 `lucidesk://mesh?...`（私人网络同步）。
+- 8 位远控码临时协助在电脑确认后优先尝试 UDP P2P 打洞直连，受限网络自动无缝回退到 WebSocket 中继。
 
-### 局域网扫码
+### 3. 完整主控会话功能
+- **多屏与虚拟屏**：顶部状态胶囊支持多显示器一键切换与 `+` 快捷添加虚拟扩展副屏；控制中心「显示」页支持物理主屏 / 独占虚拟屏 / 扩展虚拟副屏、一键安装远端 Parsec VDD 驱动、切换远端分辨率与适配手机比例、断开恢复原分辨率。
+- **控制与远端隐私**：支持键鼠控制 / 只读模式切换、远端物理屏隐私屏保、Ctrl+Alt+Del 安全注意序列、释放卡键、断连自动锁屏与立即锁屏并断开。
+- **画质与解码**：支持极速视频 4:2:0、混合锐化（动态 H.264 + 静止 4:4:4 无损瓦片）、纯无损 4:4:4 三档模式，以及 4–30 Mbps 码率与 15/30/60 FPS 调节。Android 侧采用 `MediaCodec` 硬件 H.264 解码 + Rust JNI `YUV_420_888 → ARGB_8888` 脏矩形合成；若设备硬件解码异常会自动降级至纯 4:4:4 瓦片确保画面可用。
+- **实时网络遥测与 OSD**：1Hz 采集 RTT、抖动、丢包率、FPS 与实时码率，控制中心「网络」页展示延迟曲线，右下角常驻 OSD 支持「单行胶囊 / 双行卡片」切换。
+- **双向文件传输与剪贴板**：支持在竖屏「传输」Tab（不切横屏）或横屏会话侧边抽屉浏览远端磁盘、新建文件夹、多选下载至手机目录，或通过系统文件选择器批量上传手机相册与文档；支持双向文本剪贴板同步。
 
-两台设备接入互通的局域网，电脑端打开「允许被控」。进入「设备 → 手机远控」，点击「生成局域网连接码」，在手机 App 点「扫码连接」并扫描。电脑绑定物理网卡上的临时 UDP 端口，连接码包含地址、TLS 证书指纹和会话凭据。连接码 5 分钟内有效，完成一次配对后失效。电脑可随时点「取消」或「结束共享」。
-
-### 手动配对
-
-桌面和手机两端都展开「手动输入」。在手机选择「局域网配对」，填桌面显示的 IPv4:端口与完整桌面配对码后连接。已有的 `desktop-host` 命令行配对也可继续使用。
-
-### 临时协助
-
-按[临时协助部署说明](TEMPORARY_ASSISTANCE.md)配置 HTTPS 协助服务器。电脑端进入「设备 → 手机远控」并点击「生成临时协助码」，手机扫码提交申请。也可在手机手动填写服务器地址和 8 位远控码。电脑端接受申请后开始共享主屏。服务器中继双方的加密 QUIC 数据包。
-
-## 操作
-
-- 连接后自动横屏并隐藏系统栏。画面按原比例铺满手机屏幕。「工具 → 完整画面」可显示被裁切的边缘。
-- 点按为左键，长按为右键，单指移动可拖动。
-- 双指捏合缩放。初始比例下双指上下滑为滚轮，放大后双指移动可平移画面。
-- 「键盘」发送手机上输入的文字，「快捷键」提供方向键、退格、Ctrl+V 等。Windows 被控端需要包含本次改动才能接收键盘布局无法直接生成的 Unicode 字符。
-- 转入后台时结束当前会话。应用记住上次填写的两类连接地址，配对凭据仅用于本次连接。
+## 方向与视觉规范（融合风格 · Apple Glass × M3）
+- **主界面（竖屏）**：锁定竖屏，底部悬浮 4 Tab 胶囊栏（**设备 / 协助 / 传输 / 设置**），支持浅色 / 深色 / 跟随系统与 6 种强调色即时切换，右上角与设置页均提供应用内 GitHub Release APK 检查更新（长按「软件更新」可配置镜像前缀）。
+- **远控会话（横屏）**：进入远控自动切换 `SCREEN_ORIENTATION_SENSOR_LANDSCAPE` 并沉浸隐藏系统栏（适配挖孔屏），提供顶部多屏状态胶囊、右侧竖向悬浮控制条（3 秒自动淡出）、右侧控制中心 / 快捷键与输入 / 文件抽屉（左侧保留远端画面可见）、底部单行手势提示与右下角网络 OSD；断开后自动恢复竖屏。
 
 ## 构建
 
-准备 JDK 17、Gradle 8.13、Android SDK 36、Build Tools 35.0.0 和 NDK 28.2.13676358。让 Gradle 通过 `ANDROID_HOME` 或 Android Studio 生成的 `android/local.properties` 找到 SDK。随后在仓库根目录执行下面的命令。
+准备 JDK 17、Gradle 8.13、Android SDK 36、Build Tools 35.0.0、NDK 28.2.13676358 以及 `protoc`（用于编译内嵌 EasyTier 的 protobuf 定义）。随后在仓库根目录执行：
 
 ```text
 rustup target add aarch64-linux-android x86_64-linux-android
@@ -38,22 +34,8 @@ cargo install cargo-ndk --locked --version 4.1.2
 gradle --project-dir android :app:assembleDebug
 ```
 
-调试 APK 位于 `android/app/build/outputs/apk/debug/app-debug.apk`。Android 构建会先生成两种 ABI 的 Rust 库，再打包到 APK。
+Gradle 的 `buildRust` 任务会自动以 `--features embedded-easytier --locked` 编译 `arm64-v8a` 与 `x86_64` 的 `libmy_remote_android.so` 并打包进 APK（`android/app/build/outputs/apk/debug/app-debug.apk`）。
 
 ### 发布签名 APK
 
-维护者可在 GitHub 仓库的 Actions secrets 中配置以下两项。后续 Release 会附上签名后的 `my-remote-android.apk`。
-
-- `ANDROID_RELEASE_KEYSTORE_BASE64` 为单行 Base64 编码的 PKCS#12 密钥库，包含一个签名私钥条目。
-- `ANDROID_RELEASE_KEYSTORE_PASSWORD` 为密钥库和私钥条目的共同密码。
-
-后续版本使用同一签名密钥，用户即可覆盖安装。两项都为空时仅发布桌面安装包。
-
-发布流程使用 Release 版本作为 Android 的 `versionName`。`versionCode` 由主版本乘以 1,000,000、次版本乘以 1,000、再加上补丁版本得到。次版本和补丁版本各最多三位，`versionCode` 范围为 1 到 2,100,000,000。
-
-## 真机验收
-
-1. Android 与 Windows 连接同一局域网。分别扫码和手动配对，确认电脑画面、点击、拖动、滚动和文字输入。检查错误码、过期码、取消后重扫和已使用的配对码。
-2. 改用手机蜂窝数据，扫描临时协助码。确认电脑端同意后才出图，拒绝或结束协助时手机返回连接页。
-3. 确认从竖屏连接后自动进入横屏、系统栏隐藏。切换完整画面和铺满，检查触控落点及缩放。按住拖动时切换应用，确认 Windows 释放鼠标。
-4. 在手机检查更新，验证已是最新版、存在新版本和 GitHub 无法访问时的提示。通过旧版正式 APK 验证新版可覆盖安装。
+维护者在 GitHub 仓库的 Actions secrets 中配置 `ANDROID_RELEASE_KEYSTORE_BASE64`（PKCS#12 Base64）与 `ANDROID_RELEASE_KEYSTORE_PASSWORD` 后，发版工作流会自动签名并随 Release 发布 `my-remote-android.apk`。

@@ -1,6 +1,6 @@
 # EasyTier v2.6.4 源码级补丁说明（`vendor/easytier`）
 
-我们在阅读 `vendor/easytier`（tag `v2.6.4`）真实源码并结合本机实测日志后，精准定位并修复了原版在**代理 TUN / 上游透明代理 / 多虚拟网卡 / 企业低端口对称 NAT / `lazy_p2p` 双向唤醒**环境下导致打洞失败的 **10 个根源问题**：
+我们在阅读 `vendor/easytier`（tag `v2.6.4`）真实源码并结合本机实测日志后，精准定位并修复了原版在**代理 TUN / 上游透明代理 / 多虚拟网卡 / 企业低端口对称 NAT / `lazy_p2p` 双向唤醒 / `no_tun` 动态端口转发**环境下导致打洞或转发失败的 **11 个根源问题**：
 
 ## Patch 1：`easytier/src/common/network.rs` — 修复 Windows `InterfaceFilter` 放行虚拟/VPN 网卡与 APIPA
 - **原版问题**：Windows 的 `InterfaceFilter::filter_iface` 仅通过 `mac != 0` 判断物理网卡，导致 **Clash `Meta`、深信服 SSL VPN、Hyper-V、VMware、WSL、Tailscale** 以及 **`169.254.x.x` APIPA 废地址** 全部被当成物理网卡塞进 `interface_ipv4s`，污染打洞候选列表并产生大量 `AddrNotAvailable (10049)` 超时。
@@ -49,6 +49,10 @@
 - **修复内容**：
   - Patch 10a：在 `PeerManager::start_peer_recv` 收到通过 ACL 的远端 `PacketType::Data` 中继包时，同样登记 `recent_have_traffic` 并触发 `p2p_demand_notify`，实现任意方向首包瞬间唤醒对称端打洞；
   - Patch 10b：`render_hardened_easytier_toml` 在常驻组网模式（`lazy_p2p = false`）下自动写入 `need_p2p = true`，任意一端开启常驻即可双向自动打通 P2P。
+
+## Patch 11：`easytier/src/gateway/socks5.rs` — 修复 `no_tun` 动态端口转发二次重建失效
+- **原版问题**：在 `Socks5Server::run_net_update_task` 中，当所有动态 `port_forward` 规则被移除（`cancel_tokens.is_empty()` 且未开启 SOCKS5）时，代码调用 `net.lock().await.take()` 销毁了 `smoltcp` 用户态协议栈，却没有重置局部变量 `prev_ipv4`。后续再通过 `ConfigRpc::patch_config` 动态添加新的端口转发（例如 Android 手机端无 VPN `no_tun` 模式连续发起多次远控会话）时，因 `prev_ipv4 == cur_ipv4` 分支被跳过，`net` 永远为 `None`，导致第二次及之后的转发静默失败。
+- **修复内容**：在 `net.lock().await.take()` 之后同步执行 `prev_ipv4 = None;`，保证每次重建动态 UDP/TCP 端口转发都能完整恢复 `Socks5ServerNet`。
 
 ---
 

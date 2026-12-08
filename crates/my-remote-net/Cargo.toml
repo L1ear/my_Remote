@@ -13,7 +13,7 @@ embedded-easytier = ["dep:easytier"]
 anyhow.workspace = true
 bytes.workspace = true
 futures-util = { version = "0.3", features = ["sink"] }
-easytier = { path = "../../vendor/easytier/easytier", default-features = false, features = ["tun", "quic", "wireguard", "websocket", "zstd"], optional = true }
+easytier = { path = "../../vendor/easytier/easytier", default-features = false, features = ["tun", "quic", "wireguard", "websocket", "zstd", "socks5"], optional = true }
 my-remote-proto = { path = "../my-remote-proto" }
 quinn.workspace = true
 rand.workspace = true

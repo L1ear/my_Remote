@@ -5,11 +5,22 @@ const ALT: i32 = 2;
 const SHIFT: i32 = 4;
 const META: i32 = 8;
 
-pub(crate) fn pointer(x: i32, y: i32, action: i32, wheel: i32) -> Vec<InputEvent> {
+pub(crate) fn pointer(
+    display_id: u32,
+    x: i32,
+    y: i32,
+    action: i32,
+    wheel: i32,
+) -> Vec<InputEvent> {
     use my_remote_proto::MouseButton::{Left, Right};
     use InputEvent::*;
 
-    let mut events = vec![MouseMoveAbs { x, y }];
+    let move_ev = if display_id >= 2 {
+        MouseMoveOnDisplay { display_id, x, y }
+    } else {
+        MouseMoveAbs { x, y }
+    };
+    let mut events = vec![move_ev];
     match action {
         0 => {}
         1 | 2 => {
@@ -68,6 +79,7 @@ pub(crate) fn shortcut(key: &str, modifiers: i32) -> Vec<InputEvent> {
         "tab" => Tab,
         "escape" => Escape,
         "delete" => Delete,
+        "space" => Space,
         "left" => ArrowLeft,
         "right" => ArrowRight,
         "up" => ArrowUp,
@@ -76,6 +88,17 @@ pub(crate) fn shortcut(key: &str, modifiers: i32) -> Vec<InputEvent> {
         "end" => End,
         "pageup" => PageUp,
         "pagedown" => PageDown,
+        f if f.starts_with('f') || f.starts_with('F') => {
+            if let Ok(num) = f[1..].parse::<u8>() {
+                if (1..=12).contains(&num) {
+                    Function(num)
+                } else {
+                    return Vec::new();
+                }
+            } else {
+                return Vec::new();
+            }
+        }
         letter if letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphanumeric() => {
             Char(char::from(letter.as_bytes()[0]).to_ascii_lowercase())
         }
@@ -151,6 +174,14 @@ mod tests {
                 key: AltLeft,
                 pressed: false
             }
+        );
+        assert_eq!(
+            pointer(2, 100, 200, 0, 0),
+            vec![InputEvent::MouseMoveOnDisplay {
+                display_id: 2,
+                x: 100,
+                y: 200
+            }]
         );
     }
 }

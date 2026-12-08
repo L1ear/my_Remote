@@ -613,6 +613,7 @@ impl Socks5Server {
             loop {
                 if cancel_tokens.is_empty() && !socks5_enabled.load(Ordering::Relaxed) {
                     let _ = net.lock().await.take();
+                    prev_ipv4 = None;
                     port_forward_list_change_notifier.notified().await;
                     continue;
                 }

@@ -7,25 +7,42 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Point;
 import android.graphics.RectF;
+import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewConfiguration;
 
+/**
+ * Full-bleed landscape remote desktop surface supporting:
+ * - Hybrid 4:4:4 lossless tiles + MediaCodec H.264 dirty-rect compositing on a unified ARGB buffer
+ * - Multi-monitor pointer routing (`activeDisplayId`)
+ * - Fit / Fill / 1:1 scale modes, pinch-zoom & pan, tap=left-click, long-press=right-click,
+ *   drag=left-drag, 2-finger scroll
+ * - View-only mode & subtle tap ripple feedback
+ */
 final class RemoteView extends View {
     private final Object frameLock = new Object();
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final Paint rippleStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint rippleFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final ScaleGestureDetector pinch;
     private final int touchSlop;
     private final float scrollStep;
+    private final H264Decoder h264Decoder = new H264Decoder();
 
-    // Protected by frameLock because native frame callbacks run off the UI thread.
     private NativeSession session;
     private Bitmap bitmap;
-    private boolean fill = true;
+    private int[] backingArgb;
+    private int activeDisplayId = 1;
+    private int scaleMode = AppPrefs.SCALE_FILL;
+    private boolean viewOnly;
     private float zoom = 1f;
     private float panX;
     private float panY;
+
+    private Runnable onInteraction;
+    private Runnable onH264Fallback;
 
     private Point down;
     private float downX;
@@ -39,9 +56,14 @@ final class RemoteView extends View {
     private float wheelRemainder;
     private long lastMove;
 
+    private float rippleX;
+    private float rippleY;
+    private long rippleStartMs;
+
     private final Runnable rightClick = () -> {
-        if (down != null && !dragging && !multiTouch) {
+        if (down != null && !dragging && !multiTouch && !viewOnly) {
             rightClicked = true;
+            triggerRipple(downX, downY);
             send(down, NativeSession.RIGHT_CLICK, 0);
         }
     };
@@ -52,6 +74,13 @@ final class RemoteView extends View {
         setContentDescription("远端桌面");
         touchSlop = ViewConfiguration.get(context).getScaledTouchSlop();
         scrollStep = 24 * getResources().getDisplayMetrics().density;
+
+        rippleStroke.setStyle(Paint.Style.STROKE);
+        rippleStroke.setStrokeWidth(UiTokens.dpf(context, 2f));
+        rippleStroke.setColor(0xD0FFFFFF);
+        rippleFill.setStyle(Paint.Style.FILL);
+        rippleFill.setColor(0x2EFFFFFF);
+
         pinch = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
@@ -62,15 +91,81 @@ final class RemoteView extends View {
         pinch.setQuickScaleEnabled(false);
     }
 
+    void setOnInteraction(Runnable callback) {
+        this.onInteraction = callback;
+    }
+
+    void setOnH264Fallback(Runnable callback) {
+        this.onH264Fallback = callback;
+    }
+
     void setSession(NativeSession next) {
         cancelGesture();
+        h264Decoder.release();
         synchronized (frameLock) {
             session = next;
             bitmap = null;
-            fill = true;
+            backingArgb = null;
+            activeDisplayId = 1;
             resetViewport();
         }
         invalidate();
+    }
+
+    void setActiveDisplayId(int displayId) {
+        cancelGesture();
+        h264Decoder.release();
+        synchronized (frameLock) {
+            activeDisplayId = Math.max(1, displayId);
+            bitmap = null;
+            backingArgb = null;
+            resetViewport();
+        }
+        invalidate();
+    }
+
+    int getActiveDisplayId() {
+        synchronized (frameLock) {
+            return activeDisplayId;
+        }
+    }
+
+    void setViewOnly(boolean value) {
+        if (value) cancelGesture();
+        viewOnly = value;
+    }
+
+    boolean isViewOnly() {
+        return viewOnly;
+    }
+
+    void setScaleMode(int mode) {
+        synchronized (frameLock) {
+            scaleMode = mode;
+            resetViewport();
+        }
+        invalidate();
+    }
+
+    int getScaleMode() {
+        synchronized (frameLock) {
+            return scaleMode;
+        }
+    }
+
+    int cycleScaleMode() {
+        int next;
+        synchronized (frameLock) {
+            scaleMode = (scaleMode + 1) % 3;
+            next = scaleMode;
+            resetViewport();
+        }
+        invalidate();
+        return next;
+    }
+
+    double lastDecodeMs() {
+        return h264Decoder.lastDecodeMs();
     }
 
     boolean hasFrame() {
@@ -79,21 +174,39 @@ final class RemoteView extends View {
         }
     }
 
-    boolean applyFrame(long id, int width, int height, int[] regions, int[] colors) {
+    private void ensureBuffersLocked(int width, int height) {
+        if (bitmap == null || bitmap.getWidth() != width || bitmap.getHeight() != height) {
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            bitmap.eraseColor(Color.BLACK);
+            backingArgb = new int[width * height];
+            java.util.Arrays.fill(backingArgb, Color.BLACK);
+            resetViewport();
+        }
+    }
+
+    boolean applyFrame(long id, int displayId, int width, int height, int[] regions, int[] colors) {
         boolean first;
         synchronized (frameLock) {
-            if (session == null || session.id != id) return false;
+            if (session == null || session.id != id || displayId != activeDisplayId) return false;
             first = bitmap == null;
-            if (first || bitmap.getWidth() != width || bitmap.getHeight() != height) {
-                bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                bitmap.eraseColor(Color.BLACK);
-                resetViewport();
-            }
+            ensureBuffersLocked(width, height);
             int offset = 0;
             for (int index = 0; index < regions.length; index += 4) {
+                int rx = regions[index];
+                int ry = regions[index + 1];
                 int tileWidth = regions[index + 2];
                 int tileHeight = regions[index + 3];
-                bitmap.setPixels(colors, offset, tileWidth, regions[index], regions[index + 1], tileWidth, tileHeight);
+                bitmap.setPixels(colors, offset, tileWidth, rx, ry, tileWidth, tileHeight);
+                // Keep backingArgb synchronized so subsequent H.264 dirty-rect updates preserve crisp 4:4:4 text.
+                for (int row = 0; row < tileHeight; row++) {
+                    System.arraycopy(
+                        colors,
+                        offset + row * tileWidth,
+                        backingArgb,
+                        (ry + row) * width + rx,
+                        tileWidth
+                    );
+                }
                 offset += tileWidth * tileHeight;
             }
         }
@@ -101,12 +214,79 @@ final class RemoteView extends View {
         return first;
     }
 
+    boolean applyH264Frame(
+        long id,
+        int displayId,
+        int screenW,
+        int screenH,
+        int encW,
+        int encH,
+        byte[] annexB,
+        boolean isKeyframe,
+        int[] dirtyRects
+    ) {
+        boolean first;
+        boolean updated = false;
+        synchronized (frameLock) {
+            if (session == null || session.id != id || displayId != activeDisplayId) return false;
+            first = bitmap == null;
+            ensureBuffersLocked(screenW, screenH);
+            try {
+                updated = h264Decoder.decodeIntoArgb(
+                    encW,
+                    encH,
+                    screenW,
+                    screenH,
+                    annexB,
+                    isKeyframe,
+                    first ? null : dirtyRects,
+                    backingArgb
+                );
+                if (updated) {
+                    bitmap.setPixels(backingArgb, 0, screenW, 0, 0, screenW, screenH);
+                }
+            } catch (IllegalStateException decodeErr) {
+                Runnable fallback = onH264Fallback;
+                if (fallback != null) post(fallback);
+                return false;
+            }
+        }
+        if (updated) {
+            postInvalidateOnAnimation();
+        }
+        return first && updated;
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         synchronized (frameLock) {
-            if (bitmap != null) canvas.drawBitmap(bitmap, null, bounds(), paint);
+            if (bitmap != null) {
+                canvas.drawBitmap(bitmap, null, bounds(), paint);
+            }
         }
+        if (rippleStartMs > 0) {
+            long elapsed = SystemClock.uptimeMillis() - rippleStartMs;
+            if (elapsed < 320) {
+                float t = elapsed / 320f;
+                float r = UiTokens.dpf(getContext(), 10f + 16f * t);
+                int alpha = (int) ((1f - t) * 200);
+                rippleStroke.setAlpha(alpha);
+                rippleFill.setAlpha(alpha / 3);
+                canvas.drawCircle(rippleX, rippleY, r, rippleFill);
+                canvas.drawCircle(rippleX, rippleY, r, rippleStroke);
+                postInvalidateOnAnimation();
+            } else {
+                rippleStartMs = 0;
+            }
+        }
+    }
+
+    private void triggerRipple(float x, float y) {
+        rippleX = x;
+        rippleY = y;
+        rippleStartMs = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
     }
 
     @Override
@@ -119,17 +299,6 @@ final class RemoteView extends View {
         invalidate();
     }
 
-    boolean toggleFill() {
-        boolean filling;
-        synchronized (frameLock) {
-            fill = !fill;
-            filling = fill;
-            resetViewport();
-        }
-        invalidate();
-        return filling;
-    }
-
     private void resetViewport() {
         zoom = 1f;
         panX = 0;
@@ -139,7 +308,11 @@ final class RemoteView extends View {
     private RectF bounds() {
         float widthScale = (float) getWidth() / bitmap.getWidth();
         float heightScale = (float) getHeight() / bitmap.getHeight();
-        float baseScale = fill ? Math.max(widthScale, heightScale) : Math.min(widthScale, heightScale);
+        float baseScale = switch (scaleMode) {
+            case AppPrefs.SCALE_FILL -> Math.max(widthScale, heightScale);
+            case AppPrefs.SCALE_ONE_TO_ONE -> 1f;
+            default -> Math.min(widthScale, heightScale);
+        };
         float width = bitmap.getWidth() * baseScale * zoom;
         float height = bitmap.getHeight() * baseScale * zoom;
         float left = (getWidth() - width) / 2 + panX;
@@ -158,7 +331,7 @@ final class RemoteView extends View {
     private void scaleAt(float x, float y, float factor) {
         synchronized (frameLock) {
             if (bitmap == null) return;
-            float newZoom = Math.max(1, Math.min(4, zoom * factor));
+            float newZoom = Math.max(1f, Math.min(4f, zoom * factor));
             float change = newZoom / zoom;
             panX = x - getWidth() / 2f + (panX - x + getWidth() / 2f) * change;
             panY = y - getHeight() / 2f + (panY - y + getHeight() / 2f) * change;
@@ -183,9 +356,9 @@ final class RemoteView extends View {
     }
 
     private void send(Point point, int action, int wheel) {
-        if (point == null) return;
+        if (point == null || viewOnly) return;
         synchronized (frameLock) {
-            if (session != null) session.pointer(point.x, point.y, action, wheel);
+            if (session != null) session.pointer(activeDisplayId, point.x, point.y, action, wheel);
         }
     }
 
@@ -205,6 +378,9 @@ final class RemoteView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && onInteraction != null) {
+            onInteraction.run();
+        }
         pinch.onTouchEvent(event);
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN -> {
@@ -214,7 +390,9 @@ final class RemoteView extends View {
                 downY = event.getY();
                 down = point(downX, downY, false);
                 lastMove = 0;
-                if (down != null) postDelayed(rightClick, ViewConfiguration.getLongPressTimeout());
+                if (down != null && !viewOnly) {
+                    postDelayed(rightClick, ViewConfiguration.getLongPressTimeout());
+                }
             }
             case MotionEvent.ACTION_POINTER_DOWN -> {
                 cancelGesture();
@@ -226,7 +404,13 @@ final class RemoteView extends View {
                 if (event.getPointerCount() == 2) {
                     moveTwoFingers(event);
                 } else if (!multiTouch && down != null && !rightClicked) {
-                    moveOneFinger(event);
+                    if (viewOnly) {
+                        panBy(event.getX() - downX, event.getY() - downY);
+                        downX = event.getX();
+                        downY = event.getY();
+                    } else {
+                        moveOneFinger(event);
+                    }
                 }
             }
             case MotionEvent.ACTION_POINTER_UP -> {
@@ -240,7 +424,8 @@ final class RemoteView extends View {
                         send(end, NativeSession.DRAG_END, 0);
                         dragging = false;
                     }
-                } else if (down != null && !rightClicked && !multiTouch) {
+                } else if (down != null && !rightClicked && !multiTouch && !viewOnly) {
+                    triggerRipple(event.getX(), event.getY());
                     send(down, NativeSession.CLICK, 0);
                     performClick();
                 }
@@ -250,6 +435,16 @@ final class RemoteView extends View {
             default -> {}
         }
         return true;
+    }
+
+    private void panBy(float dx, float dy) {
+        synchronized (frameLock) {
+            if (bitmap == null) return;
+            panX += dx;
+            panY += dy;
+            limitPan();
+        }
+        invalidate();
     }
 
     private void moveOneFinger(MotionEvent event) {
@@ -284,7 +479,7 @@ final class RemoteView extends View {
         }
         synchronized (frameLock) {
             if (bitmap == null) return;
-            if (zoom > 1f) {
+            if (zoom > 1f || scaleMode == AppPrefs.SCALE_ONE_TO_ONE || viewOnly) {
                 panX += dx;
                 panY += dy;
                 limitPan();
