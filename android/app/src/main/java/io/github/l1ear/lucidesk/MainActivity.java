@@ -2467,8 +2467,9 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
             return;
         }
         qrScanner.launch(new ScanOptions()
+            .setCaptureActivity(PortraitScannerActivity.class)
             .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            .setPrompt("扫描 Lucidesk 远控码或私人网络配置二维码")
+            // Use the portrait direction declared by PortraitScannerActivity.
             .setOrientationLocked(false)
             .setBeepEnabled(false)
             .setBarcodeImageEnabled(false));
