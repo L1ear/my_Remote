@@ -191,7 +191,7 @@ impl DisplayTabs {
                 if is_selected {
                     Color32::WHITE
                 } else {
-                    hud_text_2()
+                    TEXT_2()
                 }
             } else if is_selected {
                 TEXT()
@@ -293,8 +293,8 @@ pub(super) fn render_waiting(
         .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::none()
-                .fill(glass(234))
-                .stroke(Stroke::new(1.0_f32, glass_stroke()))
+                .fill(SURFACE())
+                .stroke(Stroke::new(1.0_f32, BORDER()))
                 .rounding(Rounding::same(R_CARD))
                 .shadow(soft_shadow())
                 .inner_margin(egui::Margin::symmetric(16.0, 12.0))
@@ -304,9 +304,9 @@ pub(super) fn render_waiting(
                         ui.label(
                             egui::RichText::new(format!("屏幕 {} 无法显示", request.id))
                                 .font(semibold(13.0))
-                                .color(hud_text()),
+                                .color(TEXT()),
                         );
-                        ui.label(egui::RichText::new(error).font(font(12.0)).color(hud_text_2()));
+                        ui.label(egui::RichText::new(error).font(font(12.0)).color(TEXT_2()));
                         if ui.button("重试").clicked() {
                             ui_state.display_tab_action =
                                 Some(DisplayTabAction::Select(Some(request.id)));
@@ -317,7 +317,7 @@ pub(super) fn render_waiting(
                             ui.label(
                                 egui::RichText::new(format!("正在打开屏幕 {}…", request.id))
                                     .font(font(12.5))
-                                    .color(hud_text()),
+                                    .color(TEXT()),
                             );
                         });
                     }

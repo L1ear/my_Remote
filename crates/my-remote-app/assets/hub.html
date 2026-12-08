@@ -944,15 +944,8 @@ body.t-dark .dev-ic{background:#3A3A3C}
             </div>
           </div>
           <div class="row clickable" id="rowShowNetOverlay">
-            <div class="grow"><div class="t">远控右下角常驻网络状态</div><div class="s">鼠标完全穿透叠加显示延迟、丢包、帧率与码率</div></div>
+            <div class="grow"><div class="t">远控右下角常驻网络状态</div><div class="s">鼠标完全穿透叠加显示延迟、解码、丢包、帧率与码率</div></div>
             <span class="tog" id="togShowNetOverlay"></span>
-          </div>
-          <div class="row">
-            <div class="grow"><div class="t">网络状态叠加样式</div><div class="s">默认单行胶囊，也可切换为带延迟曲线的双行卡片</div></div>
-            <div class="seg" id="segOsdStyle">
-              <button type="button" data-osd="single" class="on">单行胶囊</button>
-              <button type="button" data-osd="card">双行卡片</button>
-            </div>
           </div>
           <div class="row">
             <div class="grow">
@@ -1588,11 +1581,6 @@ body.t-dark .dev-ic{background:#3A3A3C}
   $("rowShowNetOverlay").addEventListener("click", () => {
     if (!ui.snap) return;
     sendIpc({ cmd: "set_net_overlay_prefs", show: !ui.snap.show_net_overlay });
-  });
-  $("segOsdStyle").addEventListener("click", e => {
-    const b = e.target.closest("button[data-osd]");
-    if (!b) return;
-    sendIpc({ cmd: "set_net_overlay_prefs", style: b.getAttribute("data-osd") });
   });
   $("segCloseTray").addEventListener("click", e => {
     const b = e.target.closest("button[data-tray]");
@@ -2306,8 +2294,6 @@ body.t-dark .dev-ic{background:#3A3A3C}
 
     // OSD prefs sync
     $("togShowNetOverlay").classList.toggle("on", !!snap.show_net_overlay);
-    const osdStyle = snap.net_overlay_style === "card" ? "card" : "single";
-    document.querySelectorAll("#segOsdStyle button").forEach(b => b.classList.toggle("on", b.getAttribute("data-osd") === osdStyle));
 
     const vdd = snap.virtual_display || { supported: false, ready: false, busy: false, badge_text: "", badge_tone: "muted" };
     $("scardVirtualDisplay").classList.toggle("hidden", !vdd.supported);

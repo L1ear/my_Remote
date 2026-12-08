@@ -350,37 +350,21 @@ pub fn inset_border() -> Color32 {
     }
 }
 
-/// 远控悬浮胶囊 / 浮层的深色玻璃底色（Apple 风格：会话内浮窗与远端画面独立，始终使用高对比深色液态玻璃质感）
+/// 远控悬浮胶囊 / 浮层的玻璃底色（自适应深浅主题，避免 egui 无真模糊时的生硬感）
 pub fn glass(a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(24, 24, 28, a)
+    if is_light() {
+        Color32::from_rgba_unmultiplied(255, 255, 255, a)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 19, 28, a)
+    }
 }
 
 pub fn glass_stroke() -> Color32 {
-    Color32::from_rgba_premultiplied(28, 28, 32, 28)
-}
-
-pub fn glass_top_sheen() -> Color32 {
-    Color32::from_rgba_premultiplied(44, 44, 48, 44)
-}
-
-pub fn hud_text() -> Color32 {
-    Color32::from_rgba_premultiplied(245, 245, 247, 255)
-}
-
-pub fn hud_text_2() -> Color32 {
-    Color32::from_rgba_premultiplied(178, 178, 186, 255)
-}
-
-pub fn hud_text_3() -> Color32 {
-    Color32::from_rgba_premultiplied(128, 128, 136, 255)
-}
-
-pub fn hud_tile_bg() -> Color32 {
-    Color32::from_rgb(42, 42, 46)
-}
-
-pub fn hud_tile_hover() -> Color32 {
-    Color32::from_rgb(56, 56, 62)
+    if is_light() {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 26)
+    } else {
+        Color32::from_rgba_unmultiplied(146, 178, 228, 54)
+    }
 }
 
 /// 阴影强度系数（浅色主题阴影更轻）
@@ -392,11 +376,9 @@ pub fn shadow_alpha(a: u8) -> u8 {
     }
 }
 
-// ── 尺度（对齐设计规范：6 控件 / 8 按钮 / 12 分组 / 14 卡片 / 16 Tile / 20 面板） ──
+// ── 尺度 ──
 pub const R_CARD: f32 = 14.0;
 pub const R_CTRL: f32 = 8.0;
-pub const R_TILE: f32 = 16.0;
-pub const R_PANEL: f32 = 20.0;
 
 pub const SEMIBOLD_FAMILY: &str = "ui_semibold";
 pub const BOLD_FAMILY: &str = "ui_bold";
