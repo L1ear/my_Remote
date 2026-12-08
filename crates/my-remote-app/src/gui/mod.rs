@@ -30,7 +30,7 @@ use crate::tray::{acquire_single_instance_or_wake, SystemTrayHandle, TrayAction}
 use crate::viewer::renderer;
 use crate::win_kbd_hook::{HookLocalAction, WinKeyboardHook};
 use anyhow::Result;
-use display_tabs::DisplayTabAction;
+use display_tabs::{DisplayTabAction, PRIMARY_DISPLAY};
 use ipc::WebIpcCommand;
 use my_remote_proto::{InputEvent, MouseButton};
 use state::{AppearanceState, ThemeMode, UiLocalState, WindowCmd};
@@ -380,18 +380,28 @@ impl ActiveSessionWindow {
     }
 
     fn upload_pending_video(&mut self, primary_frames: &Mutex<FrameBufferState>) {
-        if self.detached_display_id.is_none() && self.ui_state.remote_monitor_id.is_some() {
+        if self.ui_state.remote_monitor_id.is_some()
+            && self
+                .ui_state
+                .display_tabs
+                .as_ref()
+                .is_some_and(|tabs| !tabs.is_detached(PRIMARY_DISPLAY))
+        {
             // Keep the primary layer current while its tab is hidden, including static 4:4:4 tiles.
             let mut primary = primary_frames.lock().unwrap();
             if primary.pending_nv12.is_some() || !primary.pending_lossless_rects.is_empty() {
                 self.renderer.swap_desktop(&mut self.primary_layer);
-                upload_pending_frame(&mut self.renderer, &mut primary);
+                upload_pending_frame(&mut self.renderer, &mut primary, true);
                 self.renderer.swap_desktop(&mut self.primary_layer);
             }
         }
         if let Some(frames) = &self.frames {
             let mut frames = frames.lock().unwrap();
-            if upload_pending_frame(&mut self.renderer, &mut frames) {
+            if upload_pending_frame(
+                &mut self.renderer,
+                &mut frames,
+                self.ui_state.remote_monitor_id.is_none(),
+            ) {
                 renderer::clamp_pan_origin(
                     &mut self.ui_state.pan_origin,
                     frames.desktop_size,
@@ -422,22 +432,35 @@ impl ActiveSessionWindow {
         info: &ConnectedSessionInfo,
         appearance: AppearanceState,
         display_id: Option<u32>,
+        drop: Option<PhysicalPosition<i32>>,
         frames: Arc<Mutex<FrameBufferState>>,
     ) -> Result<Self> {
         let desktop_size = frames.lock().unwrap().desktop_size;
         let anchor = anchor_window
             .current_monitor()
             .or_else(|| target.primary_monitor());
-        let monitor = display_id
-            .and_then(|id| {
-                target
-                    .available_monitors()
-                    .filter(|m| {
-                        anchor
-                            .as_ref()
-                            .is_none_or(|anchor| anchor.position() != m.position())
-                    })
-                    .nth(id.saturating_sub(2) as usize)
+        let monitor = drop
+            .and_then(|point| {
+                target.available_monitors().find(|monitor| {
+                    let pos = monitor.position();
+                    let size = monitor.size();
+                    let x = i64::from(point.x) - i64::from(pos.x);
+                    let y = i64::from(point.y) - i64::from(pos.y);
+                    (0..i64::from(size.width)).contains(&x)
+                        && (0..i64::from(size.height)).contains(&y)
+                })
+            })
+            .or_else(|| {
+                display_id.and_then(|id| {
+                    target
+                        .available_monitors()
+                        .filter(|m| {
+                            anchor
+                                .as_ref()
+                                .is_none_or(|anchor| anchor.position() != m.position())
+                        })
+                        .nth(id.saturating_sub(2) as usize)
+                })
             })
             .or(anchor);
         let sf = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
@@ -504,7 +527,7 @@ impl ActiveSessionWindow {
 
         let peer_ip = (!info.assisted).then_some(info.host_ip.as_str());
         let mut ui_state = UiLocalState::new_session(&snap.config, peer_ip, appearance);
-        ui_state.remote_monitor_id = display_id;
+        ui_state.remote_monitor_id = display_id.filter(|id| *id != PRIMARY_DISPLAY);
         if display_id.is_some() {
             ui_state.display_tabs = None;
         }
@@ -534,20 +557,41 @@ impl ActiveSessionWindow {
     }
 }
 
-fn upload_pending_frame(renderer: &mut renderer::Renderer, frames: &mut FrameBufferState) -> bool {
+fn upload_pending_frame(
+    renderer: &mut renderer::Renderer,
+    frames: &mut FrameBufferState,
+    primary: bool,
+) -> bool {
     if frames.desktop_size.0 == 0 || frames.desktop_size.1 == 0 {
         return false;
     }
     let Ok(resized) = renderer.sync_desktop_size(frames.desktop_size, frames.generation) else {
         return false;
     };
-    if let Some((nv12, hints)) = frames.pending_nv12.take() {
-        renderer.upload_nv12(&nv12, &hints);
+    let bgra = frames.decoder.framebuffer_bgra();
+    // A new window has its own GPU textures. Restore the primary even when the host is idle.
+    if resized {
+        if let Some(replay) = &frames.primary_replay {
+            renderer.restore_frame(replay.nv12.as_ref(), bgra, &replay.tile_mask);
+        }
+    }
+    let pending_video = frames.pending_nv12.take();
+    if let Some((nv12, hints)) = &pending_video {
+        renderer.upload_nv12(nv12, hints);
     }
     let pending_rects = std::mem::take(&mut frames.pending_lossless_rects);
-    let bgra = frames.decoder.framebuffer_bgra();
     if !pending_rects.is_empty() && !bgra.is_empty() {
         renderer.upload_lossless_rects(bgra, &pending_rects);
+    }
+    if primary && (pending_video.is_some() || !pending_rects.is_empty()) {
+        let replay = frames.primary_replay.get_or_insert_with(Default::default);
+        if let Some((nv12, _)) = pending_video {
+            replay.nv12 = Some(nv12);
+        }
+        replay.tile_mask.clear();
+        replay
+            .tile_mask
+            .extend_from_slice(renderer.lossless_tile_mask());
     }
     resized
 }
@@ -819,6 +863,44 @@ impl HybridGuiController {
         }
     }
 
+    fn close_session_window(&mut self, window_id: WindowId) {
+        let Some(index) = self
+            .session_windows
+            .iter()
+            .position(|s| s.window.id() == window_id)
+        else {
+            return;
+        };
+        if self.session_windows.len() == 1 {
+            self.drop_session_windows(true);
+            return;
+        }
+        if self.focused_session == Some(window_id) {
+            self.release_session_focus();
+        }
+        let mut closed = self.session_windows.remove(index);
+        closed.set_fullscreen(false);
+        closed.window.set_visible(false);
+        let main = &mut self.session_windows[0];
+        if let Some(id) = closed.detached_display_id {
+            if let Some(tabs) = main.ui_state.display_tabs.as_mut() {
+                tabs.close_detached(id, &self.engine);
+                tabs.hide(id);
+            }
+        } else if let Some(mut tabs) = closed.ui_state.display_tabs.take() {
+            let closed_id = tabs.selected_id();
+            let id = main
+                .detached_display_id
+                .take()
+                .expect("remaining display window");
+            tabs.promote(id, &self.engine);
+            tabs.hide(closed_id);
+            main.ui_state.display_tabs = Some(tabs);
+            main.last_title_update = Instant::now() - Duration::from_secs(2);
+        }
+        main.window.request_redraw();
+    }
+
     fn reconcile_session_lifecycle(
         &mut self,
         target: &EventLoopWindowTarget<GuiWake>,
@@ -844,34 +926,28 @@ impl HybridGuiController {
         };
 
         if let Some(main) = self.session_windows.first_mut() {
-            let mut reset_to_primary = false;
             if let Some(tabs) = main.ui_state.display_tabs.as_mut() {
-                // 若远端动态移除了某个虚拟副屏，立即关闭其独立窗口并将已选标签无缝切回主屏 1
-                let mut removed_detached = Vec::new();
-                tabs.detached.retain(|request| {
-                    let exists = info.monitors.iter().any(|m| m.id == request.id);
-                    let keep = exists && request.stream(info).is_none_or(|s| s.frames.is_ok());
-                    if !keep && !exists {
-                        removed_detached.push(request.id);
-                    }
-                    keep
-                });
-                for id in removed_detached {
-                    self.engine.send(EngineCommand::SetRemoteDisplayOpen {
-                        display_id: id,
-                        request_id: None,
-                    });
+                let removed: Vec<_> = tabs
+                    .detached
+                    .iter()
+                    .filter_map(|display| {
+                        let request = display.request?;
+                        let exists = info.monitors.iter().any(|m| m.id == request.id);
+                        let failed = request.stream(info).is_some_and(|s| s.frames.is_err());
+                        (!exists || failed).then_some(request.id)
+                    })
+                    .collect();
+                for id in removed {
+                    tabs.close_detached(id, &self.engine);
                 }
-                if let Some(sel) = tabs.selected {
-                    if !info.monitors.iter().any(|m| m.id == sel.id) {
-                        tabs.select(None, &self.engine);
-                        reset_to_primary = true;
+                let selected = tabs.selected_id();
+                if selected != PRIMARY_DISPLAY && !info.monitors.iter().any(|m| m.id == selected) {
+                    let fallback = tabs.alternate_tab(selected, info).unwrap_or(PRIMARY_DISPLAY);
+                    if tabs.is_detached(fallback) {
+                        tabs.close_detached(fallback, &self.engine);
                     }
+                    tabs.select(fallback, &self.engine);
                 }
-            }
-            if reset_to_primary {
-                main.show_tab(None, Some(self.engine.frames.clone()));
-                main.window.request_redraw();
             }
         }
         let detached: Vec<_> = self
@@ -880,16 +956,19 @@ impl HybridGuiController {
             .and_then(|main| main.ui_state.display_tabs.as_ref())
             .into_iter()
             .flat_map(|tabs| &tabs.detached)
-            .filter_map(|request| {
-                let frames = request.stream(info)?.frames.as_ref().ok()?;
-                Some((request.id, frames.clone()))
+            .filter_map(|display| {
+                let frames = match display.request {
+                    Some(request) => request.stream(info)?.frames.as_ref().ok()?.clone(),
+                    None => self.engine.frames.clone(),
+                };
+                Some((display.id, display.drop, frames))
             })
             .collect();
         self.session_windows.retain_mut(|sess| {
             let Some(id) = sess.detached_display_id else {
                 return true;
             };
-            let keep = detached.iter().any(|(display_id, frames)| {
+            let keep = detached.iter().any(|(display_id, _, frames)| {
                 id == *display_id && sess.frames.as_ref().is_some_and(|f| Arc::ptr_eq(f, frames))
             });
             if !keep {
@@ -912,6 +991,7 @@ impl HybridGuiController {
                 info,
                 self.appearance,
                 None,
+                None,
                 self.engine.frames.clone(),
             ) {
                 Ok(sess) => {
@@ -927,7 +1007,7 @@ impl HybridGuiController {
                 }
             }
         }
-        for (id, frames) in detached {
+        for (id, drop, frames) in detached {
             if self
                 .session_windows
                 .iter()
@@ -943,6 +1023,7 @@ impl HybridGuiController {
                 info,
                 self.appearance,
                 Some(id),
+                drop,
                 frames,
             ) {
                 Ok(sess) => {
@@ -966,31 +1047,42 @@ impl HybridGuiController {
             return;
         };
         let id = match action {
-            DisplayTabAction::Select(id) => id,
-            DisplayTabAction::Detach(id) => Some(id),
+            DisplayTabAction::Select(id)
+            | DisplayTabAction::Close(id)
+            | DisplayTabAction::Detach { id, .. } => id,
         };
-        if info.assisted || id.is_some_and(|id| !info.monitors.iter().any(|m| m.id == id)) {
+        if info.assisted || (id != PRIMARY_DISPLAY && !info.monitors.iter().any(|m| m.id == id)) {
             return;
         }
-        if let Some(sess) = id.and_then(|id| {
-            self.session_windows
-                .iter()
-                .find(|sess| sess.detached_display_id == Some(id))
-        }) {
-            sess.window.set_minimized(false);
-            sess.window.focus_window();
+        if let Some(sess) = self
+            .session_windows
+            .iter()
+            .find(|s| s.detached_display_id == Some(id))
+        {
+            if matches!(action, DisplayTabAction::Close(_)) {
+                self.close_session_window(sess.window.id());
+            } else {
+                sess.window.set_minimized(false);
+                sess.window.focus_window();
+            }
             return;
         }
+        let has_other_window = self.session_windows.len() > 1;
         let Some(main) = self.session_windows.first_mut() else {
             return;
         };
         let Some(tabs) = main.ui_state.display_tabs.as_mut() else {
             return;
         };
-        if id.is_some_and(|id| tabs.is_detached(id)) {
+        if tabs.is_detached(id) {
+            if matches!(action, DisplayTabAction::Close(_)) {
+                tabs.close_detached(id, &self.engine);
+                tabs.hide(id);
+                main.window.request_redraw();
+            }
             return;
         }
-        let previous = tabs.selected.map(|request| request.id);
+        let previous = tabs.selected_id();
         match action {
             DisplayTabAction::Select(id) => {
                 let failed = tabs
@@ -1002,10 +1094,41 @@ impl HybridGuiController {
                 }
                 tabs.select(id, &self.engine);
             }
-            DisplayTabAction::Detach(id) => tabs.detach(id, &self.engine),
+            DisplayTabAction::Detach { drop, .. } => {
+                if id == previous {
+                    let Some(fallback) = tabs.alternate_tab(id, info) else {
+                        return;
+                    };
+                    tabs.select(fallback, &self.engine);
+                }
+                let drop = drop.and_then(|point| {
+                    let origin = main.window.inner_position().ok()?;
+                    Some(PhysicalPosition::new(
+                        origin.x.saturating_add(point.x),
+                        origin.y.saturating_add(point.y),
+                    ))
+                });
+                tabs.detach(id, drop, &self.engine);
+                // Primary already has a frame buffer and needs no stream-open event.
+                (self.wake)(GuiWake::StateChanged);
+            }
+            DisplayTabAction::Close(_) => {
+                if id == previous {
+                    if let Some(fallback) = tabs.alternate_tab(id, info) {
+                        tabs.select(fallback, &self.engine);
+                    } else if has_other_window {
+                        let window_id = main.window.id();
+                        self.close_session_window(window_id);
+                        return;
+                    } else {
+                        return;
+                    }
+                }
+                tabs.hide(id);
+            }
         }
         let selected = tabs.selected.map(|request| request.id);
-        if selected != previous {
+        if tabs.selected_id() != previous {
             if let Some(hook) = &self.kbd_hook {
                 hook.set_active(false);
             }
@@ -1014,6 +1137,15 @@ impl HybridGuiController {
                 selected,
                 selected.is_none().then(|| self.engine.frames.clone()),
             );
+        }
+        if matches!(
+            action,
+            DisplayTabAction::Detach {
+                id: PRIMARY_DISPLAY,
+                ..
+            }
+        ) {
+            main.primary_layer = renderer::DesktopLayer::default();
         }
         main.egui_ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -1389,7 +1521,6 @@ impl HybridGuiController {
         }
 
         let mut request_close_session = false;
-        let mut closing_display = None;
         let mut tab_action = None;
         let mut need_sync_hook = false;
         let mut need_reinstall_hook = false;
@@ -1403,7 +1534,10 @@ impl HybridGuiController {
             let desktop_size = sess.desktop_size();
             // 远控叠加层无任何文本输入框：禁止向 egui 派发键盘/IME 事件，
             // 防止 Tab 给 HUD 按钮上焦点或 Space/Enter 误触工具条按钮、Ctrl+± 误缩放叠加层。
-            if !matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)) {
+            if !matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_))
+                && !(matches!(event, WindowEvent::CursorLeft { .. })
+                    && display_tabs::is_dragging(&sess.egui_ctx))
+            {
                 let egui_resp = sess.egui_state.on_window_event(&sess.window, &event);
                 if egui_resp.repaint {
                     sess.window.request_redraw();
@@ -1523,7 +1657,9 @@ impl HybridGuiController {
                     sess.upload_pending_video(&self.engine.frames);
                     let desktop_size = sess.desktop_size();
                     let mut display_info;
-                    let info = if let Some(id) = sess.ui_state.remote_monitor_id {
+                    let info = if sess.ui_state.remote_monitor_id.is_some()
+                        || sess.detached_display_id.is_some()
+                    {
                         display_info = info.clone();
                         if let Some(frames) = &sess.frames {
                             let fb = frames.lock().unwrap();
@@ -1531,13 +1667,17 @@ impl HybridGuiController {
                             display_info.fps = fb.fps;
                             display_info.mbps = fb.mbps;
                             display_info.telemetry.decode_ms = fb.decode_ms;
-                        } else if let Some(monitor) = info.monitors.iter().find(|m| m.id == id) {
+                        } else if let Some(monitor) = info
+                            .monitors
+                            .iter()
+                            .find(|m| Some(m.id) == sess.ui_state.remote_monitor_id)
+                        {
                             display_info.desktop_size = (monitor.width, monitor.height);
                             display_info.fps = 0.0;
                             display_info.mbps = 0.0;
                             display_info.telemetry.decode_ms = 0.0;
                         }
-                        if sess.detached_display_id.is_some() {
+                        if let Some(id) = sess.detached_display_id {
                             display_info.host_name = format!("{} · 屏幕 {id}", info.host_name);
                         }
                         &display_info
@@ -1582,7 +1722,8 @@ impl HybridGuiController {
                         sess.ui_state.accent,
                     );
                     let viewport_px = remote_viewport_size(&sess.window);
-                    let waiting_for_tab = sess.ui_state.remote_monitor_id.is_some()
+                    let waiting_for_tab = (sess.ui_state.remote_monitor_id.is_some()
+                        || sess.detached_display_id.is_some())
                         && !sess.renderer.has_frame_content();
                     let engine_ref = &self.engine;
                     let ui_state_ref = &mut sess.ui_state;
@@ -2133,12 +2274,6 @@ impl HybridGuiController {
                 }
                 _ => {}
             }
-            if request_close_session {
-                closing_display = sess.detached_display_id;
-                if closing_display.is_some() {
-                    sess.window.set_visible(false);
-                }
-            }
         }
 
         if !request_close_session && (need_sync_hook || need_reinstall_hook || need_promote_hook) {
@@ -2158,27 +2293,7 @@ impl HybridGuiController {
         }
 
         if request_close_session {
-            if let Some(display_id) = closing_display {
-                if self.focused_session == Some(window_id) {
-                    self.release_session_focus();
-                }
-                self.session_windows.retain_mut(|s| {
-                    if s.window.id() == window_id {
-                        s.set_fullscreen(false);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if let Some(main) = self.session_windows.first_mut() {
-                    if let Some(tabs) = main.ui_state.display_tabs.as_mut() {
-                        tabs.close_detached(display_id, &self.engine);
-                    }
-                    main.window.request_redraw();
-                }
-            } else {
-                self.drop_session_windows(true);
-            }
+            self.close_session_window(window_id);
         } else if let Some(action) = tab_action {
             self.apply_display_tab_action(action);
         }

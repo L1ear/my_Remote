@@ -58,6 +58,7 @@ pub struct FrameBufferState {
     pub pending_lossless_rects: Vec<DirtyRect>,
     /// 待上传的最新硬件 H.264 解码 NV12 帧 + 本帧脏区提示
     pub pending_nv12: Option<(Nv12Frame, Vec<DirtyRect>)>,
+    pub(crate) primary_replay: Option<PrimaryFrameReplay>,
     pub period_bytes: u64,
     pub period_frames: u64,
     pub period_decode_us: u64,
@@ -67,6 +68,12 @@ pub struct FrameBufferState {
     pub decode_ms: f64,
     pub total_frames: u64,
     pub generation: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct PrimaryFrameReplay {
+    pub(crate) nv12: Option<Nv12Frame>,
+    pub(crate) tile_mask: Vec<u8>,
 }
 
 impl std::fmt::Debug for FrameBufferState {
@@ -1708,6 +1715,7 @@ async fn run_viewer_session_task(
         fb.desktop_size = desktop;
         fb.pending_lossless_rects.clear();
         fb.pending_nv12 = None;
+        fb.primary_replay = None;
         fb.period_bytes = 0;
         fb.period_frames = 0;
         fb.period_decode_us = 0;
@@ -2508,6 +2516,7 @@ async fn receive_video(
                             fb.desktop_size = pkt_dims;
                             fb.pending_lossless_rects.clear();
                             fb.pending_nv12 = None;
+                            fb.primary_replay = None;
                             fb.generation = fb.generation.wrapping_add(1);
                             pending_res_switch = false;
                             switched = true;
@@ -2573,6 +2582,7 @@ async fn receive_video(
                         fb.desktop_size = pkt_dims;
                         fb.pending_lossless_rects.clear();
                         fb.pending_nv12 = None;
+                        fb.primary_replay = None;
                         fb.generation = fb.generation.wrapping_add(1);
                         pending_res_switch = false;
                         switched = true;

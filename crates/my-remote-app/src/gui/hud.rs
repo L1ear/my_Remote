@@ -119,6 +119,7 @@ pub fn render_remote_hud(
         && ui_state.hud.auto_hide_fullscreen
         && !ui_state.hud.any_popover_open()
         && !ui_state.hud.dragging
+        && !super::display_tabs::is_dragging(ctx)
         && !near_hud
         && !near_top_wake;
 
