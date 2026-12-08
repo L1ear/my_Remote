@@ -9,7 +9,7 @@ use my_remote_net::{
 use my_remote_proto::assistance::{valid_code, ClientSignal, ServerSignal, CODE_LIFETIME_SECONDS};
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::timeout,
@@ -23,12 +23,81 @@ pub enum ShareStatus {
     Opening,
     Waiting {
         code: String,
+        qr: Option<QrGrid>,
+    },
+    LanWaiting {
+        address: String,
+        code: String,
+        qr: QrGrid,
     },
     Request {
         name: String,
     },
     Connecting,
     Active,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QrGrid {
+    pub size: usize,
+    pub modules: String,
+}
+
+impl QrGrid {
+    pub fn encode(text: &str) -> Result<Self, qrcode::types::QrError> {
+        let qr = qrcode::QrCode::new(text)?;
+        Ok(Self {
+            size: qr.width(),
+            modules: qr
+                .to_colors()
+                .into_iter()
+                .map(|color| if color == qrcode::Color::Dark { '1' } else { '0' })
+                .collect(),
+        })
+    }
+}
+
+fn connection_qr(mode: &str, address: &str, code: &str) -> Result<QrGrid> {
+    let mut link = reqwest::Url::parse("lucidesk://connect")?;
+    link.query_pairs_mut()
+        .append_pair("mode", mode)
+        .append_pair("address", address)
+        .append_pair("code", code);
+    Ok(QrGrid::encode(link.as_str())?)
+}
+
+fn random_token() -> String {
+    let mut secret = [0; 16];
+    OsRng.fill_bytes(&mut secret);
+    format!("{:032x}", u128::from_be_bytes(secret))
+}
+
+pub async fn share_lan(
+    mut stop: watch::Receiver<bool>,
+    update: Arc<dyn Fn(ShareStatus) + Send + Sync>,
+) -> Result<()> {
+    let nic = my_remote_net::nic_filter::select_best_physical_nic()
+        .context("未找到可用于局域网配对的网卡")?;
+    let server = QuicHostServer::bind(SocketAddr::from((nic.ipv4, 0)))
+        .context("无法启动局域网配对")?;
+    let token = random_token();
+    let address = server.local_addr().to_string();
+    let code = format!("{}.{token}", server.certificate_fingerprint());
+    let qr = connection_qr("lan", &address, &code)?;
+    update(ShareStatus::LanWaiting { address, code, qr });
+    let on_event = Arc::new(move |event| {
+        if matches!(event, HostStatusEvent::ClientConnected { .. }) {
+            update(ShareStatus::Active);
+        }
+    });
+    let session_stop = stop.clone();
+    let result = tokio::select! {
+        biased;
+        _ = stop.changed() => Ok(()),
+        result = serve_assistance(&server, token, Duration::from_secs(CODE_LIFETIME_SECONDS), session_stop, on_event) => result,
+    };
+    server.close();
+    result
 }
 
 pub async fn share(
@@ -48,7 +117,11 @@ pub async fn share(
         if !valid_code(&code) {
             bail!("协助服务器返回的远控码无效");
         }
-        update(ShareStatus::Waiting { code });
+        let qr = reqwest::Url::parse(endpoint.trim())
+            .ok()
+            .filter(|url| matches!(url.scheme(), "https" | "wss"))
+            .and_then(|url| connection_qr("assist", url.as_str(), &code).ok());
+        update(ShareStatus::Waiting { code, qr });
         let request = timeout(Duration::from_secs(CODE_LIFETIME_SECONDS), relay.receive())
             .await
             .context("远控码已过期")??;
@@ -70,9 +143,7 @@ pub async fn share(
         update(ShareStatus::Connecting);
         let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
         let bridge = bind_bridge(server.local_addr()).await?;
-        let mut secret = [0; 16];
-        OsRng.fill_bytes(&mut secret);
-        let token = format!("{:032x}", u128::from_be_bytes(secret));
+        let token = random_token();
         relay
             .send(ClientSignal::Allow {
                 fingerprint: server.certificate_fingerprint().into(),
@@ -102,7 +173,7 @@ pub async fn share(
     let result = tokio::select! {
         biased;
         _ = stop.changed() => Ok(()),
-        result = serve_assistance(&server, token, session_stop, on_event) => result,
+        result = serve_assistance(&server, token, Duration::from_secs(30), session_stop, on_event) => result,
         result = relay.forward(bridge) => result,
     };
     server.close();
