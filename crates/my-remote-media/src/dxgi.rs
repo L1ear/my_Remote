@@ -1197,6 +1197,7 @@ impl DxgiCapturer {
             // 2) 或者第三方远控（如 UU 远程 GameViewer / ToDesk / Oray）残留其虚拟屏并每 5 秒强行锁回分辨率 + 触发 0x887A0026；
             // 若已开启无头虚拟屏自动兜底且 Parsec VDD 就绪，立即切入本程序可控的 60fps 硬件虚拟屏！
             if auto_virtual_display
+                && !win_vdd::is_driver_reload_in_progress()
                 && win_vdd::query_driver_status().is_ready()
                 && win_vdd::should_auto_replace_primary_with_parsec_vdd()
             {
@@ -1275,6 +1276,7 @@ impl DxgiCapturer {
             // 物理关屏 / DP 断开 / 无头主机：自动挂载 Parsec 虚拟显示器并等待 Windows 激活输出
             if !has_real_attached_primary_output()
                 && auto_virtual_display
+                && !win_vdd::is_driver_reload_in_progress()
                 && vdd_guard.is_none()
                 && win_vdd::query_driver_status().is_ready()
             {
@@ -1318,6 +1320,7 @@ impl DxgiCapturer {
             Err(first_err) => {
                 if vdd_guard.is_none()
                     && auto_virtual_display
+                    && !win_vdd::is_driver_reload_in_progress()
                     && win_vdd::query_driver_status().is_ready()
                 {
                     if let Ok(guard) = win_vdd::plug_in_and_activate_primary() {
@@ -1484,8 +1487,17 @@ impl DxgiCapturer {
             return false;
         }
 
-        // 若驱动刚刚执行过 Disable/Enable 重载，先释放失效的旧虚拟屏句柄，允许自动重新挂载！
-        if self.vdd_guard.as_ref().is_some_and(|g| !g.is_alive()) {
+        // 正在执行 ParsecVDA 驱动热重载时，主动释放无头自动虚拟屏句柄并暂缓重挂，
+        // 避免采集线程持有 ROOT\DISPLAY 设备句柄否决 PnP Disable 导致驱动进入 DN_NEED_RESTART！
+        if win_vdd::is_driver_reload_in_progress() {
+            if self.vdd_guard.is_some() {
+                tracing::info!(
+                    "检测到 Parsec 虚拟屏驱动正在热重载，主动释放无头自动虚拟屏句柄以避免自锁 PnP 禁用..."
+                );
+                self.vdd_guard = None;
+            }
+        } else if self.vdd_guard.as_ref().is_some_and(|g| !g.is_alive()) {
+            // 若驱动刚刚执行过 Disable/Enable 重载，先释放失效的旧虚拟屏句柄，允许自动重新挂载！
             tracing::info!("检测到旧 Parsec 虚拟屏心跳句柄已失效（驱动已重载），正在释放准备重连...");
             self.vdd_guard = None;
         }
@@ -1494,6 +1506,7 @@ impl DxgiCapturer {
         // 先无缝挂载并切换至本程序可控的 Parsec 60fps 虚拟屏再绑定 DXGI！
         if self.output_name.is_none()
             && self.auto_virtual_display
+            && !win_vdd::is_driver_reload_in_progress()
             && self.vdd_guard.is_none()
             && win_vdd::query_driver_status().is_ready()
             && win_vdd::should_auto_replace_primary_with_parsec_vdd()
@@ -1539,6 +1552,7 @@ impl DxgiCapturer {
                         }
                         if since.elapsed() >= Duration::from_millis(450)
                             && self.auto_virtual_display
+                            && !win_vdd::is_driver_reload_in_progress()
                             && self.vdd_guard.is_none()
                             && win_vdd::query_driver_status().is_ready()
                         {
@@ -1632,6 +1646,13 @@ impl DxgiCapturer {
 
     /// 零克隆捕获：直接更新内部持久 BGRA 缓存并返回引用，供硬件编码器与 4:4:4 脏瓦片共享
     pub fn acquire_in_place(&mut self, timeout_ms: u32) -> Result<Option<(u64, Vec<DirtyRect>)>> {
+        if win_vdd::is_driver_reload_in_progress() && self.vdd_guard.is_some() {
+            tracing::info!(
+                "检测到 Parsec 虚拟屏驱动正在热重载，采集线程立即释放无头虚拟屏句柄..."
+            );
+            self.dxgi = None;
+            self.vdd_guard = None;
+        }
         if !self.has_valid_cache && self.last_wake_pulse.elapsed() >= Duration::from_secs(1) {
             self.last_wake_pulse = Instant::now();
             pulse_monitor_wake();
@@ -1643,6 +1664,7 @@ impl DxgiCapturer {
             anyhow::ensure!(self.try_recover_dxgi(), "副屏已断开或暂不可用");
         } else if self.output_name.is_none()
             && self.auto_virtual_display
+            && !win_vdd::is_driver_reload_in_progress()
             && self.vdd_guard.is_none()
             && self
                 .dxgi

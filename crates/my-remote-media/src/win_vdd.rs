@@ -6,8 +6,39 @@
 //! 3. **安全零残留**：通过 `SetupDi*` + `CreateFileW` + `DeviceIoControl` 直接驱动微软 WHQL 签名的 `Root\Parsec\VDA`，
 //!    `VirtualDisplayGuard` 持有 80ms 心跳保活，会话结束或异常退出时自动安全卸载，绝不残留幽灵副屏。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 /// 单次远控会话最多主动挂载的虚拟显示器数量（1 块独占主屏 + 2 块副屏，或 3 块扩展副屏）
 pub const MAX_SESSION_VIRTUAL_DISPLAYS: u32 = 3;
+
+static DRIVER_RELOAD_IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_VDD_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// 查询当前进程是否正在执行 ParsecVDA 驱动热重载（供 `DxgiCapturer` 主动释放无头自动虚拟屏句柄，避免自锁 PnP 禁用）
+pub fn is_driver_reload_in_progress() -> bool {
+    DRIVER_RELOAD_IN_PROGRESS.load(Ordering::Acquire) > 0
+}
+
+/// 查询当前进程内仍处于存活态的 `VirtualDisplayGuard` 数量（用于重载驱动前确认所有设备句柄已彻底关闭）
+pub fn active_guard_count() -> usize {
+    ACTIVE_VDD_GUARD_COUNT.load(Ordering::Acquire)
+}
+
+/// RAII 驱动重载协调守卫：置位期间阻止采集器挂载新虚拟屏并促使其释放旧句柄，离开作用域自动恢复
+pub struct DriverReloadGuard;
+
+impl DriverReloadGuard {
+    pub fn acquire() -> Self {
+        DRIVER_RELOAD_IN_PROGRESS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for DriverReloadGuard {
+    fn drop(&mut self) {
+        DRIVER_RELOAD_IN_PROGRESS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Parsec 官方 WHQL 签名虚拟显示器驱动直链与 SHA-256 校验值
 pub const PARSEC_VDD_DOWNLOAD_URL: &str = "https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe";
@@ -101,6 +132,67 @@ pub fn build_parsec_vdd_preset_modes(preferred: Option<(u32, u32)>) -> [(u32, u3
     out
 }
 
+/// 校验注册表 `HKLM\SOFTWARE\Parsec\vdd\{0..4}` 中已存在的 5 组模式是否满足高分预置要求：
+/// - 必须包含 4 组核心高分预置 (`3840×2160`, `2560×1600`, `2560×1440`, `1920×1200`)；
+/// - 当主控端自定义分辨率（如 MacBook `3420×2214` 或超宽屏）占据 0 号槽位时，即使挤掉了默认 5 号槽位的
+///   `1920×1080`（ParsecVDA 出厂内置的 91 组模式已原生包含 1080p），通用检查 (`preferred == None`) 仍判定为就绪，
+///   避免状态栏误报「尚未完成 2K/4K 预置」；
+/// - 若显式指定了有效目标分辨率 `preferred = Some((pw, ph))`（且非内置 1080p），则要求其必须存在于列表中。
+pub fn parsec_vdd_presets_satisfy(
+    existing_modes: &[(u32, u32)],
+    preferred: Option<(u32, u32)>,
+) -> bool {
+    const CORE_HIGH_RES: [(u32, u32); 4] = [
+        (3840, 2160),
+        (2560, 1600),
+        (2560, 1440),
+        (1920, 1200),
+    ];
+    if existing_modes.len() < 5 {
+        return false;
+    }
+    if !CORE_HIGH_RES.iter().all(|m| existing_modes.contains(m)) {
+        return false;
+    }
+    if let Some((pw, ph)) = preferred {
+        if (800..=7680).contains(&pw)
+            && (600..=4320).contains(&ph)
+            && (pw, ph) != (1920, 1080)
+            && !existing_modes.contains(&(pw, ph))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 从已读取的注册表预置列表中提取非默认 5 组的自定义分辨率（如 MacBook `3420×2214` / 超宽屏），
+/// 供修复或重载驱动时原样保留，避免将其覆盖回默认列表。
+pub fn extract_custom_preset_mode(existing_modes: &[(u32, u32)]) -> Option<(u32, u32)> {
+    const BASE: [(u32, u32); 5] = [
+        (3840, 2160),
+        (2560, 1600),
+        (2560, 1440),
+        (1920, 1200),
+        (1920, 1080),
+    ];
+    existing_modes.iter().copied().find(|&(w, h)| {
+        (800..=7680).contains(&w) && (600..=4320).contains(&h) && !BASE.contains(&(w, h))
+    })
+}
+
+/// 纯逻辑判定：更新 Parsec VDD 注册表后是否需要执行 `Disable -> Enable` 重载 `ParsecVDA` 驱动节点。
+///
+/// `ParsecVDA` (`mm.dll` v0.45) 的 `EvtIddCxMonitorQueryTargetModes` 在每次挂载虚拟屏时均会实时重读
+/// `HKLM\SOFTWARE\Parsec\vdd\{0..4}`；因此仅更新分辨率预置（如新增 MacBook `3420×2214`）无需重载驱动，
+/// 仅当首次写入 GPU 绑定、配置版本升级或用户显式请求强制重载时才重启设备节点。
+pub fn should_restart_parsec_vda_for_config(
+    status: &ParsecVddConfigStatus,
+    force_restart: bool,
+) -> bool {
+    force_restart || !status.gpu_binding_ok || !status.config_rev_ok
+}
+
 /// Windows CCD 目标强制可用标志掩码（无真实物理显示器时，Windows 会通过
 /// `DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT | PATH | SYSTEM` 伪造一个 1024×768 模拟屏：
 /// DWM 帧率被限死在 ~13 FPS、无硬件光标平面、分辨率最高 1080p 且无 EDID/监视器路径）。
@@ -164,9 +256,11 @@ pub fn is_third_party_virtual_display_descriptor(text: &str) -> bool {
 #[cfg(windows)]
 mod imp {
     use super::{
-        build_parsec_vdd_preset_modes, encode_remove_index_be, is_parsec_display_descriptor,
-        is_simulated_headless_target_info, is_third_party_virtual_display_descriptor,
-        is_virtual_display_descriptor, ParsecVddConfigStatus, VirtualDisplayDriverStatus,
+        build_parsec_vdd_preset_modes, encode_remove_index_be, extract_custom_preset_mode,
+        is_parsec_display_descriptor, is_simulated_headless_target_info,
+        is_third_party_virtual_display_descriptor, is_virtual_display_descriptor,
+        parsec_vdd_presets_satisfy, should_restart_parsec_vda_for_config, ParsecVddConfigStatus,
+        VirtualDisplayDriverStatus, ACTIVE_VDD_GUARD_COUNT,
         DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK, LUCIDESK_VDD_CONFIG_REV,
         MAX_SESSION_VIRTUAL_DISPLAYS, VDD_IOCTL_ADD, VDD_IOCTL_REMOVE, VDD_IOCTL_UPDATE,
         VDD_IOCTL_VERSION,
@@ -481,14 +575,7 @@ mod imp {
         detect_preferred_hardware_gpu_info().map(|(vid, _)| vid)
     }
 
-    /// 只读检查 `HKLM\SOFTWARE\Parsec\vdd` 与 `ParsecVDA\Parameters` 是否已就绪（非管理员进程亦可调用）
-    pub fn inspect_parsec_vdd_config(preferred: Option<(u32, u32)>) -> ParsecVddConfigStatus {
-        let presets = build_parsec_vdd_preset_modes(preferred);
-        let gpu_info = detect_preferred_hardware_gpu_info();
-        let preferred_vendor = gpu_info.as_ref().map(|(v, _)| *v);
-        let preferred_gpu_name = gpu_info.map(|(_, n)| n);
-
-        let mut presets_ok = true;
+    fn read_parsec_vdd_registry_modes() -> Vec<(u32, u32)> {
         let mut existing_modes: Vec<(u32, u32)> = Vec::with_capacity(5);
         for slot in 0..5 {
             let sub_w = to_wide_z(&format!(r"SOFTWARE\Parsec\vdd\{slot}"));
@@ -503,8 +590,7 @@ mod imp {
                 )
             };
             if opened.is_err() {
-                presets_ok = false;
-                break;
+                continue;
             }
             let w = read_reg_dword(hkey, "width");
             let h = read_reg_dword(hkey, "height");
@@ -512,21 +598,29 @@ mod imp {
             unsafe {
                 let _ = RegCloseKey(hkey);
             }
-            match (w, h, hz) {
-                (Some(w), Some(h), Some(hz)) if w >= 800 && h >= 600 && hz >= 60 => {
+            if let (Some(w), Some(h), Some(hz)) = (w, h, hz) {
+                if (800..=7680).contains(&w) && (600..=4320).contains(&h) && hz >= 60 {
                     existing_modes.push((w, h));
-                }
-                _ => {
-                    presets_ok = false;
-                    break;
                 }
             }
         }
-        if presets_ok {
-            presets_ok = presets
-                .iter()
-                .all(|&(w, h, _)| existing_modes.contains(&(w, h)));
-        }
+        existing_modes
+    }
+
+    /// 只读提取当前注册表中已保存的自定义分辨率（若存在），供驱动修复/重载时原样保留
+    pub fn read_existing_custom_preset_mode() -> Option<(u32, u32)> {
+        let existing = read_parsec_vdd_registry_modes();
+        extract_custom_preset_mode(&existing)
+    }
+
+    /// 只读检查 `HKLM\SOFTWARE\Parsec\vdd` 与 `ParsecVDA\Parameters` 是否已就绪（非管理员进程亦可调用）
+    pub fn inspect_parsec_vdd_config(preferred: Option<(u32, u32)>) -> ParsecVddConfigStatus {
+        let gpu_info = detect_preferred_hardware_gpu_info();
+        let preferred_vendor = gpu_info.as_ref().map(|(v, _)| *v);
+        let preferred_gpu_name = gpu_info.map(|(_, n)| n);
+
+        let existing_modes = read_parsec_vdd_registry_modes();
+        let presets_ok = parsec_vdd_presets_satisfy(&existing_modes, preferred);
 
         let config_rev_ok = {
             let root_w = to_wide_z(r"SOFTWARE\Parsec\vdd");
@@ -823,6 +917,9 @@ mod imp {
             let deadline = Instant::now() + Duration::from_millis(4000);
             while Instant::now() < deadline {
                 if query_driver_status().is_ready() {
+                    // 等待 ParsecVDA 内部的 IddCxAdapterInitAsync 完成初始化，避免紧随其后的 VDD_IOCTL_ADD
+                    // 命中 Event 5 ("Failed to find an open monitor handle") 返回无效索引 16
+                    std::thread::sleep(Duration::from_millis(350));
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(120));
@@ -834,7 +931,8 @@ mod imp {
     /// 预写入 Parsec VDD v0.45 注册表高分预置表 (`HKLM\SOFTWARE\Parsec\vdd\{0..4}`) 与物理 GPU 绑定参数
     /// (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\ParsecVDA\Parameters`)：
     /// - 解决 ParsecVDA 默认未配置注册表或无头主机误绑 Microsoft Basic Render Driver 时仅暴露 1080p 与 9 FPS 软渲染问题；
-    /// - 若配置已完整就绪且未要求强制重载，直接零开销跳过；否则写入注册表并执行完整 `Disable -> Enable` 重载使其免重启生效。
+    /// - 若仅更新分辨率预置表（GPU 绑定与配置版本均已就绪且未强制重载），直接免重启写入注册表，由驱动下次挂载实时读取；
+    /// - 仅当 GPU 绑定变更、配置版本升级或显式要求强制重载时才执行 `Disable -> Enable` 重载设备节点。
     pub fn configure_parsec_vdd_driver(
         preferred: Option<(u32, u32)>,
         allow_restart: bool,
@@ -847,8 +945,9 @@ mod imp {
         allow_restart: bool,
         force_restart: bool,
     ) -> Result<bool> {
-        let presets = build_parsec_vdd_preset_modes(preferred);
-        let status = inspect_parsec_vdd_config(preferred);
+        let effective_preferred = preferred.or_else(read_existing_custom_preset_mode);
+        let presets = build_parsec_vdd_preset_modes(effective_preferred);
+        let status = inspect_parsec_vdd_config(effective_preferred);
         let preferred_vendor = status.preferred_gpu_vendor;
 
         if status.is_fully_configured() && !force_restart {
@@ -923,16 +1022,18 @@ mod imp {
             res?;
         }
 
+        let need_restart = should_restart_parsec_vda_for_config(&status, force_restart);
         tracing::info!(
-            "已更新 Parsec VDD 高分预置表与硬件 GPU 绑定 (gpu={:?}, vendor={:?}, presets={:?})",
+            "已更新 Parsec VDD 高分预置表与硬件 GPU 绑定 (gpu={:?}, vendor={:?}, presets={:?}, need_restart={need_restart})",
             status.preferred_gpu_name,
             preferred_vendor.map(|v| format!("0x{v:04X}")),
             presets
         );
 
-        // 4. 完整执行 Disable -> Enable 重载 ParsecVDA，使其真正卸载并重新加载高分预置与硬件 GPU 绑定
+        // 4. 仅在需要重载 GPU 绑定/升级版本/强制重载时执行 Disable -> Enable；
+        //    纯分辨率预置表更新由驱动在下次挂载显示器时实时读取，无需重启设备节点！
         let mut restarted = false;
-        if allow_restart {
+        if allow_restart && need_restart {
             match restart_parsec_vda_device() {
                 Ok(()) => {
                     tracing::info!("已通过 Disable/Enable 完整重载 ParsecVDA 虚拟显示适配器，高分预置与物理 GPU 绑定已立即生效");
@@ -948,7 +1049,7 @@ mod imp {
         }
 
         // 仅在真实完成重载（或原驱动尚未运行）后写入 LucideskConfigRev，确保后续不会跳过重载
-        if restarted || !query_driver_status().is_ready() {
+        if !status.config_rev_ok && (restarted || !query_driver_status().is_ready()) {
             let root_w = to_wide_z(r"SOFTWARE\Parsec\vdd");
             let mut hkey = HKEY::default();
             let err = unsafe {
@@ -980,6 +1081,7 @@ mod imp {
         display_index: u32,
         stop: Arc<AtomicBool>,
         alive: Arc<AtomicBool>,
+        created_at: Instant,
         heartbeat: Option<JoinHandle<()>>,
     }
 
@@ -987,23 +1089,44 @@ mod imp {
         pub fn plug_in() -> Result<Self> {
             let handle = open_device_handle()
                 .context("未检测到已安装的 Parsec 虚拟显示器驱动 (Root\\Parsec\\VDA)")?;
-            let Some(display_index) = vdd_io_control(handle, VDD_IOCTL_ADD, &[]) else {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                bail!("调用 Parsec VDD 添加虚拟显示器失败");
-            };
-            if display_index > 15 {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                bail!("Parsec VDD 返回无效虚拟显示器索引 ({display_index})");
-            }
+
+            // 关键防护（针对 ParsecVDA mm.dll v0.45 内部看门狗竞态）：
+            // 驱动看门狗线程每 100ms 检查 `now - last_update_time > 1000ms`，超时会置位 `timed_out = 1`
+            // 并派发清理工作项；且 `VDD_IOCTL_UPDATE` 仅更新时间戳、不会清除已置位的 `timed_out`。
+            // 若空闲超 1 秒后直接发 `VDD_IOCTL_ADD`，驱动 worker 在创建完显示器后会硬性 `Sleep(3000)`，
+            // 醒来发现 `timed_out == 1` 并在 3.0 秒整把刚创建的虚拟屏强行拔除 (surprise removed)！
+            // 因此必须先发送 `VDD_IOCTL_UPDATE` 并启动保活心跳线程，预热排空看门狗状态后再 `VDD_IOCTL_ADD`！
             let _ = vdd_io_control(handle, VDD_IOCTL_UPDATE, &[]);
 
             let handle_raw = handle.0 as isize;
             let stop = Arc::new(AtomicBool::new(false));
             let alive = Arc::new(AtomicBool::new(true));
+            let prev_guards = ACTIVE_VDD_GUARD_COUNT.fetch_add(1, Ordering::AcqRel);
+
+            struct PendingGuard {
+                handle_raw: isize,
+                stop: Arc<AtomicBool>,
+                heartbeat: Option<JoinHandle<()>>,
+                committed: bool,
+            }
+            impl Drop for PendingGuard {
+                fn drop(&mut self) {
+                    if !self.committed {
+                        self.stop.store(true, Ordering::Release);
+                        if let Some(join) = self.heartbeat.take() {
+                            let _ = join.join();
+                        }
+                        let h = HANDLE(self.handle_raw as *mut c_void);
+                        if !h.is_invalid() {
+                            unsafe {
+                                let _ = CloseHandle(h);
+                            }
+                        }
+                        ACTIVE_VDD_GUARD_COUNT.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+            }
+
             let stop_bg = stop.clone();
             let alive_bg = alive.clone();
             let heartbeat = std::thread::Builder::new()
@@ -1011,24 +1134,82 @@ mod imp {
                 .spawn(move || {
                     let h = HANDLE(handle_raw as *mut c_void);
                     let mut consecutive_fails = 0u32;
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(100));
-                        if stop_bg.load(Ordering::Relaxed) {
-                            break;
-                        }
+                    while !stop_bg.load(Ordering::Acquire) {
                         if vdd_io_control(h, VDD_IOCTL_UPDATE, &[]).is_some() {
                             consecutive_fails = 0;
                         } else {
                             consecutive_fails = consecutive_fails.saturating_add(1);
-                            if consecutive_fails >= 3 {
-                                alive_bg.store(false, Ordering::Relaxed);
+                            if consecutive_fails == 1 || consecutive_fails >= 5 {
+                                tracing::warn!(
+                                    "Parsec VDD 心跳保活 IOCTL 异常 (consecutive_fails={consecutive_fails})"
+                                );
+                            }
+                            if consecutive_fails >= 5 {
+                                alive_bg.store(false, Ordering::Release);
                                 break;
                             }
                         }
+                        std::thread::sleep(Duration::from_millis(80));
                     }
                 })
                 .ok();
 
+            let mut pending = PendingGuard {
+                handle_raw,
+                stop: stop.clone(),
+                heartbeat,
+                committed: false,
+            };
+
+            // 若当前尚无其他保活守卫（驱动可能已空闲超过 1 秒），等待 220ms（> 2 个 100ms 看门狗周期）
+            // 让驱动看门狗看到最新心跳且空闲期间入队的 timed_out 清理工作项完全排空归零。
+            if prev_guards == 0 {
+                std::thread::sleep(Duration::from_millis(220));
+            }
+
+            // 若驱动刚完成热重载，`IddCxAdapterInitAsync` 尚未就绪时 `VDD_IOCTL_ADD` 会返回 16 (0x10)
+            // 并由驱动日志记录 Event 5 ("Failed to find an open monitor handle")；在 7 秒窗口内短重试。
+            let retry_deadline = Instant::now() + Duration::from_secs(7);
+            let mut display_index: Option<u32> = None;
+            let mut last_invalid: Option<u32> = None;
+            let mut attempt = 0u32;
+            loop {
+                attempt += 1;
+                match vdd_io_control(handle, VDD_IOCTL_ADD, &[]) {
+                    Some(idx) if idx <= 15 => {
+                        display_index = Some(idx);
+                        break;
+                    }
+                    Some(idx) => {
+                        last_invalid = Some(idx);
+                        if attempt >= 3 || Instant::now() >= retry_deadline {
+                            break;
+                        }
+                        tracing::debug!(
+                            "Parsec VDD 适配器初始化尚未就绪或返回无效槽位 (attempt={attempt}, index={idx})，短暂重试..."
+                        );
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    None => {
+                        if attempt >= 3 || Instant::now() >= retry_deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                }
+            }
+            let Some(display_index) = display_index else {
+                if let Some(idx) = last_invalid {
+                    bail!(
+                        "Parsec VDD 返回无效虚拟显示器索引 ({idx})，请重试或重启主机以释放异常驱动状态"
+                    );
+                }
+                bail!("调用 Parsec VDD 添加虚拟显示器失败");
+            };
+            let _ = vdd_io_control(handle, VDD_IOCTL_UPDATE, &[]);
+
+            pending.committed = true;
+            let heartbeat = pending.heartbeat.take();
             tracing::info!(
                 "已动态挂载 Parsec 虚拟显示器 (index={})，会话结束将自动卸载",
                 display_index
@@ -1039,6 +1220,7 @@ mod imp {
                 display_index,
                 stop,
                 alive,
+                created_at: Instant::now(),
                 heartbeat,
             })
         }
@@ -1048,13 +1230,17 @@ mod imp {
         }
 
         pub fn is_alive(&self) -> bool {
-            self.alive.load(Ordering::Relaxed)
+            self.alive.load(Ordering::Acquire)
+        }
+
+        pub fn age(&self) -> Duration {
+            self.created_at.elapsed()
         }
     }
 
     impl Drop for VirtualDisplayGuard {
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Release);
             if let Some(join) = self.heartbeat.take() {
                 let _ = join.join();
             }
@@ -1067,6 +1253,7 @@ mod imp {
                     let _ = CloseHandle(handle);
                 }
             }
+            ACTIVE_VDD_GUARD_COUNT.fetch_sub(1, Ordering::AcqRel);
             tracing::info!("已自动卸载 Parsec 虚拟显示器 (index={})", self.display_index);
         }
     }
@@ -1562,6 +1749,7 @@ mod imp {
         saved_topology: Option<SavedDisplayTopology>,
         driver_installing: bool,
         last_notice: Option<String>,
+        last_preferred_size: Option<(u32, u32)>,
     }
 
     impl VirtualDisplaySessionController {
@@ -1573,6 +1761,7 @@ mod imp {
                 saved_topology: None,
                 driver_installing: false,
                 last_notice: None,
+                last_preferred_size: None,
             }
         }
 
@@ -1604,12 +1793,80 @@ mod imp {
             self.exclusive_mode
         }
 
+        pub fn last_preferred_size(&self) -> Option<(u32, u32)> {
+            self.last_preferred_size
+        }
+
         /// 清理因驱动重载/热插拔而失效的旧虚拟显示器句柄守卫
         pub fn prune_stale_guards(&mut self) {
             self.guards.retain(|g| g.is_alive());
             if self.guards.is_empty() {
                 self.exclusive_mode = false;
             }
+        }
+
+        /// 对齐内存守卫与系统真实 CCD 状态：
+        /// 若 Parsec 虚拟屏在驱动内部意外掉线/被系统 surprise-remove（即使心跳句柄仍能通信），
+        /// 自动释放残留僵尸句柄并同步重置 `exclusive_mode`，防止界面永久卡在「仅用虚拟屏 · 已开启」。
+        pub fn reconcile_live_state(&mut self) -> bool {
+            if self.driver_installing {
+                return false;
+            }
+            let prev_exclusive = self.exclusive_mode;
+            let prev_guards = self.guards.len();
+            self.prune_stale_guards();
+
+            if !self.guards.is_empty()
+                && self
+                    .guards
+                    .iter()
+                    .all(|g| g.age() >= Duration::from_millis(3500))
+            {
+                let parsec_targets_gone = list_available_parsec_targets().is_empty();
+                let exclusive_lost = self.exclusive_mode
+                    && !has_active_parsec_primary_path()
+                    && self.guards.len() == 1;
+                if parsec_targets_gone || exclusive_lost {
+                    tracing::warn!(
+                        "检测到 Parsec 虚拟显示器已从系统 CCD 拓扑中消失 (exclusive={}, guards={}, targets_gone={})，自动重置会话状态并释放残留句柄",
+                        self.exclusive_mode,
+                        self.guards.len(),
+                        parsec_targets_gone
+                    );
+                    self.exclusive_mode = false;
+                    self.saved_topology = None;
+                    self.guards.clear();
+                    self.last_notice = Some(
+                        "检测到虚拟显示器已被系统意外移除，已同步重置状态；可重新点击「仅用虚拟屏」"
+                            .to_string(),
+                    );
+                    return true;
+                }
+            }
+
+            if prev_exclusive != self.exclusive_mode || prev_guards != self.guards.len() {
+                if prev_exclusive && !self.exclusive_mode {
+                    self.saved_topology = None;
+                    self.last_notice = Some(
+                        "检测到虚拟显示器心跳已断开，已同步重置状态；可重新点击「仅用虚拟屏」"
+                            .to_string(),
+                    );
+                }
+                return true;
+            }
+            false
+        }
+
+        /// 执行 ParsecVDA `Disable -> Enable` 重载前调用：
+        /// 主动卸载全部会话虚拟屏并关闭所有 `ROOT\DISPLAY\...` 设备句柄，避免本进程否决 PnP 禁用导致 `DN_NEED_RESTART`。
+        /// 返回重载前的 `(was_exclusive, last_preferred_size)` 以便重载后按原配置恢复。
+        pub fn release_for_driver_reload(&mut self) -> (bool, Option<(u32, u32)>) {
+            let was_exclusive = self.exclusive_mode;
+            let preferred = self.last_preferred_size;
+            if let Err(e) = self.disable_all(true) {
+                tracing::warn!("重载驱动前释放会话虚拟屏句柄异常: {e:#}");
+            }
+            (was_exclusive, preferred)
         }
 
         pub fn snapshot(
@@ -1662,15 +1919,26 @@ mod imp {
             if self.closed {
                 bail!("远控会话已结束，取消启用独占虚拟屏");
             }
-            self.prune_stale_guards();
+            if let Some((w, h)) = preferred_size {
+                if (800..=7680).contains(&w) && (600..=4320).contains(&h) {
+                    self.last_preferred_size = Some((w, h));
+                }
+            }
+            let _ = self.reconcile_live_state();
             if !query_driver_status().is_ready() {
                 let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
                 self.last_notice = Some(msg.to_string());
                 bail!("{msg}");
             }
             if self.exclusive_mode {
-                self.last_notice = Some("当前已处于「仅使用虚拟屏」模式".to_string());
-                return Ok(());
+                if has_active_parsec_primary_path() {
+                    self.last_notice = Some("当前已处于「仅使用虚拟屏」模式".to_string());
+                    return Ok(());
+                }
+                tracing::warn!("独占虚拟屏状态与系统主屏不一致，清理残留句柄后重新挂载");
+                self.exclusive_mode = false;
+                self.saved_topology = None;
+                self.guards.clear();
             }
 
             let can_restart = self.guards.is_empty() && list_available_parsec_targets().is_empty();
@@ -1707,7 +1975,13 @@ mod imp {
 
             let before_targets = list_available_parsec_targets();
             let plugged_new = if self.guards.is_empty() {
-                let guard = VirtualDisplayGuard::plug_in()?;
+                let guard = match VirtualDisplayGuard::plug_in() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        self.last_notice = Some(format!("挂载虚拟显示器失败: {e:#}"));
+                        return Err(e);
+                    }
+                };
                 self.guards.push(guard);
                 true
             } else {
@@ -1787,7 +2061,12 @@ mod imp {
             if self.closed {
                 bail!("远控会话已结束，取消新增虚拟副屏");
             }
-            self.prune_stale_guards();
+            if let Some((w, h)) = preferred_size {
+                if (800..=7680).contains(&w) && (600..=4320).contains(&h) {
+                    self.last_preferred_size = Some((w, h));
+                }
+            }
+            let _ = self.reconcile_live_state();
             if !query_driver_status().is_ready() {
                 let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
                 self.last_notice = Some(msg.to_string());
@@ -1813,7 +2092,13 @@ mod imp {
                 .into_iter()
                 .map(|(dev, _, _)| dev)
                 .collect();
-            let guard = VirtualDisplayGuard::plug_in()?;
+            let guard = match VirtualDisplayGuard::plug_in() {
+                Ok(g) => g,
+                Err(e) => {
+                    self.last_notice = Some(format!("挂载虚拟扩展副屏失败: {e:#}"));
+                    return Err(e);
+                }
+            };
 
             let deadline = Instant::now() + Duration::from_millis(2800);
             let mut nudged_extend = false;
@@ -1987,6 +2272,10 @@ mod imp {
         ParsecVddConfigStatus::default()
     }
 
+    pub fn read_existing_custom_preset_mode() -> Option<(u32, u32)> {
+        None
+    }
+
     pub fn is_virtual_display_device_name(_device_name: &[u16; 32]) -> bool {
         false
     }
@@ -2048,6 +2337,10 @@ mod imp {
         pub fn is_alive(&self) -> bool {
             false
         }
+
+        pub fn age(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
     }
 
     pub struct VirtualDisplaySessionController;
@@ -2065,6 +2358,10 @@ mod imp {
             false
         }
 
+        pub fn last_preferred_size(&self) -> Option<(u32, u32)> {
+            None
+        }
+
         pub fn is_closed(&self) -> bool {
             false
         }
@@ -2072,6 +2369,14 @@ mod imp {
         pub fn close_for_shutdown(&mut self) {}
 
         pub fn prune_stale_guards(&mut self) {}
+
+        pub fn reconcile_live_state(&mut self) -> bool {
+            false
+        }
+
+        pub fn release_for_driver_reload(&mut self) -> (bool, Option<(u32, u32)>) {
+            (false, None)
+        }
 
         pub fn snapshot(
             &self,
@@ -2120,7 +2425,7 @@ pub use imp::{
     inspect_parsec_vdd_config, is_primary_display_simulated_headless,
     is_primary_display_third_party_virtual_only, is_simulated_display_device_name,
     is_third_party_virtual_display_device_name, is_virtual_display_device_name,
-    plug_in_and_activate_primary, query_driver_status,
+    plug_in_and_activate_primary, query_driver_status, read_existing_custom_preset_mode,
     should_auto_replace_primary_with_parsec_vdd, third_party_virtual_display_name,
     VirtualDisplayGuard, VirtualDisplaySessionController,
 };
@@ -2313,5 +2618,109 @@ mod tests {
             assert!(ctrl.enable_exclusive(false, None).is_err());
             assert!(ctrl.add_extended(None).is_err());
         }
+    }
+
+    #[test]
+    fn parsec_vdd_presets_satisfy_accepts_custom_client_res_without_false_nag() {
+        let default_modes: Vec<(u32, u32)> = build_parsec_vdd_preset_modes(None)
+            .into_iter()
+            .map(|(w, h, _)| (w, h))
+            .collect();
+        assert!(parsec_vdd_presets_satisfy(&default_modes, None));
+        assert!(parsec_vdd_presets_satisfy(
+            &default_modes,
+            Some((2560, 1440))
+        ));
+        assert!(!parsec_vdd_presets_satisfy(
+            &default_modes,
+            Some((3420, 2214))
+        ));
+
+        // MacBook Retina 自定义分辨率写入 0 号槽并挤掉默认 1920×1080 后：
+        // 通用检查 (preferred=None) 仍应判定为已配置就绪，绝不误报“尚未完成 2K/4K 预置”
+        let mac_modes: Vec<(u32, u32)> = build_parsec_vdd_preset_modes(Some((3420, 2214)))
+            .into_iter()
+            .map(|(w, h, _)| (w, h))
+            .collect();
+        assert!(parsec_vdd_presets_satisfy(&mac_modes, None));
+        assert!(parsec_vdd_presets_satisfy(&mac_modes, Some((3420, 2214))));
+        assert!(parsec_vdd_presets_satisfy(&mac_modes, Some((1920, 1080))));
+        assert!(!parsec_vdd_presets_satisfy(&mac_modes, Some((3440, 1440))));
+
+        // 缺少核心高分预置或槽位不足 5 个时应判定为未就绪
+        assert!(!parsec_vdd_presets_satisfy(&mac_modes[..4], None));
+        let incomplete = vec![
+            (3420, 2214),
+            (2560, 1600),
+            (2560, 1440),
+            (1920, 1200),
+            (1920, 1080),
+        ];
+        assert!(!parsec_vdd_presets_satisfy(&incomplete, None));
+    }
+
+    #[test]
+    fn extract_custom_preset_mode_preserves_non_default_resolution() {
+        let default_modes: Vec<(u32, u32)> = build_parsec_vdd_preset_modes(None)
+            .into_iter()
+            .map(|(w, h, _)| (w, h))
+            .collect();
+        assert_eq!(extract_custom_preset_mode(&default_modes), None);
+
+        let mac_modes: Vec<(u32, u32)> = build_parsec_vdd_preset_modes(Some((3420, 2214)))
+            .into_iter()
+            .map(|(w, h, _)| (w, h))
+            .collect();
+        assert_eq!(extract_custom_preset_mode(&mac_modes), Some((3420, 2214)));
+    }
+
+    #[test]
+    fn restart_parsec_vda_is_skipped_for_preset_only_updates() {
+        let ready_gpu_and_rev = ParsecVddConfigStatus {
+            presets_ok: false,
+            gpu_binding_ok: true,
+            config_rev_ok: true,
+            preferred_gpu_vendor: Some(0x1002),
+            preferred_gpu_name: Some("AMD Radeon(TM) Graphics".to_string()),
+        };
+        assert!(
+            !should_restart_parsec_vda_for_config(&ready_gpu_and_rev, false),
+            "仅变更分辨率预置表时不应触发 Disable/Enable 重载"
+        );
+        assert!(
+            should_restart_parsec_vda_for_config(&ready_gpu_and_rev, true),
+            "用户显式请求修复/重载驱动时必须执行重启"
+        );
+
+        let missing_gpu = ParsecVddConfigStatus {
+            presets_ok: true,
+            gpu_binding_ok: false,
+            config_rev_ok: true,
+            ..Default::default()
+        };
+        assert!(should_restart_parsec_vda_for_config(&missing_gpu, false));
+
+        let old_rev = ParsecVddConfigStatus {
+            presets_ok: true,
+            gpu_binding_ok: true,
+            config_rev_ok: false,
+            ..Default::default()
+        };
+        assert!(should_restart_parsec_vda_for_config(&old_rev, false));
+    }
+
+    #[test]
+    fn driver_reload_guard_tracks_active_reload_scope() {
+        assert!(!is_driver_reload_in_progress());
+        {
+            let _g1 = DriverReloadGuard::acquire();
+            assert!(is_driver_reload_in_progress());
+            {
+                let _g2 = DriverReloadGuard::acquire();
+                assert!(is_driver_reload_in_progress());
+            }
+            assert!(is_driver_reload_in_progress());
+        }
+        assert!(!is_driver_reload_in_progress());
     }
 }

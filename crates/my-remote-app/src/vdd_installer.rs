@@ -83,8 +83,8 @@ mod imp {
         hex
     }
 
-    fn append_vdd_presets_commands(lines: &mut Vec<String>) {
-        for (slot, (w, h, hz)) in win_vdd::build_parsec_vdd_preset_modes(None)
+    fn append_vdd_presets_commands(lines: &mut Vec<String>, preferred: Option<(u32, u32)>) {
+        for (slot, (w, h, hz)) in win_vdd::build_parsec_vdd_preset_modes(preferred)
             .into_iter()
             .enumerate()
         {
@@ -125,11 +125,14 @@ mod imp {
         ));
     }
 
-    fn build_elevated_install_script(installer_path: &Path) -> String {
+    fn build_elevated_install_script(
+        installer_path: &Path,
+        preferred: Option<(u32, u32)>,
+    ) -> String {
         let mut lines = Vec::new();
         lines.push("@echo off".to_string());
-        // 1. 预置 5 组高分分辨率表到 HKLM\SOFTWARE\Parsec\vdd\{0..4}，确保 ParsecVDA 安装首启即支持 4K/2K/16:10/1080p
-        append_vdd_presets_commands(&mut lines);
+        // 1. 预置 5 组高分分辨率表到 HKLM\SOFTWARE\Parsec\vdd\{0..4}，确保 ParsecVDA 安装首启即支持 4K/2K/16:10/自定义分辨率
+        append_vdd_presets_commands(&mut lines, preferred);
         // 2. 静默安装 WHQL 官方签名 Parsec VDD 驱动
         lines.push(format!(r#""{}" /S"#, installer_path.display()));
         lines.push("set INSTALL_RC=%ERRORLEVEL%".to_string());
@@ -139,10 +142,10 @@ mod imp {
         lines.join("\r\n")
     }
 
-    fn build_elevated_repair_script() -> String {
+    fn build_elevated_repair_script(preferred: Option<(u32, u32)>) -> String {
         let mut lines = Vec::new();
         lines.push("@echo off".to_string());
-        append_vdd_presets_commands(&mut lines);
+        append_vdd_presets_commands(&mut lines, preferred);
         append_vdd_gpu_binding_and_reload_commands(&mut lines);
         lines.push("exit /b 0".to_string());
         lines.join("\r\n")
@@ -154,6 +157,8 @@ mod imp {
             if let VirtualDisplayDriverStatus::Ready { minor_version } =
                 win_vdd::query_driver_status()
             {
+                // 等待 IddCxAdapterInitAsync 完成异步适配器就绪，避免紧接着 VDD_IOCTL_ADD 返回无效索引 16
+                std::thread::sleep(Duration::from_millis(350));
                 return Ok(minor_version);
             }
             std::thread::sleep(Duration::from_millis(250));
@@ -161,19 +166,20 @@ mod imp {
         bail!("虚拟显示器驱动重载后未及时恢复就绪，若系统提示重启请重启后再试")
     }
 
-    pub async fn install_driver() -> Result<u32> {
-        // 若驱动已安装，免重新下载，直接提权写入 2K/4K 预置、绑定物理 GPU 并完整 Disable/Enable 重载 ParsecVDA！
+    pub async fn install_driver_with_preferred(preferred: Option<(u32, u32)>) -> Result<u32> {
+        let effective_preferred = preferred.or_else(win_vdd::read_existing_custom_preset_mode);
+        // 若驱动已安装，免重新下载，直接提权写入 2K/4K 预置（保留自定义分辨率）、绑定物理 GPU 并完整 Disable/Enable 重载 ParsecVDA！
         if win_vdd::query_driver_status().is_ready() {
             let stage_dir = std::env::temp_dir().join("lucidesk-vdd");
             std::fs::create_dir_all(&stage_dir).context("创建临时修复目录失败")?;
             let repair_script = stage_dir.join("repair-parsec-vdd.cmd");
-            let script_body = build_elevated_repair_script();
+            let script_body = build_elevated_repair_script(effective_preferred);
             std::fs::write(&repair_script, script_body).context("写入临时驱动修复脚本失败")?;
 
             let run_script = repair_script.clone();
             let res = tokio::task::spawn_blocking(move || -> Result<u32> {
                 if crate::engine::is_process_elevated() {
-                    win_vdd::configure_parsec_vdd_driver_force(None, true, true)?;
+                    win_vdd::configure_parsec_vdd_driver_force(effective_preferred, true, true)?;
                 } else {
                     let cmd_exe = PathBuf::from(
                         std::env::var("ComSpec")
@@ -219,16 +225,16 @@ mod imp {
         let installer_path = stage_dir.join("parsec-vdd-0.45.0.0.exe");
         std::fs::write(&installer_path, &bytes).context("写入临时驱动安装包失败")?;
         let script_path = stage_dir.join("install-parsec-vdd.cmd");
-        let script_body = build_elevated_install_script(&installer_path);
+        let script_body = build_elevated_install_script(&installer_path, effective_preferred);
         std::fs::write(&script_path, script_body).context("写入临时驱动配置脚本失败")?;
 
         let run_path = installer_path.clone();
         let run_script = script_path.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<u32> {
             if crate::engine::is_process_elevated() {
-                let _ = win_vdd::configure_parsec_vdd_driver(None, false);
+                let _ = win_vdd::configure_parsec_vdd_driver(effective_preferred, false);
                 run_elevated_and_wait(&run_path, "/S", 60_000)?;
-                let _ = win_vdd::configure_parsec_vdd_driver_force(None, true, true);
+                let _ = win_vdd::configure_parsec_vdd_driver_force(effective_preferred, true, true);
             } else {
                 let cmd_exe = PathBuf::from(
                     std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string()),
@@ -385,7 +391,7 @@ mod imp {
 mod imp {
     use anyhow::{bail, Result};
 
-    pub async fn install_driver() -> Result<u32> {
+    pub async fn install_driver_with_preferred(_preferred: Option<(u32, u32)>) -> Result<u32> {
         bail!("仅 Windows 平台支持安装 Parsec 虚拟显示器驱动")
     }
 
@@ -395,7 +401,11 @@ mod imp {
 }
 
 pub async fn install_driver() -> Result<u32> {
-    imp::install_driver().await
+    imp::install_driver_with_preferred(None).await
+}
+
+pub async fn install_driver_with_preferred(preferred: Option<(u32, u32)>) -> Result<u32> {
+    imp::install_driver_with_preferred(preferred).await
 }
 
 pub async fn uninstall_driver() -> Result<()> {

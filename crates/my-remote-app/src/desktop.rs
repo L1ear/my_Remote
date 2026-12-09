@@ -609,6 +609,7 @@ async fn session(
         Arc::new(std::sync::RwLock::new(initial_monitors));
     let display_catalog_for_ctrl = display_catalog.clone();
     let display_catalog_for_serve = display_catalog.clone();
+    let display_catalog_for_watcher = display_catalog.clone();
     let inputs = monitors::DisplayInputs::default();
     let inputs_for_input = inputs.clone();
     let quality_by_display: Arc<[_]> = if hello.protocol_version
@@ -814,7 +815,8 @@ async fn session(
                     let fb = current_fallback();
                     let ctrl_ref = display_ctrl_for_ctrl.clone();
                     let need_idr = req_w.is_some() || req_h.is_some() || scale_percent.is_some();
-                    let snap = tokio::task::spawn_blocking(move || {
+                    #[cfg_attr(not(windows), allow(unused_mut))]
+                    let mut snap = tokio::task::spawn_blocking(move || {
                         ctrl_ref.lock().unwrap().apply_config(
                             req_w,
                             req_h,
@@ -825,6 +827,25 @@ async fn session(
                         )
                     })
                     .await?;
+                    #[cfg(windows)]
+                    if client_supports_v14 {
+                        if let Some((tw, th)) = req_w.zip(req_h) {
+                            if (snap.current_width, snap.current_height) != (tw, th)
+                                && snap
+                                    .last_notice
+                                    .as_deref()
+                                    .is_some_and(|n| n.contains("不支持") || n.contains("最接近"))
+                                && !vdd_ctrl_for_ctrl.lock().unwrap().is_exclusive()
+                                && my_remote_media::win_vdd::query_driver_status().is_ready()
+                            {
+                                if let Some(ref mut notice) = snap.last_notice {
+                                    notice.push_str(
+                                        "（若需精确匹配该分辨率，请开启下方「仅用虚拟屏」）",
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if need_idr {
                         force_idr_ctrl.store(true, Ordering::Relaxed);
                         display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
@@ -924,22 +945,22 @@ async fn session(
                     tracing::info!("主控端请求虚拟显示器操作: {:?}", action);
                     match action {
                         VirtualDisplayAction::InstallDriver => {
-                            let (already_busy, is_repair, was_exclusive) = {
+                            let (already_busy, is_repair) = {
                                 let mut guard = vdd_ctrl_for_ctrl.lock().unwrap();
                                 let cur = guard.snapshot(
                                     auto_vdd_for_ctrl.load(Ordering::Relaxed),
                                     primary_is_hdr_for_ctrl.load(Ordering::Relaxed),
                                 );
                                 if cur.driver_installing {
-                                    (true, cur.driver_ready, guard.is_exclusive())
+                                    (true, cur.driver_ready)
                                 } else {
                                     let msg = if cur.driver_ready {
-                                        "正在写入 2K/4K 预置、绑定物理显卡并完整重载虚拟屏驱动..."
+                                        "正在释放虚拟屏并写入 2K/4K 预置、绑定物理显卡后重载驱动..."
                                     } else {
                                         "正在远端下载验签并安装虚拟显示器驱动..."
                                     };
                                     guard.set_installing(true, Some(msg.to_string()));
-                                    (false, cur.driver_ready, guard.is_exclusive())
+                                    (false, cur.driver_ready)
                                 }
                             };
                             if !already_busy {
@@ -964,7 +985,32 @@ async fn session(
                                 let epoch_ref = display_epoch_for_ctrl.clone();
                                 let stop_ref = stop_for_ctrl.clone();
                                 tokio::spawn(async move {
-                                    let res = crate::vdd_installer::install_driver().await;
+                                    // 1. 置位全局驱动重载守卫并先释放所有会话虚拟屏与 DXGI 无头自动虚拟屏句柄，
+                                    //    避免本进程持有 ROOT\DISPLAY 设备句柄否决 PnP Disable 导致驱动卡入 DN_NEED_RESTART！
+                                    let reload_guard =
+                                        my_remote_media::win_vdd::DriverReloadGuard::acquire();
+                                    let vdd_release = vdd_ref.clone();
+                                    let (was_exclusive, remembered_preferred) =
+                                        tokio::task::spawn_blocking(move || {
+                                            vdd_release.lock().unwrap().release_for_driver_reload()
+                                        })
+                                        .await
+                                        .unwrap_or((false, None));
+                                    let release_deadline =
+                                        Instant::now() + Duration::from_millis(600);
+                                    while my_remote_media::win_vdd::active_guard_count() > 0
+                                        && Instant::now() < release_deadline
+                                    {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+
+                                    let res = crate::vdd_installer::install_driver_with_preferred(
+                                        remembered_preferred,
+                                    )
+                                    .await;
+                                    // 重载结束立即释放重载守卫，允许后续恢复独占虚拟屏或 DXGI 无头兜底重新挂载
+                                    drop(reload_guard);
+
                                     // 会话在驱动安装/重载期间已断开时立刻中止，绝不在断线后重新启用独占虚拟屏或触碰已释放会话状态！
                                     if stop_ref.load(Ordering::Acquire) || tx_ref.is_closed() {
                                         vdd_ref.lock().unwrap().set_installing(false, None);
@@ -982,6 +1028,8 @@ async fn session(
                                             let auto_post = auto_ref.clone();
                                             let stop_post = stop_ref.clone();
                                             let post_res = tokio::task::spawn_blocking(move || {
+                                                let mut reenable_err: Option<String> = None;
+                                                let mut reenabled_exclusive = false;
                                                 {
                                                     let mut guard = vdd_post.lock().unwrap();
                                                     if stop_post.load(Ordering::Acquire)
@@ -991,10 +1039,21 @@ async fn session(
                                                     }
                                                     guard.prune_stale_guards();
                                                     if was_exclusive {
-                                                        let _ = guard.enable_exclusive(
+                                                        match guard.enable_exclusive(
                                                             auto_post.load(Ordering::Relaxed),
-                                                            None,
-                                                        );
+                                                            remembered_preferred,
+                                                        ) {
+                                                            Ok(()) => {
+                                                                reenabled_exclusive = true;
+                                                            }
+                                                            Err(e) => {
+                                                                tracing::warn!(
+                                                                    "驱动重载后自动恢复独占虚拟屏失败: {e:#}"
+                                                                );
+                                                                reenable_err =
+                                                                    Some(format!("{e:#}"));
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 // 等待无头自动兜底或新挂载的虚拟屏在 PnP 重载后完成输出枚举（排除 13 FPS 模拟屏），确保最新 2K/4K 模式表立即可见
@@ -1019,13 +1078,51 @@ async fn session(
                                                     return None;
                                                 }
                                                 priv_ref.lock().unwrap().refresh_curtain_now();
+                                                let mut disp_snap = if reenabled_exclusive {
+                                                    if let Some((rw, rh)) = remembered_preferred {
+                                                        let first = disp_post
+                                                            .lock()
+                                                            .unwrap()
+                                                            .apply_config(
+                                                                Some(rw),
+                                                                Some(rh),
+                                                                None,
+                                                                None,
+                                                                None,
+                                                                fb,
+                                                            );
+                                                        if (first.current_width, first.current_height)
+                                                            != (rw, rh)
+                                                        {
+                                                            std::thread::sleep(
+                                                                Duration::from_millis(220),
+                                                            );
+                                                            disp_post.lock().unwrap().apply_config(
+                                                                Some(rw),
+                                                                Some(rh),
+                                                                None,
+                                                                None,
+                                                                None,
+                                                                fb,
+                                                            )
+                                                        } else {
+                                                            first
+                                                        }
+                                                    } else {
+                                                        disp_post.lock().unwrap().snapshot(fb)
+                                                    }
+                                                } else {
+                                                    disp_post.lock().unwrap().snapshot(fb)
+                                                };
                                                 let mon_list = monitors::refresh_catalog(&cat_ref);
-                                                let disp_snap =
-                                                    disp_post.lock().unwrap().snapshot(fb);
-                                                Some((disp_snap, mon_list))
+                                                if disp_snap.available_modes.is_empty() {
+                                                    disp_snap =
+                                                        disp_post.lock().unwrap().snapshot(fb);
+                                                }
+                                                Some((disp_snap, mon_list, reenable_err))
                                             })
                                             .await;
-                                            let Some((disp_snap, mon_list)) =
+                                            let Some((disp_snap, mon_list, reenable_err)) =
                                                 post_res.ok().flatten()
                                             else {
                                                 vdd_ref.lock().unwrap().set_installing(false, None);
@@ -1042,7 +1139,11 @@ async fn session(
                                             let cur_warn = warn_ref.lock().unwrap().clone();
                                             let done_snap = {
                                                 let mut guard = vdd_ref.lock().unwrap();
-                                                let msg = if is_repair {
+                                                let msg = if let Some(err_txt) = reenable_err {
+                                                    format!(
+                                                        "虚拟屏驱动已重载完成 (v0.{minor})，但自动恢复独占虚拟屏失败: {err_txt}"
+                                                    )
+                                                } else if is_repair {
                                                     format!(
                                                         "虚拟屏驱动已重载完成 (v0.{minor})，2K/4K 预置与物理显卡绑定已生效"
                                                     )
@@ -1113,14 +1214,44 @@ async fn session(
                                 tokio::task::spawn_blocking(move || {
                                     let ok = {
                                         let mut guard = vdd_ref.lock().unwrap();
-                                        guard.enable_exclusive(auto_flag, req_size).is_ok()
+                                        match guard.enable_exclusive(auto_flag, req_size) {
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                tracing::warn!("启用独占虚拟屏失败: {e:#}");
+                                                false
+                                            }
+                                        }
                                     };
                                     // 切入独占虚拟屏后立刻刷新隐私屏保，撤除可能残留的遮罩窗
                                     priv_ref.lock().unwrap().refresh_curtain_now();
-                                    let disp_snap = if ok && req_w.is_some() && req_h.is_some() {
-                                        disp_ref.lock().unwrap().apply_config(
-                                            req_w, req_h, None, None, None, fb,
-                                        )
+                                    let disp_snap = if ok {
+                                        if let Some((tw, th)) = req_size {
+                                            let first = disp_ref.lock().unwrap().apply_config(
+                                                Some(tw),
+                                                Some(th),
+                                                None,
+                                                None,
+                                                None,
+                                                fb,
+                                            );
+                                            if (first.current_width, first.current_height)
+                                                != (tw, th)
+                                            {
+                                                std::thread::sleep(Duration::from_millis(220));
+                                                disp_ref.lock().unwrap().apply_config(
+                                                    Some(tw),
+                                                    Some(th),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    fb,
+                                                )
+                                            } else {
+                                                first
+                                            }
+                                        } else {
+                                            disp_ref.lock().unwrap().snapshot(fb)
+                                        }
                                     } else {
                                         disp_ref.lock().unwrap().snapshot(fb)
                                     };
@@ -1177,7 +1308,9 @@ async fn session(
                             let fb = current_fallback();
                             let (vdd_snap, disp_snap, mon_list) =
                                 tokio::task::spawn_blocking(move || {
-                                    let _ = vdd_ref.lock().unwrap().add_extended(req_size);
+                                    if let Err(e) = vdd_ref.lock().unwrap().add_extended(req_size) {
+                                        tracing::warn!("新增虚拟扩展副屏失败: {e:#}");
+                                    }
                                     priv_ref.lock().unwrap().refresh_curtain_now();
                                     let mon_list = monitors::refresh_catalog(&cat_ref);
                                     let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
@@ -1377,11 +1510,17 @@ async fn session(
                     let _ = ctrl_out_tx.blocking_send(ControlMsg::PrivacyState(priv_snap));
                 }
             }
-            if client_supports_v14 && tick_count % 15 == 0 {
+            if client_supports_v14 && (tick_count % 15 == 0 || tick_count % 50 == 0) {
+                let vdd_reconciled = if tick_count % 50 == 0 {
+                    vdd_ctrl_for_watcher.lock().unwrap().reconcile_live_state()
+                } else {
+                    false
+                };
                 let cur_hdr = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
                 let cur_auto_vdd = auto_vdd_for_watcher.load(Ordering::Relaxed);
                 let cur_warn = primary_capture_warning_for_watcher.lock().unwrap().clone();
-                if cur_hdr != last_hdr_flag
+                if vdd_reconciled
+                    || cur_hdr != last_hdr_flag
                     || cur_auto_vdd != last_auto_vdd_flag
                     || cur_warn != last_capture_warn
                 {
@@ -1397,11 +1536,17 @@ async fn session(
                         cur_warn,
                     );
                     let _ = ctrl_out_tx.blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
-                    if auto_vdd_changed {
+                    if auto_vdd_changed || vdd_reconciled {
                         let packed = active_size_for_watcher.load(Ordering::Relaxed);
                         let fb = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
                         let disp_snap = display_ctrl_for_watcher.lock().unwrap().snapshot(fb);
                         let _ = ctrl_out_tx.blocking_send(ControlMsg::DisplayState(disp_snap));
+                    }
+                    if vdd_reconciled {
+                        let mon_list = monitors::refresh_catalog(&display_catalog_for_watcher);
+                        if !mon_list.is_empty() {
+                            let _ = ctrl_out_tx.blocking_send(ControlMsg::MonitorList(mon_list));
+                        }
                     }
                 }
             }
