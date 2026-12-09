@@ -2,7 +2,7 @@
 
 use crate::assistance::{self, ShareStatus};
 use crate::config::{
-    derive_mesh_auth_token, guess_os_from_hostname, local_hostname, AppConfig, ScaleMode,
+    derive_mesh_auth_token, guess_os_from_hostname, local_hostname, AppConfig, SavedPeer, ScaleMode,
     ServiceLiveStatus, WorkerLiveStatus, NEED_PASSWORD_MARKER,
 };
 use crate::desktop::{
@@ -1701,6 +1701,13 @@ async fn run_viewer_session_task(
         }
     }
 
+    let stream_qualities = restore_stream_qualities(
+        &mut ctrl_tx,
+        hello.protocol_version,
+        remembered_peer.as_ref(),
+    )
+    .await?;
+
     // 重置帧缓冲准备接收首帧
     {
         let mut fb = frames.lock().unwrap();
@@ -1833,8 +1840,7 @@ async fn run_viewer_session_task(
                 && hello.protocol_version >= SECONDARY_DISPLAY_CONFIG_PROTOCOL_VERSION,
             monitors: Vec::new(),
             display_streams: HashMap::new(),
-            stream_qualities: (hello.protocol_version >= STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION)
-                .then(HashMap::new),
+            stream_qualities,
             remote_cursor: ResolvedCursor::default(),
             clipboard_transfer: None,
             file_transfer: None,
@@ -2277,6 +2283,30 @@ async fn exchange_desktop_hello(
     Ok((tx, rx, welcome))
 }
 
+async fn restore_stream_qualities(
+    ctrl_tx: &mut (impl tokio::io::AsyncWrite + Unpin),
+    protocol_version: u16,
+    remembered_peer: Option<&SavedPeer>,
+) -> Result<Option<HashMap<u32, StreamQuality>>> {
+    if protocol_version < STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION {
+        return Ok(None);
+    }
+
+    let mut qualities = HashMap::new();
+    if let Some(peer) = remembered_peer {
+        for (&display_id, &quality) in &peer.stream_qualities {
+            if (1..=MAX_ADDITIONAL_DISPLAYS as u32 + 1).contains(&display_id)
+                && quality.is_supported()
+            {
+                let message = ControlMsg::SetStreamQuality { display_id, quality };
+                write_framed_msg(ctrl_tx, &message).await?;
+                qualities.insert(display_id, quality);
+            }
+        }
+    }
+    Ok(Some(qualities))
+}
+
 struct DisplayWorker {
     task_id: tokio::task::Id,
     request_id: u64,
@@ -2693,9 +2723,11 @@ async fn engine_loop(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     EngineCommand::SaveConfig {
-                        config: new_cfg,
+                        config: mut new_cfg,
                         silent,
                     } => {
+                        // The settings draft can be older than the engine's device preferences.
+                        new_cfg.saved_peers = std::mem::take(&mut rt.config.saved_peers);
                         rt.config = new_cfg;
                         if let Err(e) = rt.config.save() {
                             rt.set_toast(format!("保存配置失败: {e:#}"), true);
@@ -2901,12 +2933,27 @@ async fn engine_loop(
                             max_fps: max_fps.unwrap_or(current.max_fps),
                         };
                         let message = ControlMsg::SetStreamQuality { display_id, quality };
-                        if quality != current && quality.is_supported()
-                            && session.ctrl_tx.try_send(message).is_ok() {
-                            qualities.insert(display_id, quality);
-                            drop(state);
-                            rt.notify(GuiWake::StateChanged);
+                        if quality == current || !quality.is_supported()
+                            || session.ctrl_tx.try_send(message).is_err() {
+                            continue;
                         }
+
+                        qualities.insert(display_id, quality);
+                        let peer_ip = (!info.assisted).then(|| info.host_ip.clone());
+                        drop(state);
+                        if let Some(peer) = peer_ip
+                            .as_deref()
+                            .and_then(|ip| rt.config.find_saved_peer_mut(ip))
+                        {
+                            peer.stream_qualities.insert(display_id, quality);
+                            let save_result = rt.config.save();
+                            rt.state.lock().unwrap().config = rt.config.clone();
+                            if let Err(error) = save_result {
+                                rt.set_toast(format!("保存串流设置失败: {error:#}"), true);
+                                continue;
+                            }
+                        }
+                        rt.notify(GuiWake::StateChanged);
                     }
                     EngineCommand::SetRemoteDisplayOpen { display_id, request_id } => {
                         if let Some(sess) = &rt.active_session {
@@ -3480,6 +3527,7 @@ async fn engine_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn legacy_version_retry_preserves_older_desktop_protocols() {
@@ -3501,6 +3549,88 @@ mod tests {
         }
         welcome.reason = Some("私人网络凭证不匹配".into());
         assert_eq!(legacy_host_version(&welcome), None);
+    }
+
+    #[tokio::test]
+    async fn saved_stream_qualities_are_sent_on_reconnect() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.json");
+        let mut config = AppConfig::default();
+        let peer_ip = "10.126.126.2";
+        let other_ip = "10.126.126.3";
+        config.upsert_saved_peer("dual-display", peer_ip, "Windows", None);
+        config.upsert_saved_peer("other", other_ip, "macOS", None);
+        let primary = StreamQuality {
+            bitrate_mbps: 14,
+            max_fps: 60,
+        };
+        let secondary = StreamQuality {
+            bitrate_mbps: 4,
+            max_fps: 15,
+        };
+        let peer = config.find_saved_peer_mut(peer_ip).unwrap();
+        let unsupported = StreamQuality {
+            max_fps: 255,
+            ..primary
+        };
+        peer.stream_qualities = HashMap::from([
+            (1, primary),
+            (2, secondary),
+            (3, unsupported),
+            (MAX_ADDITIONAL_DISPLAYS as u32 + 2, primary),
+        ]);
+        config.save_to(&path)?;
+
+        let reloaded = AppConfig::try_load_from(&path).unwrap();
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        let qualities = restore_stream_qualities(
+            &mut tx,
+            STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION,
+            reloaded.find_saved_peer(peer_ip),
+        )
+        .await?;
+        drop(tx);
+
+        let expected = HashMap::from([(1, primary), (2, secondary)]);
+        assert_eq!(qualities.as_ref(), Some(&expected));
+        let mut sent = HashMap::new();
+        for _ in 0..expected.len() {
+            match read_framed_msg(&mut rx).await? {
+                ControlMsg::SetStreamQuality { display_id, quality } => {
+                    sent.insert(display_id, quality);
+                }
+                message => panic!("unexpected control message: {message:?}"),
+            }
+        }
+        assert_eq!(sent, expected);
+        let mut remaining = Vec::new();
+        rx.read_to_end(&mut remaining).await?;
+        assert!(remaining.is_empty());
+
+        // The other device has an older config entry without any quality fields.
+        let (mut tx, mut rx) = tokio::io::duplex(1024);
+        assert_eq!(
+            restore_stream_qualities(
+                &mut tx,
+                STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION,
+                reloaded.find_saved_peer(other_ip),
+            )
+            .await?,
+            Some(HashMap::new())
+        );
+        assert_eq!(
+            restore_stream_qualities(
+                &mut tx,
+                MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION,
+                reloaded.find_saved_peer(peer_ip),
+            )
+            .await?,
+            None
+        );
+        drop(tx);
+        rx.read_to_end(&mut remaining).await?;
+        assert!(remaining.is_empty());
+        Ok(())
     }
 
     fn dummy_runtime() -> EngineRuntime {

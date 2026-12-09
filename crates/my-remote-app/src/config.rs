@@ -1,9 +1,10 @@
 //! 本地持久化配置、设备记忆与同私人网络免密/短密码鉴权令牌派生
 
 use anyhow::Result;
-use my_remote_proto::{ColorMode, LinkMode};
+use my_remote_proto::{ColorMode, LinkMode, StreamQuality};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const NEED_PASSWORD_MARKER: &str = "NEED_PASSWORD";
@@ -55,6 +56,9 @@ pub struct SavedPeer {
     /// 记忆对该设备最近使用的串流画质模式（极速 4:4:4 / 纯无损 4:4:4 / 极速视频 4:2:0）
     #[serde(default)]
     pub color_mode: Option<ColorMode>,
+    /// 按远端屏幕编号记忆串流目标码率和采集帧率上限
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub stream_qualities: HashMap<u32, StreamQuality>,
     /// 记忆对该设备最近使用的全局热键透传状态
     #[serde(default)]
     pub capture_hotkeys: Option<bool>,
