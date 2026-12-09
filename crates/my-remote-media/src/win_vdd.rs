@@ -1793,6 +1793,10 @@ mod imp {
             self.exclusive_mode
         }
 
+        pub fn is_installing(&self) -> bool {
+            self.driver_installing
+        }
+
         pub fn last_preferred_size(&self) -> Option<(u32, u32)> {
             self.last_preferred_size
         }
@@ -1919,10 +1923,10 @@ mod imp {
             if self.closed {
                 bail!("远控会话已结束，取消启用独占虚拟屏");
             }
-            if let Some((w, h)) = preferred_size {
-                if (800..=7680).contains(&w) && (600..=4320).contains(&h) {
-                    self.last_preferred_size = Some((w, h));
-                }
+            let valid_preferred = preferred_size
+                .filter(|&(w, h)| (800..=7680).contains(&w) && (600..=4320).contains(&h));
+            if let Some(sz) = valid_preferred {
+                self.last_preferred_size = Some(sz);
             }
             let _ = self.reconcile_live_state();
             if !query_driver_status().is_ready() {
@@ -1930,9 +1934,75 @@ mod imp {
                 self.last_notice = Some(msg.to_string());
                 bail!("{msg}");
             }
+            let need_refresh_for_preferred = valid_preferred
+                .is_some_and(|sz| !inspect_parsec_vdd_config(Some(sz)).presets_ok);
+
             if self.exclusive_mode {
                 if has_active_parsec_primary_path() {
-                    self.last_notice = Some("当前已处于「仅使用虚拟屏」模式".to_string());
+                    if !need_refresh_for_preferred {
+                        self.last_notice = Some("当前已处于「仅使用虚拟屏」模式".to_string());
+                        return Ok(());
+                    }
+                    // 已在独占虚拟屏，但目标自定义分辨率（如中途将窗口移到 MacBook 屏）不在旧虚拟屏枚举表中：
+                    // 更新注册表 0 号槽后热挂载一块新虚拟屏并先切过去再卸载旧虚拟屏，全程零回切物理屏闪烁！
+                    let Some((pw, ph)) = valid_preferred else {
+                        return Ok(());
+                    };
+                    if let Err(e) = configure_parsec_vdd_driver(Some((pw, ph)), false) {
+                        tracing::warn!("刷新自定义虚拟屏预置 {pw}×{ph} 失败: {e:#}");
+                    }
+                    let before_targets = list_available_parsec_targets();
+                    let new_guard = match VirtualDisplayGuard::plug_in() {
+                        Ok(g) => g,
+                        Err(e) => {
+                            self.last_notice = Some(format!("刷新虚拟屏分辨率挂载失败: {e:#}"));
+                            return Err(e);
+                        }
+                    };
+                    let deadline = Instant::now() + Duration::from_millis(2800);
+                    let mut chosen_target: Option<TargetKey> = None;
+                    while Instant::now() < deadline {
+                        let cur_targets = list_available_parsec_targets();
+                        if let Some(&new_t) = cur_targets.difference(&before_targets).next() {
+                            chosen_target = Some(new_t);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    let Some(target) = chosen_target else {
+                        drop(new_guard);
+                        let msg = "刷新虚拟屏分辨率时未检测到新显示路径，请重试";
+                        self.last_notice = Some(msg.to_string());
+                        bail!("{msg}");
+                    };
+                    let Some(path) = pick_path_for_target(target) else {
+                        drop(new_guard);
+                        let msg = "刷新虚拟屏分辨率时未找到可用输出路径";
+                        self.last_notice = Some(msg.to_string());
+                        bail!("{msg}");
+                    };
+                    if let Err(e) = apply_single_exclusive_path(path) {
+                        drop(new_guard);
+                        self.last_notice = Some(format!("刷新虚拟屏模式切换失败: {e:#}"));
+                        return Err(e);
+                    }
+                    let settle_deadline = Instant::now() + Duration::from_millis(2200);
+                    while Instant::now() < settle_deadline {
+                        if count_active_unique_desktops() >= 1
+                            && count_active_non_parsec_paths() == 0
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                    // 先把新守卫接管独占主屏后再释放旧守卫，避免物理屏回闪
+                    let old_guards = std::mem::replace(&mut self.guards, vec![new_guard]);
+                    drop(old_guards);
+                    self.last_notice = Some(format!(
+                        "已更新虚拟屏分辨率预置并适配 {pw}×{ph}（断开自动恢复原显示器）"
+                    ));
+                    tracing::info!("已无闪切刷新独占 Parsec 虚拟屏以支持 {pw}×{ph}");
                     return Ok(());
                 }
                 tracing::warn!("独占虚拟屏状态与系统主屏不一致，清理残留句柄后重新挂载");
@@ -1952,6 +2022,7 @@ mod imp {
                 && non_parsec_active == 0
                 && self.guards.is_empty()
                 && !should_auto_replace_primary_with_parsec_vdd()
+                && !need_refresh_for_preferred
             {
                 let cfg_diag = inspect_parsec_vdd_config(preferred_size);
                 self.last_notice = Some(if !cfg_diag.is_fully_configured() {
@@ -2355,6 +2426,10 @@ mod imp {
         pub fn set_notice(&mut self, _notice: Option<String>) {}
 
         pub fn is_exclusive(&self) -> bool {
+            false
+        }
+
+        pub fn is_installing(&self) -> bool {
             false
         }
 

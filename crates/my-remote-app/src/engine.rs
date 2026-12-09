@@ -221,6 +221,8 @@ pub struct ConnectedSessionInfo {
     pub privacy_state: Option<RemotePrivacyState>,
     /// 远端会话虚拟显示器与 HDR 状态（由 v14+ 被控端控制流实时推送）
     pub virtual_display_state: Option<RemoteVirtualDisplayState>,
+    /// 记忆偏好：下次连接该设备时是否自动启用「仅用虚拟屏」并匹配主控端本机分辨率
+    pub auto_exclusive_virtual_display: bool,
     /// 被控端是否协商了 v15+ 副屏分辨率与带目标尺寸虚拟副屏控制
     pub supports_secondary_resolution: bool,
     pub monitors: Vec<RemoteMonitor>,
@@ -353,6 +355,12 @@ pub enum EngineCommand {
     RestoreRemoteDisplay,
     /// 控制远端 Windows 虚拟显示器（独占虚拟主屏 / 新增扩展虚拟副屏 / 关闭恢复 / 远程安装驱动）
     VirtualDisplayCommand(VirtualDisplayAction),
+    /// 切换并记忆当前设备的「连接时自动启用虚拟屏适配本机分辨率」偏好（开启时若当前未开虚拟屏则立即启用）
+    SetAutoExclusiveVirtualDisplay {
+        enabled: bool,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
     /// 实时切换指定远端副屏 (`display_id >= 2`，含虚拟扩展副屏与物理副屏) 的分辨率
     SetSecondaryDisplayResolution {
         display_id: u32,
@@ -1829,6 +1837,12 @@ async fn run_viewer_session_task(
             display_state: None,
             privacy_state: None,
             virtual_display_state: None,
+            auto_exclusive_virtual_display: !assisted
+                && !view_only
+                && remembered_peer
+                    .as_ref()
+                    .and_then(|p| p.auto_exclusive_virtual_display)
+                    .unwrap_or(false),
             supports_secondary_resolution: !assisted
                 && hello.protocol_version >= SECONDARY_DISPLAY_CONFIG_PROTOCOL_VERSION,
             monitors: Vec::new(),
@@ -2975,6 +2989,68 @@ async fn engine_loop(
                                 .try_send(ControlMsg::VirtualDisplayCommand(wire_action));
                         }
                     }
+                    EngineCommand::SetAutoExclusiveVirtualDisplay {
+                        enabled,
+                        width,
+                        height,
+                    } => {
+                        let peer_info = {
+                            let mut st = rt.state.lock().unwrap();
+                            if let SessionStatus::Connected(info) = &mut st.session_status {
+                                if !info.assisted && !info.view_only {
+                                    info.auto_exclusive_virtual_display = enabled;
+                                    let should_enable_now = enabled
+                                        && info.virtual_display_state.as_ref().is_some_and(|v| {
+                                            v.supported
+                                                && v.driver_ready
+                                                && !v.driver_installing
+                                                && (v.mode == VirtualDisplayMode::Off
+                                                    || (v.mode == VirtualDisplayMode::AutoFallback
+                                                        && width
+                                                            .zip(height)
+                                                            .is_some_and(|sz| sz != info.desktop_size)))
+                                        });
+                                    Some((
+                                        info.host_ip.clone(),
+                                        info.host_name.clone(),
+                                        info.host_os,
+                                        should_enable_now,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((ip, host_name, host_os, should_enable_now)) = peer_info {
+                            let os_hint = match host_os {
+                                PlatformOs::Windows => "Windows",
+                                PlatformOs::MacOs => "macOS",
+                                PlatformOs::Linux => "Linux",
+                                _ => "Other",
+                            };
+                            if rt.config.find_saved_peer_mut(&ip).is_none() {
+                                rt.config.upsert_saved_peer(&host_name, &ip, os_hint, None);
+                            }
+                            if let Some(p) = rt.config.find_saved_peer_mut(&ip) {
+                                p.auto_exclusive_virtual_display = Some(enabled);
+                                let _ = rt.config.save();
+                                rt.config.sync_to_service_config_if_present();
+                                rt.state.lock().unwrap().config = rt.config.clone();
+                            }
+                            rt.notify(GuiWake::StateChanged);
+                            if should_enable_now {
+                                if let Some(sess) = &rt.active_session {
+                                    let _ = sess.ctrl_tx.try_send(
+                                        ControlMsg::VirtualDisplayCommand(
+                                            VirtualDisplayAction::EnableExclusive { width, height },
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     EngineCommand::SetSecondaryDisplayResolution {
                         display_id,
                         width,
@@ -3541,6 +3617,7 @@ mod tests {
             display_state: None,
             privacy_state: None,
             virtual_display_state: None,
+            auto_exclusive_virtual_display: false,
             supports_secondary_resolution: true,
             monitors: Vec::new(),
             display_streams: HashMap::new(),

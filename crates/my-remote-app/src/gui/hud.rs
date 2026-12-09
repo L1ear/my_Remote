@@ -23,9 +23,35 @@ use egui::{
 };
 use my_remote_media::cursor_capture::ResolvedCursor;
 use my_remote_proto::{
-    ColorMode, InputEvent, LinkMode, PlatformOs, StandardCursor, StreamQuality,
+    ColorMode, InputEvent, LinkMode, PlatformOs, RemoteDisplayState, StandardCursor, StreamQuality,
     VirtualDisplayAction, VirtualDisplayMode,
 };
+
+/// 纯逻辑判定：在悬浮窗点击「适配本机 {mw}×{mh}」时，若远端当前显示器不支持该分辨率
+/// 且远端虚拟显示器驱动已就绪，则直接路由至「仅用虚拟屏」精确适配，避免物理屏降级模糊。
+pub(crate) fn should_route_match_local_via_vdd(
+    info: &ConnectedSessionInfo,
+    ds: &RemoteDisplayState,
+    local_px: (u32, u32),
+) -> bool {
+    if info.assisted || info.view_only {
+        return false;
+    }
+    let (mw, mh) = local_px;
+    if !(800..=7680).contains(&mw) || !(600..=4320).contains(&mh) {
+        return false;
+    }
+    let exact_supported = ds
+        .available_modes
+        .iter()
+        .any(|m| m.width == mw && m.height == mh);
+    if exact_supported {
+        return false;
+    }
+    info.virtual_display_state
+        .as_ref()
+        .is_some_and(|v| v.supported && v.driver_ready && !v.driver_installing)
+}
 use std::time::Duration;
 
 pub fn render_remote_hud(
@@ -2468,15 +2494,35 @@ fn render_display_popover(
                             if let Some((mw, mh)) = local_monitor_px {
                                 let label = format!("适配本机 {mw}×{mh}");
                                 let already = ds.current_width == mw && ds.current_height == mh;
-                                if compact_pill_btn(ui, &label, already, ACCENT_TEXT()).clicked() {
-                                    engine.send(EngineCommand::SetRemoteDisplayConfig {
-                                        width: Some(mw),
-                                        height: Some(mh),
-                                        scale_percent: None,
-                                        restore_on_disconnect: None,
-                                        drag_wireframe: None,
-                                    });
+                                let route_via_vdd =
+                                    should_route_match_local_via_vdd(info, ds, (mw, mh));
+                                let btn = compact_pill_btn(ui, &label, already, ACCENT_TEXT());
+                                if btn.clicked() {
+                                    if route_via_vdd {
+                                        engine.send(EngineCommand::VirtualDisplayCommand(
+                                            VirtualDisplayAction::EnableExclusive {
+                                                width: Some(mw),
+                                                height: Some(mh),
+                                            },
+                                        ));
+                                    } else {
+                                        engine.send(EngineCommand::SetRemoteDisplayConfig {
+                                            width: Some(mw),
+                                            height: Some(mh),
+                                            scale_percent: None,
+                                            restore_on_disconnect: None,
+                                            drag_wireframe: None,
+                                        });
+                                    }
                                 }
+                                let tip_text = if route_via_vdd {
+                                    format!(
+                                        "远端当前显示器不支持 {mw}×{mh}，点击将自动启用「仅用虚拟屏」精确适配（断开自动恢复原显示器）"
+                                    )
+                                } else {
+                                    format!("将远端主屏切换为本机分辨率 {mw}×{mh}")
+                                };
+                                widgets::tip(btn, &tip_text, None);
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 widgets::text(ui, "远端分辨率", semibold(12.0), TEXT_2());
@@ -2800,6 +2846,26 @@ fn render_display_popover(
                                     });
                                 }
                             });
+
+                            if !info.view_only {
+                                let mut auto_vdd = info.auto_exclusive_virtual_display;
+                                if widgets::toggle_row(
+                                    ui,
+                                    Icon::Monitor,
+                                    "连接时自动启用虚拟屏适配本机",
+                                    Some("下次连入该设备自动开启「仅用虚拟屏」并匹配本机分辨率"),
+                                    &mut auto_vdd,
+                                )
+                                .changed()
+                                {
+                                    ui_state.auto_vdd_triggered = true;
+                                    engine.send(EngineCommand::SetAutoExclusiveVirtualDisplay {
+                                        enabled: auto_vdd,
+                                        width: local_monitor_px.map(|(w, _)| w),
+                                        height: local_monitor_px.map(|(_, h)| h),
+                                    });
+                                }
+                            }
                         }
 
                         if let Some(notice) = &vdd.last_notice {

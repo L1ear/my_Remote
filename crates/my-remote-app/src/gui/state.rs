@@ -343,6 +343,8 @@ pub struct UiLocalState {
     pub capture_hotkeys: bool,
     pub persisted_scale_mode: ScaleMode,
     pub persisted_capture_hotkeys: bool,
+    /// 本次会话是否已完成「连接时自动启用虚拟屏适配本机分辨率」的一次性检测/触发
+    pub auto_vdd_triggered: bool,
     pub pan_mode: bool,
     pub pan_origin: [i32; 2],
     pub middle_dragging: bool,
@@ -396,6 +398,7 @@ impl UiLocalState {
             capture_hotkeys,
             persisted_scale_mode: scale_mode,
             persisted_capture_hotkeys: capture_hotkeys,
+            auto_vdd_triggered: false,
             pan_mode: false,
             pan_origin: [0, 0],
             middle_dragging: false,

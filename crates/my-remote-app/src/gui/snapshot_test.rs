@@ -224,6 +224,7 @@ fn mock_connected_info() -> ConnectedSessionInfo {
             primary_is_hdr: false,
             last_notice: None,
         }),
+        auto_exclusive_virtual_display: false,
         supports_secondary_resolution: true,
         monitors: Vec::new(),
         display_streams: Default::default(),
@@ -1740,4 +1741,97 @@ fn pollster_block_on<F: std::future::Future>(f: F) -> F::Output {
         .build()
         .unwrap()
         .block_on(f)
+}
+
+#[test]
+fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
+    // 1. SavedPeer 持久化字段向后兼容与往返序列化
+    let legacy_peer: crate::config::SavedPeer = serde_json::from_str(
+        r#"{"hostname":"WIN-BOX","virtual_ipv4":"10.126.126.2","os_hint":"Windows","last_rtt_ms":3.2}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_peer.auto_exclusive_virtual_display, None);
+
+    let mut saved_peer = legacy_peer;
+    saved_peer.auto_exclusive_virtual_display = Some(true);
+    let peer_json = serde_json::to_string(&saved_peer).unwrap();
+    let rt_peer: crate::config::SavedPeer = serde_json::from_str(&peer_json).unwrap();
+    assert_eq!(rt_peer.auto_exclusive_virtual_display, Some(true));
+
+    // 2. HUD 「适配本机」在物理屏不支持目标分辨率且虚拟屏就绪时应路由至虚拟屏
+    let mut info = mock_connected_info();
+    let ds = my_remote_proto::RemoteDisplayState {
+        current_width: 2560,
+        current_height: 1440,
+        current_refresh_hz: 100,
+        current_scale_percent: 100,
+        original_width: 2560,
+        original_height: 1440,
+        original_scale_percent: 100,
+        available_modes: vec![
+            my_remote_proto::DisplayModeInfo {
+                width: 2560,
+                height: 1440,
+                refresh_hz: 100,
+            },
+            my_remote_proto::DisplayModeInfo {
+                width: 1920,
+                height: 1200,
+                refresh_hz: 100,
+            },
+        ],
+        available_scales: vec![100, 125, 150, 200],
+        restore_on_disconnect: true,
+        supports_drag_wireframe: true,
+        drag_wireframe: false,
+        last_notice: None,
+    };
+    assert!(hud::should_route_match_local_via_vdd(&info, &ds, (3420, 2214)));
+    assert!(!hud::should_route_match_local_via_vdd(&info, &ds, (2560, 1440)));
+
+    info.view_only = true;
+    assert!(!hud::should_route_match_local_via_vdd(&info, &ds, (3420, 2214)));
+    info.view_only = false;
+    info.assisted = true;
+    assert!(!hud::should_route_match_local_via_vdd(&info, &ds, (3420, 2214)));
+    info.assisted = false;
+
+    // 3. 连接自动启用虚拟屏判定
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
+        None
+    );
+    info.auto_exclusive_virtual_display = true;
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
+        Some((3420, 2214))
+    );
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(true, true, &info, Some((3420, 2214))),
+        None
+    );
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(false, false, &info, Some((3420, 2214))),
+        None
+    );
+
+    // 无头兜底模式下若分辨率与本机不一致，也应触发一次精确适配；已一致或已独占则不再触发
+    info.desktop_size = (1920, 1080);
+    info.virtual_display_state.as_mut().unwrap().mode =
+        my_remote_proto::VirtualDisplayMode::AutoFallback;
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
+        Some((3420, 2214))
+    );
+    info.desktop_size = (3420, 2214);
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
+        None
+    );
+    info.virtual_display_state.as_mut().unwrap().mode =
+        my_remote_proto::VirtualDisplayMode::Exclusive;
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
+        None
+    );
 }

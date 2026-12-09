@@ -32,7 +32,7 @@ use crate::win_kbd_hook::{HookLocalAction, WinKeyboardHook};
 use anyhow::Result;
 use display_tabs::DisplayTabAction;
 use ipc::WebIpcCommand;
-use my_remote_proto::{InputEvent, MouseButton};
+use my_remote_proto::{InputEvent, MouseButton, VirtualDisplayAction, VirtualDisplayMode};
 use state::{AppearanceState, ThemeMode, UiLocalState, WindowCmd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +48,35 @@ const APP_TITLE: &str = "Lucidesk 澄屏 · 跨平台 4:4:4 P2P 远程桌面";
 
 pub fn is_light_theme() -> bool {
     theme::is_light()
+}
+
+/// 纯逻辑判定：连入远端设备且收到首份虚拟显示器状态后，是否应按设备记忆偏好自动启用
+/// 「仅用虚拟屏」并匹配主控端当前显示器的物理像素分辨率。
+pub(crate) fn should_trigger_auto_exclusive_vdd(
+    already_triggered: bool,
+    is_primary_window: bool,
+    info: &ConnectedSessionInfo,
+    local_monitor_px: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    if already_triggered || !is_primary_window || info.assisted || info.view_only {
+        return None;
+    }
+    if !info.auto_exclusive_virtual_display {
+        return None;
+    }
+    let (mw, mh) = local_monitor_px?;
+    if !(800..=7680).contains(&mw) || !(600..=4320).contains(&mh) {
+        return None;
+    }
+    let vdd = info.virtual_display_state.as_ref()?;
+    if !vdd.supported || !vdd.driver_ready || vdd.driver_installing {
+        return None;
+    }
+    match vdd.mode {
+        VirtualDisplayMode::Off => Some((mw, mh)),
+        VirtualDisplayMode::AutoFallback if info.desktop_size != (mw, mh) => Some((mw, mh)),
+        _ => None,
+    }
 }
 
 fn load_window_icon() -> Option<WinitIcon> {
@@ -1569,6 +1598,31 @@ impl HybridGuiController {
                         .current_monitor()
                         .or_else(|| sess.window.primary_monitor())
                         .map(|m| (m.size().width, m.size().height));
+                    if !sess.ui_state.auto_vdd_triggered
+                        && sess.ui_state.remote_monitor_id.is_none()
+                        && info.virtual_display_state.is_some()
+                        && local_monitor_px.is_some()
+                    {
+                        sess.ui_state.auto_vdd_triggered = true;
+                        if let Some((mw, mh)) = should_trigger_auto_exclusive_vdd(
+                            false,
+                            true,
+                            info,
+                            local_monitor_px,
+                        ) {
+                            tracing::info!(
+                                "按设备记忆偏好自动启用独占虚拟屏并适配本机分辨率 {}×{}",
+                                mw,
+                                mh
+                            );
+                            self.engine.send(EngineCommand::VirtualDisplayCommand(
+                                VirtualDisplayAction::EnableExclusive {
+                                    width: Some(mw),
+                                    height: Some(mh),
+                                },
+                            ));
+                        }
+                    }
                     let prev_scale_mode = sess.ui_state.scale_mode;
                     let prev_capture_hotkeys = sess.ui_state.capture_hotkeys;
                     sess.ui_state.window_maximized = sess.window.is_maximized();

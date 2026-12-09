@@ -815,8 +815,99 @@ async fn session(
                     let fb = current_fallback();
                     let ctrl_ref = display_ctrl_for_ctrl.clone();
                     let need_idr = req_w.is_some() || req_h.is_some() || scale_percent.is_some();
-                    #[cfg_attr(not(windows), allow(unused_mut))]
-                    let mut snap = tokio::task::spawn_blocking(move || {
+                    #[cfg(windows)]
+                    let (mut snap, auto_vdd_updates) = {
+                        let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                        let cat_ref = display_catalog_for_ctrl.clone();
+                        let priv_ref = privacy_ctrl_for_ctrl.clone();
+                        let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
+                        let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                        let allow_auto_vdd = client_supports_v14;
+                        tokio::task::spawn_blocking(move || {
+                            if allow_auto_vdd {
+                                if let Some((tw, th)) = req_w.zip(req_h) {
+                                    let cur_modes =
+                                        ctrl_ref.lock().unwrap().snapshot(fb).available_modes;
+                                    let vdd_installing = vdd_ref.lock().unwrap().is_installing();
+                                    let vdd_ready =
+                                        my_remote_media::win_vdd::query_driver_status().is_ready();
+                                    if should_auto_enable_vdd_for_resolution(
+                                        Some((tw, th)),
+                                        &cur_modes,
+                                        vdd_ready,
+                                        vdd_installing,
+                                    ) {
+                                        tracing::info!(
+                                            "远端当前显示器不支持 {tw}×{th} 且虚拟显示器驱动已就绪，自动切入「仅用虚拟屏」精确适配..."
+                                        );
+                                        let enabled = {
+                                            let mut guard = vdd_ref.lock().unwrap();
+                                            match guard.enable_exclusive(auto_flag, Some((tw, th))) {
+                                                Ok(()) => {
+                                                    guard.set_notice(Some(format!(
+                                                        "当前物理屏不支持 {tw}×{th}，已自动切入「仅用虚拟屏」精确适配（断开自动恢复原显示器）"
+                                                    )));
+                                                    true
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(
+                                                        "自动切入虚拟屏适配 {tw}×{th} 失败，回退至当前显示器: {e:#}"
+                                                    );
+                                                    false
+                                                }
+                                            }
+                                        };
+                                        if enabled {
+                                            priv_ref.lock().unwrap().refresh_curtain_now();
+                                            let first = ctrl_ref.lock().unwrap().apply_config(
+                                                Some(tw),
+                                                Some(th),
+                                                scale_percent,
+                                                restore_on_disconnect,
+                                                drag_wireframe,
+                                                fb,
+                                            );
+                                            let disp_snap = if (
+                                                first.current_width,
+                                                first.current_height,
+                                            ) != (tw, th)
+                                            {
+                                                std::thread::sleep(Duration::from_millis(220));
+                                                ctrl_ref.lock().unwrap().apply_config(
+                                                    Some(tw),
+                                                    Some(th),
+                                                    scale_percent,
+                                                    restore_on_disconnect,
+                                                    drag_wireframe,
+                                                    fb,
+                                                )
+                                            } else {
+                                                first
+                                            };
+                                            let mon_list = monitors::refresh_catalog(&cat_ref);
+                                            let vdd_snap = vdd_ref.lock().unwrap().snapshot(
+                                                auto_flag,
+                                                hdr_ref.load(Ordering::Relaxed),
+                                            );
+                                            return (disp_snap, Some((vdd_snap, mon_list)));
+                                        }
+                                    }
+                                }
+                            }
+                            let disp_snap = ctrl_ref.lock().unwrap().apply_config(
+                                req_w,
+                                req_h,
+                                scale_percent,
+                                restore_on_disconnect,
+                                drag_wireframe,
+                                fb,
+                            );
+                            (disp_snap, None)
+                        })
+                        .await?
+                    };
+                    #[cfg(not(windows))]
+                    let snap = tokio::task::spawn_blocking(move || {
                         ctrl_ref.lock().unwrap().apply_config(
                             req_w,
                             req_h,
@@ -828,7 +919,23 @@ async fn session(
                     })
                     .await?;
                     #[cfg(windows)]
-                    if client_supports_v14 {
+                    let pushed_auto_vdd = if let Some((vdd_snap, mon_list)) = auto_vdd_updates {
+                        let cur_warn = primary_capture_warning_for_ctrl.lock().unwrap().clone();
+                        let vdd_snap = enrich_vdd_snapshot(vdd_snap, cur_warn);
+                        if !mon_list.is_empty() {
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::MonitorList(mon_list))
+                                .await;
+                        }
+                        let _ = ctrl_out_for_reader
+                            .send(ControlMsg::VirtualDisplayState(vdd_snap))
+                            .await;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(windows)]
+                    if !pushed_auto_vdd && client_supports_v14 {
                         if let Some((tw, th)) = req_w.zip(req_h) {
                             if (snap.current_width, snap.current_height) != (tw, th)
                                 && snap
@@ -858,12 +965,61 @@ async fn session(
                     tracing::info!("主控端请求一键恢复原始分辨率与 DPI 缩放");
                     let fb = current_fallback();
                     let ctrl_ref = display_ctrl_for_ctrl.clone();
+                    #[cfg(windows)]
+                    let (snap, restored_vdd_updates) = {
+                        let vdd_ref = vdd_ctrl_for_ctrl.clone();
+                        let cat_ref = display_catalog_for_ctrl.clone();
+                        let priv_ref = privacy_ctrl_for_ctrl.clone();
+                        let auto_flag = auto_vdd_for_ctrl.load(Ordering::Relaxed);
+                        let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                        let allow_vdd_restore = client_supports_v14;
+                        tokio::task::spawn_blocking(move || {
+                            let exited_vdd = if allow_vdd_restore
+                                && vdd_ref.lock().unwrap().is_exclusive()
+                            {
+                                if let Err(e) = vdd_ref.lock().unwrap().disable_all(false) {
+                                    tracing::warn!("恢复原始显示设置时退出独占虚拟屏异常: {e:#}");
+                                }
+                                priv_ref.lock().unwrap().refresh_curtain_now();
+                                true
+                            } else {
+                                false
+                            };
+                            let disp_snap = ctrl_ref.lock().unwrap().restore_original(fb);
+                            let updates = if exited_vdd {
+                                let mon_list = monitors::refresh_catalog(&cat_ref);
+                                let vdd_snap = vdd_ref
+                                    .lock()
+                                    .unwrap()
+                                    .snapshot(auto_flag, hdr_ref.load(Ordering::Relaxed));
+                                Some((vdd_snap, mon_list))
+                            } else {
+                                None
+                            };
+                            (disp_snap, updates)
+                        })
+                        .await?
+                    };
+                    #[cfg(not(windows))]
                     let snap = tokio::task::spawn_blocking(move || {
                         ctrl_ref.lock().unwrap().restore_original(fb)
                     })
                     .await?;
                     force_idr_ctrl.store(true, Ordering::Relaxed);
                     display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(windows)]
+                    if let Some((vdd_snap, mon_list)) = restored_vdd_updates {
+                        let cur_warn = primary_capture_warning_for_ctrl.lock().unwrap().clone();
+                        let vdd_snap = enrich_vdd_snapshot(vdd_snap, cur_warn);
+                        if !mon_list.is_empty() {
+                            let _ = ctrl_out_for_reader
+                                .send(ControlMsg::MonitorList(mon_list))
+                                .await;
+                        }
+                        let _ = ctrl_out_for_reader
+                            .send(ControlMsg::VirtualDisplayState(vdd_snap))
+                            .await;
+                    }
                     let _ = ctrl_out_for_reader
                         .send(ControlMsg::DisplayState(snap))
                         .await;
@@ -1914,6 +2070,28 @@ struct VideoSettings {
     baked_cursors: BakedCursorMap,
 }
 
+/// 纯逻辑判定：当主控端请求切换目标分辨率 `(tw, th)` 时，若当前显示器模式表中不存在精确匹配项，
+/// 且远端 Parsec 虚拟显示器驱动已就绪且未处于安装/重载中，则自动切入「仅用虚拟屏」精确适配，
+/// 避免把物理显示器降级为比例近似但模糊的低分辨率模式（如 3420×2214 -> 1920×1200）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn should_auto_enable_vdd_for_resolution(
+    requested: Option<(u32, u32)>,
+    available_modes: &[DisplayModeInfo],
+    vdd_driver_ready: bool,
+    vdd_installing: bool,
+) -> bool {
+    let Some((tw, th)) = requested else {
+        return false;
+    };
+    if !(800..=7680).contains(&tw) || !(600..=4320).contains(&th) {
+        return false;
+    }
+    if !vdd_driver_ready || vdd_installing {
+        return false;
+    }
+    !available_modes.iter().any(|m| m.width == tw && m.height == th)
+}
+
 fn enrich_vdd_snapshot(
     mut snap: RemoteVirtualDisplayState,
     capture_warn: Option<String>,
@@ -2917,5 +3095,66 @@ mod refine_sync_tests {
             "被拒绝的连接绝不应触发 ClientDisconnected 从而清掉当前正在受控提示"
         );
         Ok(())
+    }
+
+    #[test]
+    fn host_auto_vdd_for_resolution_triggers_only_when_unsupported_and_driver_ready() {
+        let physical_modes = vec![
+            DisplayModeInfo {
+                width: 2560,
+                height: 1440,
+                refresh_hz: 100,
+            },
+            DisplayModeInfo {
+                width: 1920,
+                height: 1200,
+                refresh_hz: 100,
+            },
+            DisplayModeInfo {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 100,
+            },
+        ];
+
+        // 物理屏不支持 MacBook 3420×2214 且虚拟屏驱动就绪 -> 应自动切入虚拟屏精确适配
+        assert!(should_auto_enable_vdd_for_resolution(
+            Some((3420, 2214)),
+            &physical_modes,
+            true,
+            false
+        ));
+        // 物理屏原生支持 2560×1440 -> 直接切物理屏，不启用虚拟屏
+        assert!(!should_auto_enable_vdd_for_resolution(
+            Some((2560, 1440)),
+            &physical_modes,
+            true,
+            false
+        ));
+        // 驱动未安装、正在重载或未请求分辨率时均不触发
+        assert!(!should_auto_enable_vdd_for_resolution(
+            Some((3420, 2214)),
+            &physical_modes,
+            false,
+            false
+        ));
+        assert!(!should_auto_enable_vdd_for_resolution(
+            Some((3420, 2214)),
+            &physical_modes,
+            true,
+            true
+        ));
+        assert!(!should_auto_enable_vdd_for_resolution(
+            None,
+            &physical_modes,
+            true,
+            false
+        ));
+        assert!(!should_auto_enable_vdd_for_resolution(
+            Some((640, 480)),
+            &physical_modes,
+            true,
+            false
+        ));
     }
 }

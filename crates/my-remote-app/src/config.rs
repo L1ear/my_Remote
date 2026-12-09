@@ -70,6 +70,9 @@ pub struct SavedPeer {
     /// 记忆上次控制该设备时设置的「拖窗仅显示线框」偏好
     #[serde(default)]
     pub drag_wireframe: Option<bool>,
+    /// 记忆对该设备是否开启「连接时自动启用虚拟屏适配本机分辨率」偏好
+    #[serde(default)]
+    pub auto_exclusive_virtual_display: Option<bool>,
     /// 私人网络设备持久 TLS 身份证书指纹（首次通过私人网络 CA 校验后自动钉扎，防止后续 IP 复用或中间人伪造）
     #[serde(default)]
     pub cert_fingerprint: Option<String>,
