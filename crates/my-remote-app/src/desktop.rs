@@ -1693,16 +1693,16 @@ async fn session(
                     );
                     let _ = ctrl_out_tx.blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
                     if auto_vdd_changed || vdd_reconciled {
+                        privacy_ctrl_for_watcher
+                            .lock()
+                            .unwrap()
+                            .refresh_curtain_now();
                         let packed = active_size_for_watcher.load(Ordering::Relaxed);
                         let fb = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
                         let disp_snap = display_ctrl_for_watcher.lock().unwrap().snapshot(fb);
                         let _ = ctrl_out_tx.blocking_send(ControlMsg::DisplayState(disp_snap));
-                    }
-                    if vdd_reconciled {
                         let mon_list = monitors::refresh_catalog(&display_catalog_for_watcher);
-                        if !mon_list.is_empty() {
-                            let _ = ctrl_out_tx.blocking_send(ControlMsg::MonitorList(mon_list));
-                        }
+                        let _ = ctrl_out_tx.blocking_send(ControlMsg::MonitorList(mon_list));
                     }
                 }
             }

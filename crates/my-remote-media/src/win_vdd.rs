@@ -196,8 +196,59 @@ pub fn should_restart_parsec_vda_for_config(
 /// Windows CCD 目标强制可用标志掩码（无真实物理显示器时，Windows 会通过
 /// `DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT | PATH | SYSTEM` 伪造一个 1024×768 模拟屏：
 /// DWM 帧率被限死在 ~13 FPS、无硬件光标平面、分辨率最高 1080p 且无 EDID/监视器路径）。
+pub const DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_SYSTEM: u32 = 0x0000_0010;
 pub const DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK: u32 =
-    0x0000_0004 | 0x0000_0008 | 0x0000_0010;
+    0x0000_0004 | 0x0000_0008 | DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_SYSTEM;
+
+/// 判断监视器名称或设备路径是否属于 Windows 通用无 EDID / 默认占位监视器（非真实物理屏 EDID）
+pub fn is_generic_nonpnp_monitor_descriptor(friendly_name: &str, device_path: &str) -> bool {
+    let path_lower = device_path.trim().to_ascii_lowercase();
+    let name_lower = friendly_name.trim().to_ascii_lowercase();
+    if path_lower.is_empty()
+        || path_lower.contains("default_monitor")
+        || path_lower.contains("noedid")
+        || path_lower.contains("nonpnp")
+        || path_lower.contains("ms_000")
+        || path_lower.contains("simulated")
+    {
+        return true;
+    }
+    name_lower == "default monitor" || name_lower == "generic non-pnp monitor"
+}
+
+/// 纯逻辑判定：CCD 活动路径是否属于 Windows 无头模拟兜底屏或已断连的强制占位屏（非真实物理显示器、非 IddCx 虚拟屏）。
+///
+/// 覆盖 Windows 10/11 物理关屏 / DP 掉 HPD 时的全部常见形态：
+/// 1. 活动路径但 `target_available == false`（Windows CCD 明确报告物理目标不可用/已断连）；
+/// 2. 带有 `DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_SYSTEM (0x10)` 的系统非持久无头模拟屏
+///    （即使 Windows 11 显示拓扑持久化缓存了上次关屏前的 EDID/名称，或挂了 `DISPLAY#Default_Monitor`）；
+/// 3. 带有 `FORCED_AVAILABILITY_BOOT | PATH` 且无有效 EDID、或为 `OUTPUT_TECHNOLOGY_OTHER` / 通用非 PnP 占位路径。
+pub fn is_simulated_headless_path_info(
+    target_available: bool,
+    status_flags: u32,
+    output_technology_is_other: bool,
+    edid_manufacture_id: u16,
+    edid_product_code_id: u16,
+    friendly_name: &str,
+    device_path: &str,
+) -> bool {
+    // 虚拟显示器（含 ParsecVDA 与第三方 IddCx）由专属分支判断，绝不混入 Windows 模拟屏
+    if is_virtual_display_descriptor(friendly_name) || is_virtual_display_descriptor(device_path) {
+        return false;
+    }
+    if !target_available {
+        return true;
+    }
+    if (status_flags & DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_SYSTEM) != 0 {
+        return true;
+    }
+    if (status_flags & DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK) == 0 {
+        return false;
+    }
+    output_technology_is_other
+        || (edid_manufacture_id == 0 && edid_product_code_id == 0)
+        || is_generic_nonpnp_monitor_descriptor(friendly_name, device_path)
+}
 
 /// 纯逻辑判定：CCD 活动目标是否属于 Windows 无头模拟兜底屏（非真实物理显示器、非 IddCx 虚拟屏）。
 pub fn is_simulated_headless_target_info(
@@ -207,13 +258,15 @@ pub fn is_simulated_headless_target_info(
     friendly_name: &str,
     device_path: &str,
 ) -> bool {
-    if (status_flags & DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK) == 0 {
-        return false;
-    }
-    edid_manufacture_id == 0
-        && edid_product_code_id == 0
-        && friendly_name.trim().is_empty()
-        && device_path.trim().is_empty()
+    is_simulated_headless_path_info(
+        true,
+        status_flags,
+        false,
+        edid_manufacture_id,
+        edid_product_code_id,
+        friendly_name,
+        device_path,
+    )
 }
 
 /// 判断 Windows 显示适配器或监视器描述字符串是否属于 Parsec 自家虚拟显示器驱动。
@@ -257,11 +310,10 @@ pub fn is_third_party_virtual_display_descriptor(text: &str) -> bool {
 mod imp {
     use super::{
         build_parsec_vdd_preset_modes, encode_remove_index_be, extract_custom_preset_mode,
-        is_parsec_display_descriptor, is_simulated_headless_target_info,
+        is_parsec_display_descriptor, is_simulated_headless_path_info,
         is_third_party_virtual_display_descriptor, is_virtual_display_descriptor,
         parsec_vdd_presets_satisfy, should_restart_parsec_vda_for_config, ParsecVddConfigStatus,
-        VirtualDisplayDriverStatus, ACTIVE_VDD_GUARD_COUNT,
-        DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK, LUCIDESK_VDD_CONFIG_REV,
+        VirtualDisplayDriverStatus, ACTIVE_VDD_GUARD_COUNT, LUCIDESK_VDD_CONFIG_REV,
         MAX_SESSION_VIRTUAL_DISPLAYS, VDD_IOCTL_ADD, VDD_IOCTL_REMOVE, VDD_IOCTL_UPDATE,
         VDD_IOCTL_VERSION,
     };
@@ -270,8 +322,8 @@ mod imp {
     use std::collections::HashSet;
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
     use windows::core::{GUID, PCWSTR};
@@ -288,10 +340,10 @@ mod imp {
         SetDisplayConfig, DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
-        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS,
-        QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
-        SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES,
+        SDC_APPLY, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
     };
     use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, LUID};
     use windows::Win32::Graphics::Dxgi::{
@@ -302,6 +354,10 @@ mod imp {
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
         FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
+    use windows::Win32::System::Power::{
+        PowerSettingRegisterNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+        POWERBROADCAST_SETTING,
+    };
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
         HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
@@ -311,6 +367,110 @@ mod imp {
     use windows::Win32::System::IO::{
         CancelIoEx, DeviceIoControl, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PBT_POWERSETTINGCHANGE, REGISTER_NOTIFICATION_FLAGS,
+    };
+
+    /// Windows 控制台显示器电源状态 GUID (`GUID_CONSOLE_DISPLAY_STATE`):
+    /// `{6FE69556-704A-47A0-8F24-C28D936FDA47}` — Data DWORD: `0=Off`, `1=On`, `2=Dimmed`。
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_values(
+        0x6fe6_9556,
+        0x704a,
+        0x47a0,
+        [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
+    );
+    const DEVICE_NOTIFY_CALLBACK_FLAG: u32 = 2;
+    const CONSOLE_DISPLAY_STATE_UNKNOWN: u8 = 255;
+    const CONSOLE_DISPLAY_STATE_OFF: u8 = 0;
+
+    static CONSOLE_DISPLAY_STATE: AtomicU8 = AtomicU8::new(CONSOLE_DISPLAY_STATE_UNKNOWN);
+    static CONSOLE_DISPLAY_OFF_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+    static POWER_MONITOR_EPOCH: OnceLock<Instant> = OnceLock::new();
+    static POWER_MONITOR_INIT: OnceLock<isize> = OnceLock::new();
+
+    fn power_monitor_now_ms() -> u64 {
+        let epoch = POWER_MONITOR_EPOCH.get_or_init(Instant::now);
+        (epoch.elapsed().as_millis() as u64).max(1)
+    }
+
+    unsafe extern "system" fn console_display_power_callback(
+        _context: *const c_void,
+        event_type: u32,
+        setting_ptr: *const c_void,
+    ) -> u32 {
+        if event_type == PBT_POWERSETTINGCHANGE && !setting_ptr.is_null() {
+            let setting = &*(setting_ptr.cast::<POWERBROADCAST_SETTING>());
+            if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting.DataLength >= 4 {
+                let data_ptr = std::ptr::addr_of!(setting.Data).cast::<u8>();
+                let bytes = std::slice::from_raw_parts(data_ptr, 4);
+                let state = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let state_u8 = state.min(2) as u8;
+                CONSOLE_DISPLAY_STATE.store(state_u8, Ordering::Release);
+                if state_u8 == CONSOLE_DISPLAY_STATE_OFF {
+                    let now_ms = power_monitor_now_ms();
+                    let _ = CONSOLE_DISPLAY_OFF_SINCE_MS.compare_exchange(
+                        0,
+                        now_ms,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                } else {
+                    CONSOLE_DISPLAY_OFF_SINCE_MS.store(0, Ordering::Release);
+                }
+            }
+        }
+        0
+    }
+
+    /// 进程级单次注册 Windows `GUID_CONSOLE_DISPLAY_STATE` 电源状态回调（无需 HWND 消息循环，支持 SYSTEM 服务与 GUI 进程）。
+    /// 注册成功后 Windows 会立即同步推送一次当前显示器开关态（`0=关闭 / 1=开启 / 2=调暗`）。
+    pub fn ensure_console_display_power_monitor() {
+        let _ = POWER_MONITOR_INIT.get_or_init(|| {
+            let _ = POWER_MONITOR_EPOCH.get_or_init(Instant::now);
+            let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+                Callback: Some(console_display_power_callback),
+                Context: std::ptr::null_mut(),
+            }));
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            let err = unsafe {
+                PowerSettingRegisterNotification(
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    REGISTER_NOTIFICATION_FLAGS(DEVICE_NOTIFY_CALLBACK_FLAG),
+                    HANDLE((params as *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast::<c_void>()),
+                    &mut handle,
+                )
+            };
+            if err.0 != 0 {
+                tracing::debug!(
+                    "注册 GUID_CONSOLE_DISPLAY_STATE 电源通知未成功 (code={})，将依靠 DXGI/CCD 检测",
+                    err.0
+                );
+                0
+            } else {
+                handle as isize
+            }
+        });
+    }
+
+    /// 查询 Windows 当前是否报告控制台显示器处于关闭态 (`PowerMonitorOff`)
+    pub fn is_console_display_off() -> bool {
+        ensure_console_display_power_monitor();
+        CONSOLE_DISPLAY_STATE.load(Ordering::Acquire) == CONSOLE_DISPLAY_STATE_OFF
+    }
+
+    /// 若控制台显示器处于关闭态，返回已持续关闭的时长
+    pub fn console_display_off_duration() -> Option<Duration> {
+        ensure_console_display_power_monitor();
+        if CONSOLE_DISPLAY_STATE.load(Ordering::Acquire) != CONSOLE_DISPLAY_STATE_OFF {
+            return None;
+        }
+        let since = CONSOLE_DISPLAY_OFF_SINCE_MS.load(Ordering::Acquire);
+        if since == 0 {
+            return Some(Duration::ZERO);
+        }
+        let now = power_monitor_now_ms();
+        Some(Duration::from_millis(now.saturating_sub(since)))
+    }
 
     /// Display adapter device setup class GUID: `{4d36e968-e325-11ce-bfc1-08002be10318}`
     const GUID_DEVCLASS_DISPLAY: GUID = GUID::from_values(
@@ -821,6 +981,60 @@ mod imp {
         None
     }
 
+    /// 判断指定 Windows GDI 显示器设备名（如 `\\.\DISPLAY2`）是否属于 Parsec 自家虚拟显示器驱动。
+    pub fn is_parsec_display_device_name(device_name: &[u16; 32]) -> bool {
+        let target_str = utf16_z_to_string(device_name);
+        if target_str.is_empty() {
+            return false;
+        }
+        unsafe {
+            let mut idx = 0u32;
+            loop {
+                let mut dd = DISPLAY_DEVICEW {
+                    cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
+                if !EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0).as_bool() {
+                    break;
+                }
+                idx += 1;
+                let name = utf16_z_to_string(&dd.DeviceName);
+                if !name.eq_ignore_ascii_case(&target_str) {
+                    continue;
+                }
+                let adapter_str = utf16_z_to_string(&dd.DeviceString);
+                let adapter_id = utf16_z_to_string(&dd.DeviceID);
+                if is_parsec_display_descriptor(&adapter_str)
+                    || is_parsec_display_descriptor(&adapter_id)
+                {
+                    return true;
+                }
+                let mut mon_idx = 0u32;
+                loop {
+                    let mut mon = DISPLAY_DEVICEW {
+                        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                        ..Default::default()
+                    };
+                    if !EnumDisplayDevicesW(PCWSTR(dd.DeviceName.as_ptr()), mon_idx, &mut mon, 0)
+                        .as_bool()
+                    {
+                        break;
+                    }
+                    mon_idx += 1;
+                    let mon_str = utf16_z_to_string(&mon.DeviceString);
+                    let mon_id = utf16_z_to_string(&mon.DeviceID);
+                    if is_parsec_display_descriptor(&mon_str)
+                        || is_parsec_display_descriptor(&mon_id)
+                    {
+                        return true;
+                    }
+                }
+                break;
+            }
+        }
+        false
+    }
+
     pub fn is_third_party_virtual_display_device_name(device_name: &[u16; 32]) -> bool {
         third_party_virtual_display_name(device_name).is_some()
     }
@@ -1083,6 +1297,7 @@ mod imp {
         alive: Arc<AtomicBool>,
         created_at: Instant,
         heartbeat: Option<JoinHandle<()>>,
+        restore_topology: Option<SavedDisplayTopology>,
     }
 
     impl VirtualDisplayGuard {
@@ -1222,6 +1437,7 @@ mod imp {
                 alive,
                 created_at: Instant::now(),
                 heartbeat,
+                restore_topology: None,
             })
         }
 
@@ -1240,6 +1456,15 @@ mod imp {
 
     impl Drop for VirtualDisplayGuard {
         fn drop(&mut self) {
+            if let Some(saved) = self.restore_topology.take() {
+                if !super::is_driver_reload_in_progress() {
+                    if let Err(e) = restore_ccd_topology(&saved) {
+                        tracing::debug!(
+                            "自动虚拟屏退出时恢复原显示器拓扑未完成（原物理屏可能仍关闭）: {e:#}"
+                        );
+                    }
+                }
+            }
             self.stop.store(true, Ordering::Release);
             if let Some(join) = self.heartbeat.take() {
                 let _ = join.join();
@@ -1362,13 +1587,32 @@ mod imp {
         }
     }
 
-    fn is_simulated_headless_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
-        if (path.targetInfo.statusFlags & DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK) == 0 {
-            return false;
+    fn is_microsoft_basic_display_adapter(adapter_id: LUID) -> bool {
+        unsafe {
+            let mut info = DISPLAYCONFIG_ADAPTER_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+                    size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+                    adapterId: adapter_id,
+                    id: 0,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut info.header) != 0 {
+                return false;
+            }
+            let path = utf16_z_to_string(&info.adapterDevicePath).to_ascii_lowercase();
+            path.contains("basicdisplay") || path.contains("msbdd") || path.contains("ven_1414")
         }
+    }
+
+    fn is_simulated_headless_path(path: &DISPLAYCONFIG_PATH_INFO) -> bool {
         if is_parsec_target(path.targetInfo.adapterId, path.targetInfo.id) {
             return false;
         }
+        let target_available = path.targetInfo.targetAvailable.as_bool();
+        let output_tech_is_other =
+            path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER;
         unsafe {
             let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -1380,20 +1624,34 @@ mod imp {
                 ..Default::default()
             };
             if DisplayConfigGetDeviceInfo(&mut info.header) != 0 {
-                return true;
+                return !target_available
+                    || (path.targetInfo.statusFlags
+                        & super::DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_MASK)
+                        != 0;
             }
             let friendly = utf16_z_to_string(&info.monitorFriendlyDeviceName);
             let dev_path = utf16_z_to_string(&info.monitorDevicePath);
             if is_virtual_display_descriptor(&friendly) || is_virtual_display_descriptor(&dev_path) {
                 return false;
             }
-            is_simulated_headless_target_info(
+            if is_simulated_headless_path_info(
+                target_available,
                 path.targetInfo.statusFlags,
+                output_tech_is_other,
                 info.edidManufactureId,
                 info.edidProductCodeId,
                 &friendly,
                 &dev_path,
-            )
+            ) {
+                return true;
+            }
+            // 本机拥有独立/核显物理 GPU，但当前非虚拟屏主输出却掉进了 Microsoft Basic Display Driver（典型无头回退态）
+            if is_microsoft_basic_display_adapter(path.targetInfo.adapterId)
+                && detect_preferred_hardware_gpu_vendor_id().is_some()
+            {
+                return true;
+            }
+            false
         }
     }
 
@@ -1513,12 +1771,34 @@ mod imp {
         primary_has_third_party
     }
 
+    /// 检查 Windows CCD 是否存在至少一条活动的主显示器路径（若 `QueryDisplayConfig` 明确返回 0 条活动路径则返回 `false`）
+    pub fn has_active_ccd_primary_path() -> bool {
+        let Ok((paths, modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
+            return true;
+        };
+        if paths.is_empty() {
+            return false;
+        }
+        if modes.is_empty() {
+            return true;
+        }
+        paths.iter().any(|p| {
+            let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx as usize };
+            modes.get(idx).is_some_and(|m| {
+                m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && {
+                    let pos = unsafe { m.Anonymous.sourceMode.position };
+                    pos.x == 0 && pos.y == 0
+                }
+            })
+        })
+    }
+
     /// 判断当前主屏是否需要被自动无头虚拟屏兜底接管（Windows 13 FPS 模拟屏，或无物理屏时被第三方远控虚拟屏独占）
     pub fn should_auto_replace_primary_with_parsec_vdd() -> bool {
         is_primary_display_simulated_headless() || is_primary_display_third_party_virtual_only()
     }
 
-    fn has_active_parsec_primary_path() -> bool {
+    pub fn has_active_parsec_primary_path() -> bool {
         let Ok((paths, modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
             return false;
         };
@@ -1532,6 +1812,33 @@ mod imp {
             });
             is_primary && is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id)
         })
+    }
+
+    /// 若当前已挂载有 Parsec 虚拟显示器目标但尚未接管 `(0, 0)` 主屏（例如锁屏 `Winlogon` 下挂屏后刚解锁回到 `Default` 桌面），
+    /// 直接通过 CCD 将其提升为独占主屏，避免重复挂载第二块虚拟屏。
+    pub fn activate_existing_parsec_primary() -> bool {
+        if has_active_parsec_primary_path() {
+            return true;
+        }
+        let Some(target) = list_available_parsec_targets().into_iter().next() else {
+            return false;
+        };
+        let Some(path) = pick_path_for_target(target) else {
+            return false;
+        };
+        if let Err(e) = apply_single_exclusive_path(path) {
+            tracing::warn!("将已挂载的 Parsec 虚拟屏提升为主屏失败: {e:#}");
+            return false;
+        }
+        let settle_deadline = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < settle_deadline {
+            if has_active_parsec_primary_path() {
+                std::thread::sleep(Duration::from_millis(100));
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        has_active_parsec_primary_path()
     }
 
     fn list_available_parsec_targets() -> HashSet<TargetKey> {
@@ -1678,14 +1985,42 @@ mod imp {
         }
     }
 
-    /// 无头兜底专用：挂载一块 Parsec 虚拟显示器并确保其接管 `(0, 0)` 主屏（彻底替代 Windows 13 FPS 模拟屏、第三方冲突虚拟屏或无输出黑屏）。
+    fn count_active_real_physical_paths() -> usize {
+        let Ok((paths, _)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) else {
+            return 0;
+        };
+        paths
+            .iter()
+            .filter(|p| {
+                !is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id)
+                    && !is_simulated_headless_path(p)
+                    && !is_third_party_virtual_path(p)
+            })
+            .count()
+    }
+
+    /// 无头兜底专用：挂载一块 Parsec 虚拟显示器并确保其接管 `(0, 0)` 主屏（彻底替代 Windows 13 FPS 模拟屏、第三方冲突虚拟屏、已关机物理屏或无输出黑屏）。
     pub fn plug_in_and_activate_primary() -> Result<VirtualDisplayGuard> {
         let can_restart = list_available_parsec_targets().is_empty();
         let _ = configure_parsec_vdd_driver(None, can_restart);
+        let replacing_simulated = is_primary_display_simulated_headless();
         let replacing_third_party = is_primary_display_third_party_virtual_only();
+        // 若当前仍存在活动物理显示器路径（例如 HDMI/DP 物理关屏后显卡仍保持 EDID 握手），
+        // 预先快照其 CCD 拓扑，在本次自动虚拟屏 Drop 退出时尽最大努力还原原显示器布局。
+        let saved_physical_topology = if !replacing_simulated
+            && !replacing_third_party
+            && count_active_real_physical_paths() > 0
+        {
+            query_ccd(QDC_ONLY_ACTIVE_PATHS)
+                .ok()
+                .filter(|(p, _)| !p.is_empty())
+                .map(|(paths, modes)| SavedDisplayTopology { paths, modes })
+        } else {
+            None
+        };
 
         let before_targets = list_available_parsec_targets();
-        let guard = VirtualDisplayGuard::plug_in()?;
+        let mut guard = VirtualDisplayGuard::plug_in()?;
 
         let deadline = Instant::now() + Duration::from_millis(2800);
         let mut chosen_target: Option<TargetKey> = None;
@@ -1705,9 +2040,9 @@ mod imp {
             chosen_target = list_available_parsec_targets().into_iter().next();
         }
 
-        // 若替换的是 Windows 模拟屏，先给系统 400ms 窗口观察是否会自动撤掉模拟屏并提升 Parsec 为主屏；
-        // 若替换的是第三方虚拟屏（如 GameViewer/ToDesk），Windows 不会自动停用它，直接执行 CCD 独占切换！
-        if !replacing_third_party {
+        // 若替换的是 Windows 模拟屏或无输出，先给系统 400ms 窗口观察是否会自动撤掉模拟屏并提升 Parsec 为主屏；
+        // 若替换的是第三方虚拟屏或仍保持 EDID 的已关屏物理显示器，Windows 不会自动停用它，直接执行 CCD 独占切换！
+        if !replacing_third_party && saved_physical_topology.is_none() {
             let auto_promote_deadline = Instant::now() + Duration::from_millis(400);
             while Instant::now() < auto_promote_deadline {
                 if has_active_parsec_primary_path()
@@ -1725,6 +2060,7 @@ mod imp {
                 if let Err(e) = apply_single_exclusive_path(path) {
                     tracing::warn!("自动兜底切换 Parsec 虚拟屏为主屏返回异常: {e:#}");
                 } else {
+                    guard.restore_topology = saved_physical_topology;
                     let settle_deadline = Instant::now() + Duration::from_millis(2000);
                     while Instant::now() < settle_deadline {
                         if has_active_parsec_primary_path()
@@ -2347,7 +2683,21 @@ mod imp {
         None
     }
 
+    pub fn ensure_console_display_power_monitor() {}
+
+    pub fn is_console_display_off() -> bool {
+        false
+    }
+
+    pub fn console_display_off_duration() -> Option<std::time::Duration> {
+        None
+    }
+
     pub fn is_virtual_display_device_name(_device_name: &[u16; 32]) -> bool {
+        false
+    }
+
+    pub fn is_parsec_display_device_name(_device_name: &[u16; 32]) -> bool {
         false
     }
 
@@ -2368,6 +2718,18 @@ mod imp {
     }
 
     pub fn is_primary_display_third_party_virtual_only() -> bool {
+        false
+    }
+
+    pub fn has_active_ccd_primary_path() -> bool {
+        true
+    }
+
+    pub fn has_active_parsec_primary_path() -> bool {
+        false
+    }
+
+    pub fn activate_existing_parsec_primary() -> bool {
         false
     }
 
@@ -2495,9 +2857,12 @@ mod imp {
 }
 
 pub use imp::{
-    configure_parsec_vdd_driver, configure_parsec_vdd_driver_force,
+    activate_existing_parsec_primary, configure_parsec_vdd_driver,
+    configure_parsec_vdd_driver_force, console_display_off_duration,
     detect_preferred_hardware_gpu_info, detect_preferred_hardware_gpu_vendor_id,
-    inspect_parsec_vdd_config, is_primary_display_simulated_headless,
+    ensure_console_display_power_monitor, has_active_ccd_primary_path,
+    has_active_parsec_primary_path, inspect_parsec_vdd_config, is_console_display_off,
+    is_parsec_display_device_name, is_primary_display_simulated_headless,
     is_primary_display_third_party_virtual_only, is_simulated_display_device_name,
     is_third_party_virtual_display_device_name, is_virtual_display_device_name,
     plug_in_and_activate_primary, query_driver_status, read_existing_custom_preset_mode,
@@ -2797,5 +3162,108 @@ mod tests {
             assert!(is_driver_reload_in_progress());
         }
         assert!(!is_driver_reload_in_progress());
+    }
+
+    #[test]
+    fn simulated_headless_path_detector_catches_unavailable_default_monitor_and_cached_edid() {
+        // 1. 物理显示器已断开/关机，Windows CCD 明确报告 targetAvailable == false
+        assert!(is_simulated_headless_path_info(
+            false,
+            0x01,
+            false,
+            0x10AC,
+            0xD0E6,
+            "DELL S2719DGF",
+            r"\\?\DISPLAY#DELD0E6#1&28a6823a&d&UID256"
+        ));
+
+        // 2. Windows 10/11 关屏后创建系统模拟屏并挂 Default_Monitor 占位路径
+        assert!(is_simulated_headless_path_info(
+            true,
+            0x11,
+            false,
+            0,
+            0,
+            "Default Monitor",
+            r"\\?\DISPLAY#Default_Monitor#4&1234"
+        ));
+
+        // 3. Windows 11 拓扑持久化在 FORCED_AVAILABILITY_SYSTEM (0x10) 下仍保留关屏前缓存 EDID
+        assert!(is_simulated_headless_path_info(
+            true,
+            0x11,
+            false,
+            0x10AC,
+            0xD0E6,
+            "DELL S2719DGF",
+            r"\\?\DISPLAY#DELD0E6#1&28a6823a&d&UID256"
+        ));
+
+        // 4. FORCED_AVAILABILITY_BOOT/PATH 且输出技术为 OTHER 或无 EDID 占位路径
+        assert!(is_simulated_headless_path_info(
+            true,
+            0x05,
+            true,
+            0x10AC,
+            0xD0E6,
+            "DELL",
+            r"\\?\DISPLAY#DELD0E6#1"
+        ));
+        assert!(is_simulated_headless_path_info(
+            true,
+            0x09,
+            false,
+            0,
+            0,
+            "",
+            r"\\?\DISPLAY#NOEDID#1"
+        ));
+
+        // 5. 正常亮屏物理显示器（targetAvailable=true 且无 FORCED_AVAILABILITY）绝不误判
+        assert!(!is_simulated_headless_path_info(
+            true,
+            0x01,
+            false,
+            0x10AC,
+            0xD0E6,
+            "DELL S2719DGF",
+            r"\\?\DISPLAY#DELD0E6#1&28a6823a&d&UID256"
+        ));
+        // 正常亮屏的老式无 EDID VGA 显示器（targetAvailable=true 且无 FORCED_AVAILABILITY）绝不误判
+        assert!(!is_simulated_headless_path_info(
+            true,
+            0x01,
+            false,
+            0,
+            0,
+            "",
+            r"\\?\DISPLAY#Default_Monitor#4&1234"
+        ));
+        // 虚拟显示器（Parsec 与第三方）由专属分支处理，绝不归类为 Windows 模拟屏
+        assert!(!is_simulated_headless_path_info(
+            false,
+            0x11,
+            true,
+            0x4123,
+            0,
+            "Parsec Virtual Display",
+            r"\\?\DISPLAY#PSCDD00#..."
+        ));
+        assert!(!is_simulated_headless_path_info(
+            true,
+            0x11,
+            false,
+            0,
+            0,
+            "GameViewer Virtual Display",
+            r"\\?\DISPLAY#GV0001#..."
+        ));
+    }
+
+    #[test]
+    fn console_display_power_monitor_queries_safely() {
+        ensure_console_display_power_monitor();
+        let _ = is_console_display_off();
+        let _ = console_display_off_duration();
     }
 }

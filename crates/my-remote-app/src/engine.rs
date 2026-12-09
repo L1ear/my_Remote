@@ -2284,7 +2284,7 @@ async fn exchange_desktop_hello(
     let (mut tx, mut rx) = conn.open_bi().await?;
     write_framed_msg(&mut tx, hello).await?;
     let welcome = timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(15),
         read_framed_msg_limited(&mut rx, 4096),
     )
     .await??;
