@@ -2,19 +2,54 @@ use super::icons::{self, Icon};
 use super::state::UiLocalState;
 use super::theme::*;
 use crate::engine::{ConnectedSessionInfo, EngineCommand, EngineHandle, RemoteDisplayStream};
-use egui::{pos2, vec2, Align2, Color32, CursorIcon, Id, Rect, Rounding, Sense, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align2, Color32, CursorIcon, Id, LayerId, Order, Painter, Rect, Rounding, Sense,
+    Stroke, Ui,
+};
+use winit::dpi::PhysicalPosition;
 
-const TAB_WIDTH: f32 = 72.0;
-const SEG_PAD: f32 = 2.0;
-pub(super) const TAB_HEIGHT: f32 = 26.0;
+pub(super) const PRIMARY_DISPLAY: u32 = 1;
+const MIN_TAB_WIDTH: f32 = 92.0;
+pub(super) const TAB_WIDTH: f32 = 144.0;
+const MENU_WIDTH: f32 = 34.0;
+pub(super) const TAB_HEIGHT: f32 = 32.0;
+const SCREEN_MENU: &str = "display_tab_screen_menu";
+
+struct StripLayout {
+    tabs: usize,
+    tab_width: f32,
+    menu: bool,
+}
+
+impl StripLayout {
+    fn new(shown: usize, hidden: bool, width: f32) -> Self {
+        let menu = (hidden || shown as f32 * MIN_TAB_WIDTH > width) && width >= MENU_WIDTH;
+        let available = width - if menu { MENU_WIDTH } else { 0.0 };
+        let tabs = shown.min((available / MIN_TAB_WIDTH) as usize);
+        let tab_width = (available / tabs.max(1) as f32).floor().min(TAB_WIDTH);
+        Self {
+            tabs,
+            tab_width,
+            menu,
+        }
+    }
+
+    fn width(&self) -> f32 {
+        self.tabs as f32 * self.tab_width + if self.menu { MENU_WIDTH } else { 0.0 }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DisplayTabAction {
-    Select(Option<u32>),
-    Detach(u32),
+    Select(u32),
+    Detach {
+        id: u32,
+        drop: Option<PhysicalPosition<i32>>,
+    },
+    Close(u32),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DisplayRequest {
     pub id: u32,
     serial: u64,
@@ -28,10 +63,17 @@ impl DisplayRequest {
     }
 }
 
+pub(super) struct DetachedDisplay {
+    pub id: u32,
+    pub request: Option<DisplayRequest>,
+    pub drop: Option<PhysicalPosition<i32>>,
+}
+
 #[derive(Default)]
 pub(super) struct DisplayTabs {
     pub selected: Option<DisplayRequest>,
-    pub detached: Vec<DisplayRequest>,
+    pub detached: Vec<DetachedDisplay>,
+    closed: Vec<u32>,
     serial: u64,
 }
 
@@ -40,26 +82,59 @@ impl DisplayTabs {
         !info.assisted && !info.monitors.is_empty()
     }
 
-    pub(super) fn select(&mut self, id: Option<u32>, engine: &EngineHandle) {
+    pub(super) fn selected_id(&self) -> u32 {
+        self.selected.map_or(PRIMARY_DISPLAY, |request| request.id)
+    }
+
+    pub(super) fn select(&mut self, id: u32, engine: &EngineHandle) {
+        self.closed.retain(|closed| *closed != id);
         if let Some(old) = self.selected.take() {
-            if Some(old.id) != id {
+            if old.id != id {
                 close_stream(old.id, engine);
             }
         }
-        self.selected = id.map(|id| self.open_stream(id, engine));
+        self.selected = (id != PRIMARY_DISPLAY).then(|| self.open_stream(id, engine));
     }
 
-    pub(super) fn detach(&mut self, id: u32, engine: &EngineHandle) {
-        if self.selected.is_some_and(|current| current.id == id) {
-            self.selected = None;
-        }
-        let request = self.open_stream(id, engine);
-        self.detached.push(request);
+    pub(super) fn detach(
+        &mut self,
+        id: u32,
+        drop: Option<PhysicalPosition<i32>>,
+        engine: &EngineHandle,
+    ) {
+        let request = (id != PRIMARY_DISPLAY).then(|| self.open_stream(id, engine));
+        self.detached.push(DetachedDisplay { id, request, drop });
     }
 
     pub(super) fn close_detached(&mut self, id: u32, engine: &EngineHandle) {
         self.detached.retain(|request| request.id != id);
-        close_stream(id, engine);
+        if id != PRIMARY_DISPLAY {
+            close_stream(id, engine);
+        }
+    }
+
+    pub(super) fn hide(&mut self, id: u32) {
+        if !self.closed.contains(&id) {
+            self.closed.push(id);
+        }
+    }
+
+    pub(super) fn promote(&mut self, id: u32, engine: &EngineHandle) {
+        if let Some(selected) = self.selected.take() {
+            close_stream(selected.id, engine);
+        }
+        let index = self
+            .detached
+            .iter()
+            .position(|display| display.id == id)
+            .expect("the replacement window has a detached display");
+        self.selected = self.detached.remove(index).request;
+    }
+
+    pub(super) fn alternate_tab(&self, id: u32, info: &ConnectedSessionInfo) -> Option<u32> {
+        self.displays(info)
+            .map(|(id, _)| id)
+            .find(|other| *other != id && !self.closed.contains(other) && !self.is_detached(*other))
     }
 
     pub(super) fn is_detached(&self, id: u32) -> bool {
@@ -78,14 +153,25 @@ impl DisplayTabs {
         }
     }
 
+    fn displays<'a>(
+        &self,
+        info: &'a ConnectedSessionInfo,
+    ) -> impl Iterator<Item = (u32, (u32, u32))> + 'a {
+        std::iter::once((PRIMARY_DISPLAY, info.desktop_size))
+            .chain(info.monitors.iter().map(|m| (m.id, (m.width, m.height))))
+    }
+
     pub(super) fn strip_width(&self, info: &ConnectedSessionInfo, width: f32) -> f32 {
-        let count = info.monitors.len() + 1;
-        let inner_avail = (width - SEG_PAD * 2.0).max(0.0);
-        let slots = (inner_avail / TAB_WIDTH).floor() as usize;
-        if slots == 0 {
-            return 0.0;
-        }
-        count.min(slots) as f32 * TAB_WIDTH + SEG_PAD * 2.0
+        let (shown, hidden) = self
+            .displays(info)
+            .fold((0, false), |(shown, hidden), (id, _)| {
+                if self.closed.contains(&id) {
+                    (shown, true)
+                } else {
+                    (shown + 1, hidden)
+                }
+            });
+        StripLayout::new(shown, hidden, width).width()
     }
 
     pub(super) fn render_styled(
@@ -96,181 +182,288 @@ impl DisplayTabs {
         action: &mut Option<DisplayTabAction>,
         dark_glass: bool,
     ) {
-        let inner_w = (rect.width() - SEG_PAD * 2.0).max(0.0);
-        let slots = (inner_w / TAB_WIDTH).floor() as usize;
-        if slots == 0 {
-            return;
-        }
-        let count = info.monitors.len() + 1;
-        let overflow = slots < count;
-        let visible = slots.saturating_sub(usize::from(overflow)).min(count);
-        let selected = self.selected.map(|request| request.id);
-        let mut displays: Vec<_> = std::iter::once((None, info.desktop_size))
-            .chain(
-                info.monitors
-                    .iter()
-                    .map(|m| (Some(m.id), (m.width, m.height))),
-            )
-            .collect();
-        if visible > 1 {
-            if let Some(index) = displays
-                .iter()
-                .position(|(id, _)| *id == selected && id.is_some())
-            {
-                if index >= visible {
-                    displays.swap(visible - 1, index);
-                }
+        let selected = self.selected_id();
+        let (mut displays, hidden): (Vec<_>, Vec<_>) = self
+            .displays(info)
+            .partition(|(id, _)| !self.closed.contains(id));
+        let layout = StripLayout::new(displays.len(), !hidden.is_empty(), rect.width());
+        let visible = layout.tabs;
+        if let Some(index) = displays.iter().position(|(id, _)| *id == selected) {
+            if visible > 0 && index >= visible {
+                displays.swap(visible - 1, index);
             }
         }
 
-        // Apple 分段控件外槽（深色态为内凹暗槽，浅色态为柔和浅灰槽）
-        let track_fill = if dark_glass {
-            Color32::from_black_alpha(84)
-        } else if is_light() {
-            Color32::from_rgb(228, 228, 234)
-        } else {
-            Color32::from_rgb(24, 24, 26)
-        };
-        let track_stroke = if dark_glass {
-            Stroke::new(0.8_f32, Color32::from_white_alpha(18))
-        } else if is_light() {
-            Stroke::NONE
-        } else {
-            Stroke::new(0.8_f32, Color32::from_white_alpha(14))
-        };
-        ui.painter()
-            .rect(rect, Rounding::same(8.0), track_fill, track_stroke);
-
-        let inner_h = (rect.height() - SEG_PAD * 2.0).max(16.0);
         for (index, &(id, size)) in displays.iter().take(visible).enumerate() {
             let tab = Rect::from_min_size(
-                rect.min + vec2(SEG_PAD + index as f32 * TAB_WIDTH, SEG_PAD),
-                vec2(TAB_WIDTH - 1.5, inner_h),
+                rect.min + vec2(index as f32 * layout.tab_width, 0.0),
+                vec2(layout.tab_width - 3.0, rect.height()),
             );
-            let label = format!("屏幕 {}", id.unwrap_or(1));
+            let label = format!("屏幕 {id}");
+            let detached = self.is_detached(id);
+            let can_detach =
+                !detached && (id != selected || self.alternate_tab(id, info).is_some());
+            let can_close = displays.len() > 1;
+            let close = close_rect(tab);
             let response = ui.interact(
-                tab,
+                if can_close {
+                    tab.with_max_x(close.left())
+                } else {
+                    tab
+                },
                 ui.make_persistent_id(("display_tab", id)),
-                Sense::click(),
+                if can_detach {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::click()
+                },
             );
             let is_selected = id == selected;
-            let detached = id.is_some_and(|id| self.is_detached(id));
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, is_selected, &label)
             });
 
-            if is_selected {
-                let (sel_bg, sel_stroke) = if dark_glass {
-                    (
-                        Color32::from_white_alpha(44),
-                        Stroke::new(0.8_f32, Color32::from_white_alpha(32)),
-                    )
-                } else if is_light() {
-                    (
-                        Color32::WHITE,
-                        Stroke::new(0.6_f32, Color32::from_black_alpha(18)),
-                    )
-                } else {
-                    (
-                        Color32::from_rgb(64, 64, 68),
-                        Stroke::new(0.6_f32, Color32::from_white_alpha(22)),
-                    )
-                };
-                ui.painter()
-                    .rect(tab, Rounding::same(6.0), sel_bg, sel_stroke);
-            } else if response.hovered() || response.has_focus() {
-                let hov = if dark_glass {
-                    Color32::from_white_alpha(18)
-                } else {
-                    hl(14)
-                };
-                ui.painter().rect_filled(tab, Rounding::same(6.0), hov);
-            }
-
-            let color = if dark_glass {
-                if is_selected {
-                    Color32::WHITE
-                } else {
-                    TEXT_2()
-                }
-            } else if is_selected {
-                TEXT()
-            } else {
-                TEXT_2()
-            };
-            let icon_col = if is_selected {
-                if dark_glass {
-                    Color32::WHITE
-                } else {
-                    ACCENT()
-                }
-            } else {
-                color
-            };
-            let icon = if detached {
-                Icon::OneToOne
-            } else {
-                Icon::Monitor
-            };
-            icons::paint(
+            let color = tab_text(is_selected, dark_glass);
+            paint_tab_background(
                 ui.painter(),
-                Rect::from_center_size(pos2(tab.left() + 14.0, tab.center().y), vec2(12.5, 12.5)),
-                icon,
-                icon_col,
+                tab,
+                is_selected,
+                response.hovered() || response.has_focus(),
+                dark_glass,
             );
-            ui.painter().text(
-                pos2(tab.left() + 25.0, tab.center().y),
-                Align2::LEFT_CENTER,
-                &label,
-                if is_selected { semibold(11.5) } else { font(11.5) },
-                color,
-            );
+            paint_tab_label(ui.painter(), tab, &label, is_selected, detached, dark_glass);
             if response.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                ui.ctx().set_cursor_icon(if can_detach {
+                    CursorIcon::Grab
+                } else {
+                    CursorIcon::PointingHand
+                });
             }
             if response.clicked() {
                 response.surrender_focus();
                 *action = Some(DisplayTabAction::Select(id));
             }
+            if response.is_pointer_button_down_on() {
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(Id::new("pressed_display_tab"), response.id);
+                });
+            }
+            if response.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let preview = Rect::from_min_size(pointer + vec2(14.0, 12.0), tab.size());
+                    let painter = ui.ctx().layer_painter(LayerId::new(
+                        Order::Tooltip,
+                        response.id.with("drag_preview"),
+                    ));
+                    painter.rect(
+                        preview,
+                        Rounding::same(8.0),
+                        RAISED(),
+                        Stroke::new(1.0_f32, BORDER()),
+                    );
+                    paint_tab_label(&painter, preview, &label, true, false, false);
+                }
+            }
+            if response.drag_stopped_by(egui::PointerButton::Primary) {
+                if let Some(pointer) = response
+                    .interact_pointer_pos()
+                    .filter(|p| !rect.expand(10.0).contains(*p))
+                {
+                    let ppp = ui.ctx().pixels_per_point();
+                    // A drop inside the original window uses the default adjacent monitor.
+                    let drop = (!ui.ctx().screen_rect().contains(pointer)).then(|| {
+                        PhysicalPosition::new(
+                            (pointer.x * ppp).round() as i32,
+                            (pointer.y * ppp).round() as i32,
+                        )
+                    });
+                    *action = Some(DisplayTabAction::Detach { id, drop });
+                }
+            }
             let hint = if detached {
                 " · 点击切到独立窗口"
-            } else if id.is_some() {
-                " · 右键可独立开窗"
+            } else if can_detach {
+                " · 拖出标签即可分窗"
             } else {
                 ""
             };
-            let tooltip = match id {
-                Some(_) => format!("{}×{}{hint}", size.0, size.1),
-                None => format!("远端主屏幕 · {}×{}", size.0, size.1),
-            };
+            let tooltip = format!("{}×{}{hint}", size.0, size.1);
             let response = response.on_hover_text(tooltip);
-            if let Some(id) = id.filter(|_| !detached) {
+            if can_detach {
                 response.context_menu(|ui| {
                     if ui.button("在独立窗口打开").clicked() {
-                        *action = Some(DisplayTabAction::Detach(id));
+                        *action = Some(DisplayTabAction::Detach { id, drop: None });
                         ui.close_menu();
                     }
                 });
             }
+            if can_close && close_button(ui, close, id, color) {
+                *action = Some(DisplayTabAction::Close(id));
+            }
         }
-        if overflow && slots > 0 {
-            let overflow_rect = Rect::from_min_size(
-                rect.min + vec2(SEG_PAD + visible as f32 * TAB_WIDTH, SEG_PAD),
-                vec2(TAB_WIDTH, inner_h),
+        if layout.menu {
+            let menu_rect = Rect::from_center_size(
+                pos2(
+                    rect.left() + visible as f32 * layout.tab_width + MENU_WIDTH * 0.5,
+                    rect.center().y,
+                ),
+                vec2(28.0, 24.0),
             );
-            ui.allocate_ui_at_rect(overflow_rect, |ui| {
-                ui.menu_button("更多屏幕", |ui| {
-                    for &(id, size) in displays.iter().skip(visible) {
-                        let label = format!("屏幕 {} · {}×{}", id.unwrap_or(1), size.0, size.1);
-                        if ui.selectable_label(id == selected, label).clicked() {
-                            *action = Some(DisplayTabAction::Select(id));
-                            ui.close_menu();
-                        }
-                    }
+            let reopen = !hidden.is_empty();
+            let glyph = if reopen { "+" } else { "⋯" };
+            let button = ui
+                .put(
+                    menu_rect,
+                    egui::Button::new(egui::RichText::new(glyph).font(semibold(19.0))).frame(false),
+                )
+                .on_hover_text(if reopen {
+                    "重新打开屏幕"
+                } else {
+                    "更多屏幕"
                 });
+            let menu_id = Id::new(SCREEN_MENU);
+            if button.clicked() {
+                ui.memory_mut(|memory| memory.toggle_popup(menu_id));
+            }
+            egui::popup_below_widget(ui, menu_id, &button, |ui| {
+                ui.set_min_width(148.0);
+                for &(id, size) in displays.iter().skip(visible).chain(&hidden) {
+                    let label = format!("屏幕 {id} · {}×{}", size.0, size.1);
+                    if ui.selectable_label(id == selected, label).clicked() {
+                        *action = Some(DisplayTabAction::Select(id));
+                        ui.memory_mut(|memory| memory.close_popup());
+                    }
+                }
             });
         }
     }
+}
+
+fn tab_text(selected: bool, dark_glass: bool) -> Color32 {
+    match (selected, dark_glass) {
+        (true, true) => Color32::WHITE,
+        (false, true) => TEXT_2(),
+        (true, false) => TEXT(),
+        (false, false) => TEXT_2(),
+    }
+}
+
+fn paint_tab_background(
+    painter: &Painter,
+    tab: Rect,
+    selected: bool,
+    hover: bool,
+    dark_glass: bool,
+) {
+    let rounding = if dark_glass {
+        Rounding::same(7.0)
+    } else {
+        Rounding {
+            nw: 9.0,
+            ne: 9.0,
+            sw: 0.0,
+            se: 0.0,
+        }
+    };
+    if selected {
+        let fill = if dark_glass {
+            Color32::from_white_alpha(36)
+        } else if is_light() {
+            SURFACE()
+        } else {
+            RAISED()
+        };
+        let border = if dark_glass {
+            glass_stroke()
+        } else {
+            BORDER_STRONG()
+        };
+        painter.rect(tab, rounding, fill, Stroke::new(1.0_f32, border));
+    } else if hover {
+        painter.rect_filled(tab, rounding, hl(18));
+    } else {
+        let x = tab.right() + 1.0;
+        painter.line_segment(
+            [pos2(x, tab.center().y - 7.0), pos2(x, tab.center().y + 7.0)],
+            Stroke::new(1.0_f32, if dark_glass { glass_stroke() } else { BORDER() }),
+        );
+    }
+}
+
+fn paint_tab_label(
+    painter: &Painter,
+    tab: Rect,
+    label: &str,
+    selected: bool,
+    detached: bool,
+    dark_glass: bool,
+) {
+    let color = tab_text(selected, dark_glass);
+    let icon = if detached {
+        Icon::OneToOne
+    } else {
+        Icon::Monitor
+    };
+    icons::paint(
+        painter,
+        Rect::from_center_size(pos2(tab.left() + 15.0, tab.center().y), vec2(14.0, 14.0)),
+        icon,
+        if selected && !dark_glass {
+            ACCENT_TEXT()
+        } else {
+            color
+        },
+    );
+    painter.text(
+        pos2(tab.left() + 29.0, tab.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        if selected { semibold(12.5) } else { font(12.5) },
+        color,
+    );
+}
+
+fn close_rect(tab: Rect) -> Rect {
+    Rect::from_center_size(pos2(tab.right() - 14.0, tab.center().y), vec2(24.0, 24.0))
+}
+
+fn close_button(ui: &mut Ui, rect: Rect, id: u32, color: Color32) -> bool {
+    let button = ui
+        .interact(
+            rect,
+            ui.make_persistent_id(("close_display_tab", id)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("关闭屏幕 {id}"));
+    if button.hovered() {
+        ui.painter()
+            .rect_filled(rect.shrink(1.0), Rounding::same(5.0), hl(24));
+    }
+    icons::paint(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(12.0, 12.0)),
+        Icon::Close,
+        color,
+    );
+    button.clicked()
+}
+
+pub(super) fn render_detached(ui: &mut Ui, rect: Rect, id: u32) -> bool {
+    let tab = rect.with_max_x(rect.right() - 3.0);
+    paint_tab_background(ui.painter(), tab, true, false, false);
+    paint_tab_label(ui.painter(), tab, &format!("屏幕 {id}"), true, false, false);
+    close_button(ui, close_rect(tab), id, TEXT())
+}
+
+pub(super) fn is_dragging(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<Id>(Id::new("pressed_display_tab")))
+        .is_some_and(|id| ctx.dragged_id() == Some(id) || ctx.drag_stopped_id() == Some(id))
+}
+
+pub(super) fn is_menu_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.is_popup_open(Id::new(SCREEN_MENU)))
 }
 
 pub(super) fn render_waiting(
@@ -309,7 +502,7 @@ pub(super) fn render_waiting(
                         ui.label(egui::RichText::new(error).font(font(12.0)).color(TEXT_2()));
                         if ui.button("重试").clicked() {
                             ui_state.display_tab_action =
-                                Some(DisplayTabAction::Select(Some(request.id)));
+                                Some(DisplayTabAction::Select(request.id));
                         }
                     } else {
                         ui.horizontal(|ui| {

@@ -653,7 +653,7 @@ fn win11_chrome_disables_border_and_rounding_when_fullscreen_or_maximized() {
 }
 
 #[test]
-fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
+fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
     let snap = mock_populated_snapshot();
     let info = mock_multi_monitor_info();
     let engine = dummy_engine(snap.clone());
@@ -670,10 +670,10 @@ fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
                 system_dark: true,
             },
         );
-        // 避免受本机 %APPDATA% 真实用户偏好（如全屏自动隐藏/默认收起悬浮窗）污染测试确定性
+        // Explicit settings keep this independent of the user's saved HUD preferences.
         state.hud.expanded = true;
-        state.hud.auto_hide_fullscreen = false;
-        let mut run = |events| {
+        state.hud.auto_hide_fullscreen = true;
+        let run = |state: &mut state::UiLocalState, events| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -687,7 +687,7 @@ fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
                     render_session_overlay(
                         ctx,
                         &info,
-                        &mut state,
+                        state,
                         &engine,
                         fullscreen,
                         Some((2560, 1440)),
@@ -697,10 +697,13 @@ fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
             )
         };
         for _ in 0..3 {
-            run(Vec::new());
+            run(
+                &mut state,
+                vec![egui::Event::PointerMoved(egui::pos2(320.0, 3.0))],
+            );
         }
-        let output = run(Vec::new());
-        let tab_center = |name: &str| {
+        let output = run(&mut state, Vec::new());
+        let tab_center = |output: &egui::FullOutput, name: &str| {
             output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == name => {
                     Some(text.pos + text.galley.size() / 2.0)
@@ -708,9 +711,12 @@ fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
                 _ => None,
             })
         };
-        let main = tab_center("屏幕 1").expect("primary display tab");
-        let secondary = tab_center("屏幕 2").expect("secondary display tab");
+        let main = tab_center(&output, "屏幕 1").expect("primary display tab");
+        let secondary = tab_center(&output, "屏幕 2").expect("secondary display tab");
         assert!(secondary.x > main.x);
+        if !fullscreen {
+            assert!(main.x < 130.0);
+        }
         assert!(
             secondary.y
                 < if fullscreen {
@@ -719,23 +725,104 @@ fn display_tabs_are_clickable_without_opening_the_resolution_popover() {
                     chrome::SESSION_BAR_H
                 }
         );
-        for pressed in [true, false] {
-            run(vec![
-                egui::Event::PointerMoved(secondary),
-                egui::Event::PointerButton {
-                    pos: secondary,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
+        let mouse_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let close = secondary + egui::vec2(secondary.x - main.x - 62.0, 0.0);
+        let outside_window = egui::pos2(760.0, 140.0);
+        let scenarios = [
+            (secondary, secondary, Some(DisplayTabAction::Select(2))),
+            (close, close, Some(DisplayTabAction::Close(2))),
+            (secondary, main, None),
+            (
+                main,
+                outside_window,
+                Some(DisplayTabAction::Detach {
+                    id: 1,
+                    drop: Some(PhysicalPosition::new(760, 140)),
+                }),
+            ),
+            (
+                secondary,
+                egui::pos2(370.0, 190.0),
+                Some(DisplayTabAction::Detach { id: 2, drop: None }),
+            ),
+        ];
+        for (start, end, expected) in scenarios {
+            run(
+                &mut state,
+                vec![egui::Event::PointerMoved(egui::pos2(320.0, 3.0))],
+            );
+            run(&mut state, vec![egui::Event::PointerMoved(start)]);
+            run(&mut state, vec![mouse_button(start, true)]);
+            run(&mut state, vec![egui::Event::PointerMoved(end)]);
+            run(&mut state, vec![mouse_button(end, false)]);
+            assert_eq!(
+                state.display_tab_action.take(),
+                expected,
+                "fullscreen={fullscreen}, {start:?} to {end:?}"
+            );
+            assert!(state.window_cmd.is_none());
+            assert!(!state.hud.show_display);
         }
-        assert_eq!(
-            state.display_tab_action,
-            Some(DisplayTabAction::Select(Some(2)))
+
+        state.display_tabs.as_mut().unwrap().hide(2);
+        let output = run(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(320.0, 3.0))],
         );
-        assert!(state.window_cmd.is_none());
-        assert!(!state.hud.show_display);
+        assert!(tab_center(&output, "屏幕 2").is_none());
+        let plus = tab_center(&output, "+").expect("reopen button");
+        run(&mut state, vec![egui::Event::PointerMoved(plus)]);
+        run(&mut state, vec![mouse_button(plus, true)]);
+        run(&mut state, vec![mouse_button(plus, false)]);
+        let output = run(&mut state, Vec::new());
+        let item = tab_center(&output, "屏幕 2 · 2560×1440").expect("closed display menu item");
+        run(&mut state, vec![egui::Event::PointerMoved(item)]);
+        run(&mut state, vec![mouse_button(item, true)]);
+        run(&mut state, vec![mouse_button(item, false)]);
+        assert_eq!(
+            state.display_tab_action.take(),
+            Some(DisplayTabAction::Select(2))
+        );
+
+        if !fullscreen {
+            state.display_tabs = None;
+            state.remote_monitor_id = Some(2);
+            let output = run(&mut state, Vec::new());
+            let standalone = tab_center(&output, "屏幕 2").expect("standalone tab");
+            let close = standalone + egui::vec2(display_tabs::TAB_WIDTH - 62.0, 0.0);
+            run(&mut state, vec![egui::Event::PointerMoved(close)]);
+            run(&mut state, vec![mouse_button(close, true)]);
+            run(&mut state, vec![mouse_button(close, false)]);
+            assert!(matches!(state.window_cmd.take(), Some(WindowCmd::Close)));
+        }
+    }
+}
+
+#[test]
+fn display_tabs_keep_the_remaining_stream_when_its_window_becomes_the_tab_owner() {
+    let info = mock_multi_monitor_info();
+    let engine = dummy_engine(mock_populated_snapshot());
+    let mut tabs = display_tabs::DisplayTabs::default();
+
+    for (closed, remaining) in [(1, 2), (2, 1)] {
+        tabs.select(closed, &engine);
+        tabs.detach(remaining, None, &engine);
+        let request = tabs.detached[0].request;
+        tabs.promote(remaining, &engine);
+        tabs.hide(closed);
+
+        assert_eq!(tabs.selected_id(), remaining);
+        assert!(!tabs.is_detached(remaining));
+        assert_eq!(tabs.alternate_tab(remaining, &info), None);
+        assert_eq!(tabs.selected, request);
+        tabs.select(closed, &engine);
+        assert_eq!(tabs.selected_id(), closed);
+        assert_eq!(tabs.alternate_tab(closed, &info), Some(remaining));
     }
 }
 
@@ -1267,7 +1354,7 @@ fn ui_snapshot_render() {
             s.display_tabs
                 .as_mut()
                 .unwrap()
-                .select(Some(2), &dummy_engine(snap.clone()));
+                .select(2, &dummy_engine(snap.clone()));
             s.hud.show_display = true;
             s.hud.show_net_overlay = true;
         },

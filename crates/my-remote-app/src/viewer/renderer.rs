@@ -500,6 +500,39 @@ impl Renderer {
         self.desktop.has_frame_content
     }
 
+    pub(crate) fn lossless_tile_mask(&self) -> &[u8] {
+        &self.desktop.tile_mask_cpu
+    }
+
+    pub(crate) fn restore_frame(
+        &mut self,
+        nv12: Option<&Nv12Frame>,
+        bgra: &[u8],
+        tile_mask: &[u8],
+    ) {
+        if let Some(nv12) = nv12 {
+            self.upload_nv12(nv12, &[]);
+        }
+        let (width, height) = self.desktop.size;
+        if tile_mask.len() == self.desktop.tile_mask_cpu.len()
+            && tile_mask.contains(&255)
+            && bgra.len() == width as usize * height as usize * 4
+        {
+            self.upload(
+                bgra,
+                DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+            );
+            self.desktop.tile_mask_cpu.copy_from_slice(tile_mask);
+            self.desktop.tile_mask_dirty = true;
+            self.flush_tile_mask();
+        }
+    }
+
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width > 0 && size.height > 0 {
             self.config.width = size.width;
