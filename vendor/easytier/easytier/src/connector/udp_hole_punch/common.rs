@@ -1,7 +1,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossbeam::atomic::AtomicCell;
@@ -388,6 +388,7 @@ pub(crate) struct UdpHolePunchListener {
     listen_time: std::time::Instant,
     last_select_time: AtomicCell<std::time::Instant>,
     last_active_time: Arc<AtomicCell<std::time::Instant>>,
+    network_epoch: u64,
 }
 
 impl UdpHolePunchListener {
@@ -402,6 +403,7 @@ impl UdpHolePunchListener {
         with_mapped_addr: bool,
         port: Option<u16>,
     ) -> Result<Self, Error> {
+        let network_epoch = crate::common::network::network_change_epoch();
         let socket = {
             let _g = peer_mgr.get_global_ctx().net_ns.guard();
             Arc::new(crate::common::network::bind_udp_v4_physical(port.unwrap_or(0)).await?)
@@ -476,6 +478,7 @@ impl UdpHolePunchListener {
             listen_time: std::time::Instant::now(),
             last_select_time: AtomicCell::new(std::time::Instant::now()),
             last_active_time,
+            network_epoch,
         })
     }
 
@@ -508,10 +511,12 @@ impl PunchHoleServerCommon {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 {
-                    // remove listener that is not active for 40 seconds but keep listeners that are selected less than 30 seconds
+                    let cur_epoch = crate::common::network::network_change_epoch();
+                    // remove listener that is bound to an old network epoch or inactive
                     l.lock().await.retain(|listener| {
-                        listener.last_active_time.load().elapsed().as_secs() < 40
-                            || listener.last_select_time.load().elapsed().as_secs() < 30
+                        listener.network_epoch == cur_epoch
+                            && (listener.last_active_time.load().elapsed().as_secs() < 40
+                                || listener.last_select_time.load().elapsed().as_secs() < 30)
                     });
                 }
             }
@@ -530,11 +535,14 @@ impl PunchHoleServerCommon {
     }
 
     pub(crate) async fn find_listener(&self, addr: &SocketAddr) -> Option<Arc<UdpSocket>> {
+        let cur_epoch = crate::common::network::network_change_epoch();
         let all_listener_sockets = self.listeners.lock().await;
 
-        let listener = all_listener_sockets
-            .iter()
-            .find(|listener| listener.mapped_addr == *addr && listener.running.load())?;
+        let listener = all_listener_sockets.iter().find(|listener| {
+            listener.mapped_addr == *addr
+                && listener.running.load()
+                && listener.network_epoch == cur_epoch
+        })?;
 
         Some(listener.get_socket().await)
     }
@@ -554,7 +562,9 @@ impl PunchHoleServerCommon {
         prefer_port_mapping: bool,
     ) -> Option<(Arc<UdpSocket>, SocketAddr)> {
         let (listener_count, has_reusable_listener, has_port_mapping_listener) = {
-            let locked = self.listeners.lock().await;
+            let cur_epoch = crate::common::network::network_change_epoch();
+            let mut locked = self.listeners.lock().await;
+            locked.retain(|listener| listener.network_epoch == cur_epoch);
             (
                 locked.len(),
                 locked.iter().any(can_reuse_public_listener),
@@ -650,7 +660,9 @@ impl PunchHoleServerCommon {
 }
 
 fn can_reuse_public_listener(listener: &UdpHolePunchListener) -> bool {
-    listener.running.load() && !listener.mapped_addr.ip().is_unspecified()
+    listener.running.load()
+        && !listener.mapped_addr.ip().is_unspecified()
+        && listener.network_epoch == crate::common::network::network_change_epoch()
 }
 
 fn can_reuse_port_mapping_listener(listener: &UdpHolePunchListener) -> bool {
@@ -724,28 +736,38 @@ pub(crate) async fn send_symmetric_hole_punch_packet(
     port_start_idx: usize,
     max_packets: usize,
 ) -> Result<usize, Error> {
-    tracing::debug!("sending batched symmetric hole punching packets");
-    // my_Remote Patch 11: pre-build packet once and pace per 32-port batch instead of sleeping 1ms
-    // per port (on Windows default 15.6ms timer granularity, per-port sleep(1ms) stalled 120 ports
-    // for 3.75s and caused 700-port random spray to hit the 12s RPC timeout!).
+    tracing::debug!("sending paced symmetric hole punching packets");
+    // my_Remote Patch 12b: send 1 packet per port per pass (callers already run 2 spaced passes;
+    // the previous 2x2=4 duplication + 32-port/1ms burst hit >14k pps and tripped home-router/ISP
+    // UDP flood protection, dropping STUN and killing active P2P tunnels).
+    // Wall-clock rate pacing at ~1500 pps in 16-packet bursts stays gentle on routers while
+    // remaining immune to Windows 15.6ms timer granularity (400 pkts ~= 270ms).
+    const TARGET_PACKETS_PER_SEC: u64 = 1500;
+    const PACING_BATCH: usize = 16;
+
     let packet_bytes = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
-    let mut sent_packets = 0;
+    let started = Instant::now();
+    let mut sent_packets = 0usize;
     let mut cur_port_idx = port_start_idx;
     while sent_packets < max_packets {
         let port = ports[cur_port_idx % ports.len()];
         for pub_ip in public_ips {
             let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, port));
-            for _ in 0..2 {
-                udp.send_to(&packet_bytes, addr).await?;
-            }
+            udp.send_to(&packet_bytes, addr).await?;
             sent_packets += 1;
+            if sent_packets % PACING_BATCH == 0 {
+                let target_elapsed =
+                    Duration::from_micros((sent_packets as u64) * 1_000_000 / TARGET_PACKETS_PER_SEC);
+                if let Some(wait) = target_elapsed.checked_sub(started.elapsed()) {
+                    if wait >= Duration::from_millis(1) {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+            } else if sent_packets % 8 == 0 {
+                tokio::task::yield_now().await;
+            }
         }
         cur_port_idx = cur_port_idx.wrapping_add(1);
-        if sent_packets % 32 == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        } else if sent_packets % 8 == 0 {
-            tokio::task::yield_now().await;
-        }
     }
     Ok(cur_port_idx % ports.len())
 }

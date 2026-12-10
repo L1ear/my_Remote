@@ -199,7 +199,7 @@ impl PunchSymToConeHoleServer {
 
 pub(crate) struct PunchSymToConeHoleClient {
     peer_mgr: Arc<PeerManager>,
-    udp_array: RwLock<Option<Arc<UdpSocketArray>>>,
+    udp_array: RwLock<Option<(u64, Arc<UdpSocketArray>)>>,
     try_direct_connect: AtomicBool,
     punch_predicablely: AtomicBool,
     punch_randomly: AtomicBool,
@@ -222,15 +222,26 @@ impl PunchSymToConeHoleClient {
     }
 
     async fn prepare_udp_array(&self) -> Result<Arc<UdpSocketArray>, anyhow::Error> {
+        let cur_epoch = crate::common::network::network_change_epoch();
         let rlocked = self.udp_array.read().await;
-        if let Some(udp_array) = rlocked.clone() {
-            return Ok(udp_array);
+        if let Some((epoch, udp_array)) = rlocked.as_ref() {
+            if *epoch == cur_epoch {
+                return Ok(udp_array.clone());
+            }
         }
 
         drop(rlocked);
         let mut wlocked = self.udp_array.write().await;
-        if let Some(udp_array) = wlocked.clone() {
-            return Ok(udp_array);
+        if let Some((epoch, udp_array)) = wlocked.as_ref() {
+            if *epoch == cur_epoch {
+                return Ok(udp_array.clone());
+            }
+            tracing::warn!(
+                old_epoch = *epoch,
+                cur_epoch,
+                "network changed, rebuilding symmetric hole-punch UdpSocketArray on new physical NIC"
+            );
+            wlocked.take();
         }
 
         let udp_array = Arc::new(UdpSocketArray::new(
@@ -238,13 +249,61 @@ impl PunchSymToConeHoleClient {
             self.peer_mgr.get_global_ctx().net_ns.clone(),
         ));
         udp_array.start().await?;
-        wlocked.replace(udp_array.clone());
+        wlocked.replace((cur_epoch, udp_array.clone()));
         Ok(udp_array)
     }
 
     pub(crate) async fn clear_udp_array(&self) {
         let mut wlocked = self.udp_array.write().await;
         wlocked.take();
+    }
+
+    /// Compute localized surgical port band `(base_port, width)` for early rounds of a
+    /// HardSymmetric NAT whose STUN ports fall in a bounded pool (`span <= 16_000`).
+    /// Returns `None` once the initial surgical rounds finish so later rounds run only
+    /// random birthday spray without re-flooding the same already-missed static bands.
+    pub(crate) fn localized_surgical_band(
+        stun_info: &crate::proto::common::StunInfo,
+        round: u32,
+        punch_predicablely: bool,
+    ) -> Option<(u16, u32)> {
+        if !punch_predicablely
+            || stun_info.min_port < 1024
+            || stun_info.max_port < stun_info.min_port
+        {
+            return None;
+        }
+        let span = stun_info.max_port - stun_info.min_port;
+        if span > 16_000 {
+            return None;
+        }
+        let min_p = stun_info.min_port as u16;
+        let max_p = stun_info.max_port as u16;
+        let band_width: u32 = 200;
+        if span <= 4_000 {
+            if round >= 4 {
+                return None;
+            }
+            let mid_p = min_p.saturating_add((max_p.saturating_sub(min_p)) / 2);
+            let band_base = match round {
+                0 => min_p.saturating_sub(40).max(1024),
+                1 => mid_p.saturating_sub(100).max(1024),
+                2 => max_p.saturating_sub(40).max(1024),
+                _ => min_p.saturating_sub(220).max(1024),
+            };
+            Some((band_base, band_width))
+        } else {
+            // Wide localized pool (4001..=16000): probe only the two STUN-anchored edges
+            // on rounds 0..=1 (<0.7s), then transition immediately to random birthday spray.
+            if round >= 2 {
+                return None;
+            }
+            let band_base = match round {
+                0 => min_p.saturating_sub(40).max(1024),
+                _ => max_p.saturating_sub(40).max(1024),
+            };
+            Some((band_base, band_width))
+        }
     }
 
     async fn get_base_port_for_easy_sym(&self, my_nat_info: UdpNatType) -> Option<u16> {
@@ -544,9 +603,14 @@ impl PunchSymToConeHoleClient {
 
         let port_index = *last_port_idx as u32;
         let base_port_for_easy_sym = self.get_base_port_for_easy_sym(my_nat_info).await;
-        udp_array
+        if let Err(e) = udp_array
             .send_with_all(&packet, remote_mapped_addr.into())
-            .await?;
+            .await
+        {
+            tracing::warn!(?e, "udp_array send_with_all failed, clearing stale socket array");
+            self.clear_udp_array().await;
+            return Err(e);
+        }
 
         if self.punch_predicablely.load(Ordering::Relaxed) && base_port_for_easy_sym.is_some() {
             let rpc_stub = self.get_rpc_stub(dst_peer_id).await;
@@ -576,25 +640,12 @@ impl PunchSymToConeHoleClient {
             }
             let task_ret = punch_task.await;
             tracing::debug!(?task_ret, "predictable punch task got no tunnel");
-        } else if self.punch_predicablely.load(Ordering::Relaxed)
-            && stun_info.min_port >= 1024
-            && stun_info.max_port >= stun_info.min_port
-            && (stun_info.max_port - stun_info.min_port) <= 16_000
+        } else if let Some((band_base, band_width)) =
+            Self::localized_surgical_band(&stun_info, round, self.punch_predicablely.load(Ordering::Relaxed))
         {
-            // my_Remote Patch 8d: generalized banded surgical punch across ANY localized Symmetric
-            // NAT port pool (span <= 16000, regardless of low/mid/high port range).
-            // With 84 local sockets and 200-port batched sweeps (~100ms each), rounds 0..=3 sweep
-            // bottom / middle / top / below-min of [min_p..max_p] to converge in <0.5s.
-            let min_p = stun_info.min_port as u16;
-            let max_p = stun_info.max_port as u16;
-            let mid_p = min_p.saturating_add((max_p.saturating_sub(min_p)) / 2);
-            let band_width: u32 = 200;
-            let band_base: u16 = match round % 4 {
-                0 => min_p.saturating_sub(40).max(1024),
-                1 => mid_p.saturating_sub(100).max(1024),
-                2 => max_p.saturating_sub(40).max(1024),
-                _ => min_p.saturating_sub(220).max(1024),
-            };
+            // my_Remote Patch 8d + 12b: run localized surgical bands ONLY during early rounds
+            // (2 rounds when span > 4000, 4 rounds when span <= 4000) instead of repeating the
+            // same already-missed static bands on every round >= 4 alongside random spray.
             let rpc_stub = self.get_rpc_stub(dst_peer_id).await;
             let punch_task = AbortOnDropHandle::new(tokio::spawn(
                 Self::remote_send_hole_punch_packet_band(
@@ -621,11 +672,7 @@ impl PunchSymToConeHoleClient {
                 return Ok(Some(tunnel));
             }
             let _ = punch_task.await;
-            // On rounds 0..=3, complete all 4 localized band sweeps in <1.5s before falling back to
-            // full 1..65535 random birthday spray.
-            if round < 4 {
-                return Ok(None);
-            }
+            return Ok(None);
         }
 
         let rpc_stub = self.get_rpc_stub(dst_peer_id).await;
@@ -843,5 +890,60 @@ pub mod tests {
             Duration::from_secs(30),
         )
         .await;
+    }
+
+    #[test]
+    fn localized_surgical_band_does_not_repeat_after_initial_rounds() {
+        use super::PunchSymToConeHoleClient;
+        use crate::proto::common::StunInfo;
+
+        let tight = StunInfo {
+            min_port: 2600,
+            max_port: 3600,
+            ..Default::default()
+        };
+        for r in 0..4 {
+            assert!(
+                PunchSymToConeHoleClient::localized_surgical_band(&tight, r, true).is_some(),
+                "tight pool should run surgical band on round {}",
+                r
+            );
+        }
+        for r in [4, 5, 10, 99] {
+            assert!(
+                PunchSymToConeHoleClient::localized_surgical_band(&tight, r, true).is_none(),
+                "tight pool must stop repeating static surgical bands on round {}",
+                r
+            );
+        }
+
+        let wide = StunInfo {
+            min_port: 2769,
+            max_port: 10945,
+            ..Default::default()
+        };
+        assert_eq!(
+            PunchSymToConeHoleClient::localized_surgical_band(&wide, 0, true),
+            Some((2729, 200))
+        );
+        assert_eq!(
+            PunchSymToConeHoleClient::localized_surgical_band(&wide, 1, true),
+            Some((10905, 200))
+        );
+        for r in [2, 3, 4, 42] {
+            assert!(
+                PunchSymToConeHoleClient::localized_surgical_band(&wide, r, true).is_none(),
+                "wide pool must switch to random spray by round {}",
+                r
+            );
+        }
+
+        let unbounded = StunInfo {
+            min_port: 0,
+            max_port: 65535,
+            ..Default::default()
+        };
+        assert!(PunchSymToConeHoleClient::localized_surgical_band(&unbounded, 0, true).is_none());
+        assert!(PunchSymToConeHoleClient::localized_surgical_band(&tight, 0, false).is_none());
     }
 }

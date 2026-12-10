@@ -1,4 +1,10 @@
-use std::{net::IpAddr, ops::Deref, sync::Arc};
+use std::{
+    net::IpAddr,
+    ops::Deref,
+    sync::{Arc, atomic::Ordering},
+};
+
+use atomic_shim::AtomicU64;
 
 #[cfg(target_os = "windows")]
 use network_interface::{
@@ -17,6 +23,36 @@ use crate::proto::peer_rpc::GetIpListResponse;
 use super::{netns::NetNS, stun::StunInfoCollectorTrait};
 
 pub const CACHED_IP_LIST_TIMEOUT_SEC: u64 = 60;
+const IFACE_CHANGE_POLL_INTERVAL_SEC: u64 = 3;
+
+static NETWORK_CHANGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic generation counter bumped whenever local physical IPv4 interfaces change
+/// (e.g. Wi-Fi <-> Ethernet or SSID switch), so cached STUN/UDP hole-punch sockets
+/// and listeners immediately invalidate instead of staying bound to dead IPs.
+pub fn network_change_epoch() -> u64 {
+    NETWORK_CHANGE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Invalidate cached primary physical NIC selection and bump the global network epoch.
+pub fn notify_network_changed() -> u64 {
+    if let Some(cache) = PRIMARY_PHYS_IFACE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.0 = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(std::time::Instant::now);
+            guard.1 = None;
+        }
+    }
+    NETWORK_CHANGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn sorted_ipv4_addrs(addrs: &[crate::proto::common::Ipv4Addr]) -> Vec<u32> {
+    let mut v: Vec<u32> = addrs.iter().map(|a| a.addr).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
 
 struct InterfaceFilter {
     iface: NetworkInterface,
@@ -414,7 +450,7 @@ pub fn primary_physical_ipv4_iface_with_index() -> Option<(String, u32, std::net
         ))
     });
     let mut guard = cache.lock().unwrap();
-    if guard.0.elapsed() < std::time::Duration::from_secs(15) && guard.1.is_some() {
+    if guard.0.elapsed() < std::time::Duration::from_secs(3) && guard.1.is_some() {
         return guard.1.clone();
     }
 
@@ -657,46 +693,75 @@ impl IPCollector {
         let mut task = self.collect_ip_task.lock().await;
         if task.is_empty() {
             let cached_ip_list = self.cached_ip_list.clone();
-            *cached_ip_list.write().await =
-                Self::do_collect_local_ip_addrs(self.net_ns.clone()).await;
+            let initial = Self::do_collect_local_ip_addrs(self.net_ns.clone()).await;
+            let mut last_iface_v4s = sorted_ipv4_addrs(&initial.interface_ipv4s);
+            *cached_ip_list.write().await = initial;
             let net_ns = self.net_ns.clone();
             let stun_info_collector = self.stun_info_collector.clone();
             let cached_ip_list = self.cached_ip_list.clone();
             task.spawn(async move {
-                let mut last_fetch_iface_time = std::time::Instant::now();
                 loop {
-                    if last_fetch_iface_time.elapsed().as_secs() > CACHED_IP_LIST_TIMEOUT_SEC {
-                        let ifaces = Self::do_collect_local_ip_addrs(net_ns.clone()).await;
-                        *cached_ip_list.write().await = ifaces;
-                        last_fetch_iface_time = std::time::Instant::now();
-                    }
+                    let latest_local = Self::do_collect_local_ip_addrs(net_ns.clone()).await;
+                    let cur_iface_v4s = sorted_ipv4_addrs(&latest_local.interface_ipv4s);
+                    let network_changed = cur_iface_v4s != last_iface_v4s;
 
-                    let stun_info = stun_info_collector.get_stun_info();
-                    for ip in stun_info.public_ip.iter() {
-                        let Ok(ip_addr) = ip.parse::<IpAddr>() else {
-                            continue;
-                        };
+                    if network_changed {
+                        let old_ips: Vec<std::net::Ipv4Addr> = last_iface_v4s
+                            .iter()
+                            .copied()
+                            .map(std::net::Ipv4Addr::from)
+                            .collect();
+                        let new_ips: Vec<std::net::Ipv4Addr> = cur_iface_v4s
+                            .iter()
+                            .copied()
+                            .map(std::net::Ipv4Addr::from)
+                            .collect();
+                        tracing::warn!(
+                            ?old_ips,
+                            ?new_ips,
+                            "my_Remote Patch 12a: local IPv4 interfaces changed, invalidating NIC/STUN caches"
+                        );
+                        last_iface_v4s = cur_iface_v4s;
+                        notify_network_changed();
+                        stun_info_collector.on_network_changed();
+                        // Overwrite cached_ip_list immediately with fresh local NICs and cleared public IPs
+                        *cached_ip_list.write().await = latest_local;
+                    } else {
+                        let stun_info = stun_info_collector.get_stun_info();
+                        let mut updated = latest_local;
+                        for ip in stun_info.public_ip.iter() {
+                            let Ok(ip_addr) = ip.parse::<IpAddr>() else {
+                                continue;
+                            };
 
-                        match ip_addr {
-                            IpAddr::V4(v) => {
-                                cached_ip_list.write().await.public_ipv4.replace(v.into());
-                            }
-                            IpAddr::V6(v) => {
-                                cached_ip_list.write().await.public_ipv6.replace(v.into());
+                            match ip_addr {
+                                IpAddr::V4(v) => {
+                                    updated.public_ipv4.replace(v.into());
+                                }
+                                IpAddr::V6(v) => {
+                                    updated.public_ipv6.replace(v.into());
+                                }
                             }
                         }
+                        *cached_ip_list.write().await = updated;
                     }
 
-                    tracing::debug!(
-                        "got public ip: {:?}, {:?}",
-                        cached_ip_list.read().await.public_ipv4,
-                        cached_ip_list.read().await.public_ipv6
-                    );
+                    let (has_local_v4, has_public_v4) = {
+                        let guard = cached_ip_list.read().await;
+                        tracing::debug!(
+                            "got public ip: {:?}, {:?}",
+                            guard.public_ipv4,
+                            guard.public_ipv6
+                        );
+                        (!guard.interface_ipv4s.is_empty(), guard.public_ipv4.is_some())
+                    };
 
-                    let sleep_sec = if cached_ip_list.read().await.public_ipv4.is_some() {
-                        CACHED_IP_LIST_TIMEOUT_SEC
+                    // Poll fast (1s) right after network transition or while waiting for local/STUN IP,
+                    // otherwise check local interfaces every 3s so Wi-Fi/NIC switches recover within seconds.
+                    let sleep_sec = if network_changed || !has_local_v4 || !has_public_v4 {
+                        1
                     } else {
-                        3
+                        IFACE_CHANGE_POLL_INTERVAL_SEC
                     };
                     tokio::time::sleep(std::time::Duration::from_secs(sleep_sec)).await;
                 }

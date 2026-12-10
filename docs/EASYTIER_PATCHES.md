@@ -50,6 +50,24 @@
   - Patch 10a：在 `PeerManager::start_peer_recv` 收到通过 ACL 的远端 `PacketType::Data` 中继包时，同样登记 `recent_have_traffic` 并触发 `p2p_demand_notify`，实现任意方向首包瞬间唤醒对称端打洞；
   - Patch 10b：`render_hardened_easytier_toml` 在常驻组网模式（`lazy_p2p = false`）下自动写入 `need_p2p = true`，任意一端开启常驻即可双向自动打通 P2P。
 
+## Patch 11：`easytier/src/{peers,connector,common}` — `lazy_p2p` 控制面 1-to-1 唤醒与 OSPF 短窗 boost
+- **修复内容**：
+  - Patch 11a：在 `DirectConnectorRpc::get_ip_list` 与 `UdpHolePunchRpc::select_punch_listener` 中通过 `BaseController` 透传调用方 `from_peer_id`，实现零广播 1-to-1 唤醒对端 `lazy_p2p` 打洞器；
+  - Patch 11b：为出站流量增加 450ms 延迟触发、上限 12s 且直连后立即撤销的短窗 OSPF `need_p2p` boost；
+  - Patch 11c：`BackOff::sleep_for_next_backoff_or_retry` 允许新需求唤醒长退避（`>2s`）并重置退避槽位。
+
+## Patch 12：`easytier/src/{common/{network,stun},connector/{mod,udp_hole_punch/{common,sym_to_cone}},peers/peer_manager}.rs` — 修复切网缓存卡死、UDP 防洪风暴与退避失效
+- **实测问题**：
+  1. **切网后 IP/STUN/打洞套接字长期陈旧**：`IPCollector` 60s 才刷新网卡，切换 Wi-Fi 瞬间还可能因 `interface_ipv4s` 为空使 `bind_device = true` 回退到未绑定 socket 漏进 Clash TUN (`198.18.0.1`)；`StunInfoCollector` 成功后 `sleep(600s)` 且不响应切网事件，导致切网后长达 10 分钟沿用旧公网 IP 与旧 NAT 类型；`UdpSocketArray` 与 `UdpHolePunchListener` 仍绑定在已失效的旧物理 IP 上。
+  2. **UDP 突发风暴与退避失效**：`send_symmetric_hole_punch_packet` 内外 `2×2=4` 倍重复发包叠加 `32 端口/1ms` 突发（瞬时 >14,000 pps），同时 `sym_to_cone` 在 `round >= 4` 后仍每轮重复扫已失败的 4 个固定低端口段；`p2p_retry_notify` 被持续转发流量与周期打洞 RPC 每 3s 重置一次，彻底消灭退避，打爆家用路由/运营商 NAT 连接跟踪与 UDP 防洪限速，导致 STUN 超时卡死 `Unknown` 且已打通的直连 8s 后即因 100% 丢包断开。
+  3. **UDP STUN 临时为空时海外 TCP STUN 污染 `public_ip`**：UDP STUN 尚未恢复时 `get_stun_info()` 回退合并海外 TCP STUN，把代理出口 IP（如 `4.79.52.22`）写进 `public_ip`。
+- **修复内容**：
+  - Patch 12a：`IPCollector` 改为 3s（切换/恢复期 1s）轮询本地物理 IPv4 变更；一旦变化立即刷新 `NETWORK_CHANGE_EPOCH`、失效 `PRIMARY_PHYS_IFACE_CACHE`、清空 STUN 缓存并基于代际号（`redetect_epoch`）零丢唤醒立即重测，同时按 `network_epoch` 自动重建 `UdpSocketArray` 与淘汰旧 `UdpHolePunchListener`。
+  - Patch 12b：`send_symmetric_hole_punch_packet` 去除冗余内层双发并改为基于墙钟的 ~1500 pps（16 包突发）平稳限速（同时免疫 Windows 15.6ms 定时器抖动）；`sym_to_cone` 仅在早期轮次执行局部端口段扫描（窄段 4 轮、宽段 2 轮），后续轮次不再重复扫描已失败的固定段。
+  - Patch 12c：`p2p_retry_notify` 仅在真实空闲→活跃的新需求（`idle_gap >= 10s` 或首次/过期唤醒）时触发，持续中继流量和周期性入站打洞 RPC 不再打断指数退避。
+  - Patch 12d：配置了 UDP STUN 时禁止 `get_stun_info()` 在 `udp_public_ips` 为空时回退合并海外 TCP STUN，且 `get_udp_port_mapping_with_socket` 跨不同 STUN 域名各取 1 IP 竞速。
+  - Patch 12e：`bind_device = true` 时优先注入当前主物理网卡 IPv4，若切换瞬间无任何可用物理 IPv4 则拒绝非回环连接回退默认路由，彻底杜绝漏进 Clash TUN。
+
 ---
 
 ## 查看全部补丁差异

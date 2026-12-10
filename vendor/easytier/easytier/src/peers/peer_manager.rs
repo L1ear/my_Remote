@@ -204,14 +204,17 @@ impl PeerManager {
     // Keep lazy-p2p demand alive across the 5s task rescan interval and a full on-demand
     // connect attempt, without retaining extra per-task state in the hot path.
     const RECENT_HAVE_TRAFFIC_TTL: Duration = Duration::from_secs(30);
-    // my_Remote Patch 11:
+    // my_Remote Patch 11 + 12c:
     // - Wait 450ms for zero-broadcast 1-to-1 DirectConnectorRpc::get_ip_list wakeup before
     //   falling back to a short-window OSPF `need_p2p = true` broadcast for legacy peers.
     // - Cap temporary OSPF `need_p2p` boost at 12s (and clear immediately once direct tunnel connects).
-    // - Throttle retry-backoff wakeup signals to once per 3s per peer to avoid punch storms.
+    // - Only break long punch/direct failure backoffs on *fresh* demand transitions (idle gap >= 10s
+    //   or newly active demand), NEVER on continuous relayed traffic or repeated incoming punch RPCs,
+    //   so BackOff actually backs off instead of creating a 1.5s UDP flood storm.
     const P2P_BOOST_DELAY: Duration = Duration::from_millis(450);
     const P2P_BOOST_TTL: Duration = Duration::from_secs(12);
-    const P2P_RETRY_NOTIFY_COOLDOWN: Duration = Duration::from_secs(3);
+    const FRESH_DEMAND_IDLE_GAP: Duration = Duration::from_secs(10);
+    const P2P_RETRY_NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
 
     fn reconcile_p2p_boost_windows<F>(
         outbound_p2p_boost: &DashMap<PeerId, (Instant, Instant)>,
@@ -534,37 +537,47 @@ impl PeerManager {
         }
 
         let now = Instant::now();
-        let should_notify_demand = if let Some(mut last_seen) = self.recent_have_traffic.get_mut(&peer_id) {
-            let expired =
-                now.saturating_duration_since(*last_seen) > Self::RECENT_HAVE_TRAFFIC_TTL;
-            *last_seen = now;
-            expired
-        } else {
-            self.recent_have_traffic.insert(peer_id, now);
-            true
-        };
+        let (should_notify_demand, idle_gap) =
+            if let Some(mut last_seen) = self.recent_have_traffic.get_mut(&peer_id) {
+                let gap = now.saturating_duration_since(*last_seen);
+                let expired = gap > Self::RECENT_HAVE_TRAFFIC_TTL;
+                *last_seen = now;
+                (expired, Some(gap))
+            } else {
+                self.recent_have_traffic.insert(peer_id, now);
+                (true, None)
+            };
         if should_notify_demand {
             self.p2p_demand_notify.notify();
         }
 
-        // my_Remote Patch 11c: break long failure backoffs (4s..60s) on fresh demand,
-        // rate-limited per peer so packet bursts never cause punch storms.
-        let should_notify_retry = match self.last_p2p_retry_notify.get_mut(&peer_id) {
-            Some(mut last) => {
-                if now.saturating_duration_since(*last) >= Self::P2P_RETRY_NOTIFY_COOLDOWN {
-                    *last = now;
-                    true
-                } else {
-                    false
+        // my_Remote Patch 11c + 12c: break long failure backoffs (4s..60s) ONLY on genuine
+        // fresh demand transitions (new/expired demand, or outbound traffic resuming after an
+        // idle gap >= FRESH_DEMAND_IDLE_GAP), never during continuous streaming or repeated
+        // incoming hole-punch RPC retries.
+        let is_fresh_demand = should_notify_demand
+            || (arm_ospf_boost
+                && idle_gap
+                    .map(|gap| gap >= Self::FRESH_DEMAND_IDLE_GAP)
+                    .unwrap_or(true));
+        if is_fresh_demand {
+            let should_notify_retry = match self.last_p2p_retry_notify.get_mut(&peer_id) {
+                Some(mut last) => {
+                    if now.saturating_duration_since(*last) >= Self::P2P_RETRY_NOTIFY_COOLDOWN {
+                        *last = now;
+                        true
+                    } else {
+                        false
+                    }
                 }
+                None => {
+                    self.last_p2p_retry_notify.insert(peer_id, now);
+                    true
+                }
+            };
+            if should_notify_retry {
+                self.p2p_retry_notify.notify();
             }
-            None => {
-                self.last_p2p_retry_notify.insert(peer_id, now);
-                true
-            }
-        };
-        if should_notify_retry {
-            self.p2p_retry_notify.notify();
         }
 
         // my_Remote Patch 11b: arm delayed short-window OSPF `need_p2p` boost for outbound traffic.
@@ -2647,6 +2660,57 @@ mod tests {
         }
         peer_mgr_a.mark_recent_traffic(peer_b_id);
         assert_eq!(signal.version(), initial_version + 2);
+    }
+
+    #[tokio::test]
+    async fn continuous_traffic_and_incoming_rpcs_do_not_spam_p2p_retry_notify() {
+        let peer_mgr_a = create_lazy_peer_manager().await;
+        let peer_mgr_b = create_mock_peer_manager_with_mock_stun(NatType::Unknown).await;
+        let peer_b_id = peer_mgr_b.my_peer_id();
+        let retry_sig = peer_mgr_a.p2p_retry_notify();
+
+        let v0 = retry_sig.version();
+        // Initial fresh outbound demand breaks long backoff once.
+        peer_mgr_a.mark_recent_traffic(peer_b_id);
+        assert_eq!(retry_sig.version(), v0 + 1);
+
+        // Even after retry cooldown expires, continuous active traffic (gap < FRESH_DEMAND_IDLE_GAP)
+        // and repeated incoming punch RPCs must NOT reset backoff.
+        if let Some(mut last_retry) = peer_mgr_a.last_p2p_retry_notify.get_mut(&peer_b_id) {
+            *last_retry =
+                Instant::now() - PeerManager::P2P_RETRY_NOTIFY_COOLDOWN - Duration::from_secs(1);
+        }
+        peer_mgr_a.mark_recent_traffic(peer_b_id);
+        peer_mgr_a.mark_recent_traffic_incoming(peer_b_id);
+        assert_eq!(
+            retry_sig.version(),
+            v0 + 1,
+            "continuous traffic and incoming RPCs must not keep resetting backoff"
+        );
+
+        // After an outbound idle gap >= FRESH_DEMAND_IDLE_GAP (still within 30s TTL):
+        // incoming RPC still does NOT reset backoff, while fresh outbound user traffic DOES.
+        if let Some(mut last_seen) = peer_mgr_a.recent_have_traffic.get_mut(&peer_b_id) {
+            *last_seen =
+                Instant::now() - PeerManager::FRESH_DEMAND_IDLE_GAP - Duration::from_millis(50);
+        }
+        peer_mgr_a.mark_recent_traffic_incoming(peer_b_id);
+        assert_eq!(
+            retry_sig.version(),
+            v0 + 1,
+            "incoming RPC within active window should not reset backoff"
+        );
+
+        if let Some(mut last_seen) = peer_mgr_a.recent_have_traffic.get_mut(&peer_b_id) {
+            *last_seen =
+                Instant::now() - PeerManager::FRESH_DEMAND_IDLE_GAP - Duration::from_millis(50);
+        }
+        peer_mgr_a.mark_recent_traffic(peer_b_id);
+        assert_eq!(
+            retry_sig.version(),
+            v0 + 2,
+            "fresh outbound demand after idle gap should break long backoff"
+        );
     }
 
     #[test]

@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+use atomic_shim::AtomicU64;
 
 use crate::proto::common::{NatType, StunInfo};
 use anyhow::Context;
@@ -970,6 +972,9 @@ pub trait StunInfoCollectorTrait: Send + Sync {
         udp: Arc<UdpSocket>,
     ) -> Result<SocketAddr, Error>;
     async fn get_tcp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error>;
+    /// Called when local IPv4 interfaces change (e.g. Wi-Fi switch) to drop stale NAT/public IP
+    /// state and trigger immediate re-detection instead of waiting for the 600s refresh timer.
+    fn on_network_changed(&self) {}
 }
 
 pub struct StunInfoCollector {
@@ -981,6 +986,7 @@ pub struct StunInfoCollector {
     public_ipv6: Arc<AtomicCell<Option<Ipv6Addr>>>,
     nat_test_result_time: Arc<AtomicCell<chrono::DateTime<Local>>>,
     redetect_notify: Arc<tokio::sync::Notify>,
+    redetect_epoch: Arc<AtomicU64>,
     tasks: std::sync::Mutex<JoinSet<()>>,
     started: AtomicBool,
 }
@@ -1008,12 +1014,16 @@ impl StunInfoCollectorTrait for StunInfoCollector {
             .map(|r| r.public_ips().into_iter().map(|x| x.to_string()).collect())
             .unwrap_or_default();
 
-        // my_Remote Patch 7/7b: when domestic UDP STUN and overseas TCP STUN return disjoint
-        // public IPs (e.g. upstream soft-router transparent proxy for overseas traffic),
-        // neither pollute public_ip nor advertise a bogus foreign tcp_nat_type (NoPat).
-        let tcp_matches_udp =
-            udp_public_ips.is_empty() || !tcp_public_ips.is_disjoint(&udp_public_ips);
-        if public_ip.is_empty() {
+        // my_Remote Patch 7/7b + 12d: when domestic UDP STUN is configured, never let unverified
+        // overseas TCP STUN (e.g. upstream soft-router transparent proxy exit IP) pollute
+        // `public_ip` or advertise a bogus `tcp_nat_type` while UDP STUN is empty/recovering.
+        let udp_stun_enabled = !self.stun_servers.read().unwrap().is_empty();
+        let tcp_matches_udp = if udp_stun_enabled {
+            !udp_public_ips.is_empty() && !tcp_public_ips.is_disjoint(&udp_public_ips)
+        } else {
+            udp_public_ips.is_empty() || !tcp_public_ips.is_disjoint(&udp_public_ips)
+        };
+        if public_ip.is_empty() && !udp_stun_enabled {
             public_ip.extend(tcp_public_ips.iter().cloned());
         }
         if let Some(v6) = self.public_ipv6.load() {
@@ -1068,11 +1078,13 @@ impl StunInfoCollectorTrait for StunInfoCollector {
             .unwrap_or_default();
 
         if stun_servers.is_empty() {
+            // Resolve 1 IP per domain across up to 4 distinct STUN providers so racing the
+            // first 2 servers spans 2 independent providers instead of 2 IPs of one host.
             let mut host_resolver =
-                HostResolverIter::new(self.stun_servers.read().unwrap().clone(), 2, false);
+                HostResolverIter::new(self.stun_servers.read().unwrap().clone(), 1, false);
             while let Some(addr) = host_resolver.next().await {
                 stun_servers.push(addr);
-                if stun_servers.len() >= 2 {
+                if stun_servers.len() >= 4 {
                     break;
                 }
             }
@@ -1158,6 +1170,14 @@ impl StunInfoCollectorTrait for StunInfoCollector {
 
         Err(Error::NotFound)
     }
+
+    fn on_network_changed(&self) {
+        self.redetect_epoch.fetch_add(1, Ordering::SeqCst);
+        *self.udp_nat_test_result.write().unwrap() = None;
+        *self.tcp_nat_test_result.write().unwrap() = None;
+        self.public_ipv6.store(None);
+        self.update_stun_info();
+    }
 }
 
 impl StunInfoCollector {
@@ -1175,6 +1195,7 @@ impl StunInfoCollector {
             public_ipv6: Arc::new(AtomicCell::new(None)),
             nat_test_result_time: Arc::new(AtomicCell::new(Local::now())),
             redetect_notify: Arc::new(tokio::sync::Notify::new()),
+            redetect_epoch: Arc::new(AtomicU64::new(0)),
             tasks: std::sync::Mutex::new(JoinSet::new()),
             started: AtomicBool::new(false),
         }
@@ -1269,8 +1290,10 @@ impl StunInfoCollector {
         let udp_nat_test_result = self.udp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let redetect_epoch = self.redetect_epoch.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let epoch = redetect_epoch.load(Ordering::SeqCst);
                 let udp_servers = stun_servers.read().unwrap().clone();
                 let udp_servers: Vec<String> = udp_servers
                     .iter()
@@ -1282,6 +1305,11 @@ impl StunInfoCollector {
                 let udp_detector = UdpNatTypeDetector::new(udp_servers, 1);
                 let mut udp_ret = udp_detector.detect_nat_type(0).await;
                 tracing::debug!(?udp_ret, "finish udp nat type detect");
+
+                if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                    tracing::debug!("discarding stale UDP STUN probe after network change");
+                    continue;
+                }
 
                 let mut nat_type = NatType::Unknown;
                 if let Ok(resp) = &udp_ret {
@@ -1307,10 +1335,22 @@ impl StunInfoCollector {
                     }
                 }
 
+                if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                    tracing::debug!("discarding stale UDP STUN extra bind after network change");
+                    continue;
+                }
+
                 let mut sleep_sec = 10;
                 if let Ok(resp) = &udp_ret {
                     nat_test_time.store(Local::now());
-                    *udp_nat_test_result.write().unwrap() = Some(resp.clone());
+                    // Do not clobber a same-network valid NAT detection with a transient empty timeout;
+                    // on real network switches `on_network_changed()` already cleared the cache to None.
+                    let should_store = nat_type != NatType::Unknown
+                        || !resp.stun_resps.is_empty()
+                        || udp_nat_test_result.read().unwrap().is_none();
+                    if should_store {
+                        *udp_nat_test_result.write().unwrap() = Some(resp.clone());
+                    }
                     if nat_type != NatType::Unknown
                         && (nat_type != NatType::Symmetric || resp.extra_bind_test.is_some())
                     {
@@ -1318,8 +1358,14 @@ impl StunInfoCollector {
                     }
                 }
 
+                let notified = redetect_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                    continue;
+                }
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = &mut notified => {}
                     _ = tokio::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -1329,8 +1375,10 @@ impl StunInfoCollector {
         let tcp_nat_test_result = self.tcp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let redetect_epoch = self.redetect_epoch.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let epoch = redetect_epoch.load(Ordering::SeqCst);
                 let tcp_servers = tcp_stun_servers.read().unwrap().clone();
                 let tcp_servers: Vec<String> = tcp_servers
                     .iter()
@@ -1343,6 +1391,10 @@ impl StunInfoCollector {
                 let tcp_ret = tcp_detector.detect_nat_type(0).await;
                 tracing::debug!(?tcp_ret, "finish tcp nat type detect");
 
+                if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                    continue;
+                }
+
                 let mut sleep_sec = 10;
                 if let Ok(resp) = &tcp_ret {
                     nat_test_time.store(Local::now());
@@ -1352,8 +1404,14 @@ impl StunInfoCollector {
                     }
                 }
 
+                let notified = redetect_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                    continue;
+                }
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = &mut notified => {}
                     _ = tokio::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -1363,18 +1421,32 @@ impl StunInfoCollector {
         let stun_servers = self.stun_servers_v6.clone();
         let stored_ipv6 = self.public_ipv6.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let redetect_epoch = self.redetect_epoch.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let epoch = redetect_epoch.load(Ordering::SeqCst);
                 let servers = stun_servers.read().unwrap().clone();
                 if servers.is_empty() {
+                    let notified = redetect_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                        continue;
+                    }
                     tokio::select! {
-                        _ = redetect_notify.notified() => {}
+                        _ = &mut notified => {}
                         _ = tokio::time::sleep(Duration::from_secs(360)) => {}
                     }
                     continue;
                 }
                 if let Some(x) = Self::get_public_ipv6(&servers).await {
-                    stored_ipv6.store(Some(x))
+                    if redetect_epoch.load(Ordering::SeqCst) == epoch {
+                        stored_ipv6.store(Some(x));
+                    }
+                }
+
+                if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                    continue;
                 }
 
                 let sleep_sec = if stored_ipv6.load().is_none() {
@@ -1383,8 +1455,14 @@ impl StunInfoCollector {
                     360
                 };
 
+                let notified = redetect_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                    continue;
+                }
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = &mut notified => {}
                     _ = tokio::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -1658,5 +1736,77 @@ mod tests {
         let stun_servers = vec!["::1:55355".to_string()];
         let ret = StunInfoCollector::get_public_ipv6(&stun_servers).await;
         println!("{:#?}", ret);
+    }
+
+    fn make_mock_bind_resp(
+        local: SocketAddr,
+        server: SocketAddr,
+        mapped: SocketAddr,
+    ) -> BindRequestResponse {
+        BindRequestResponse {
+            local_addr: local,
+            stun_server_addr: server,
+            recv_from_addr: server,
+            mapped_socket_addr: Some(mapped),
+            changed_socket_addr: None,
+            change_ip: false,
+            change_port: false,
+            real_ip_changed: false,
+            real_port_changed: false,
+            latency_us: 1000,
+        }
+    }
+
+    #[test]
+    fn udp_stun_enabled_blocks_overseas_tcp_stun_pollution_and_clears_on_network_change() {
+        let collector = StunInfoCollector::new(
+            vec!["stun.miwifi.com:3478".to_string()],
+            vec!["stun.hot-chilli.net:3478".to_string()],
+            vec![],
+        );
+        // Prevent background network probes in unit test
+        collector.started.store(true, Ordering::Relaxed);
+
+        let local: SocketAddr = "192.168.1.121:50000".parse().unwrap();
+        let tcp_proxy_ip: SocketAddr = "4.79.52.22:50000".parse().unwrap();
+        let tcp_res = StunNatTypeDetectResult::new(
+            StunTransport::Tcp,
+            local,
+            vec![
+                make_mock_bind_resp(local, "1.1.1.1:3478".parse().unwrap(), tcp_proxy_ip),
+                make_mock_bind_resp(local, "1.1.1.2:3478".parse().unwrap(), tcp_proxy_ip),
+            ],
+        );
+        *collector.tcp_nat_test_result.write().unwrap() = Some(tcp_res);
+
+        // When UDP STUN is configured but empty/recovering, overseas TCP STUN must NOT leak into public_ip or tcp_nat_type.
+        let info = collector.get_stun_info();
+        assert!(info.public_ip.is_empty(), "TCP proxy IP leaked: {:?}", info.public_ip);
+        assert_eq!(info.tcp_nat_type, NatType::Unknown as i32);
+
+        // Once UDP STUN succeeds with real domestic IP, disjoint TCP proxy IP is still rejected.
+        let udp_real_ip: SocketAddr = "180.165.29.232:32254".parse().unwrap();
+        let udp_res = StunNatTypeDetectResult::new(
+            StunTransport::Udp,
+            local,
+            vec![
+                make_mock_bind_resp(local, "111.206.174.2:3478".parse().unwrap(), udp_real_ip),
+                make_mock_bind_resp(local, "106.12.71.140:3478".parse().unwrap(), udp_real_ip),
+            ],
+        );
+        *collector.udp_nat_test_result.write().unwrap() = Some(udp_res);
+        let info = collector.get_stun_info();
+        assert_eq!(info.public_ip, vec!["180.165.29.232".to_string()]);
+        assert_eq!(info.udp_nat_type, NatType::PortRestricted as i32);
+        assert_eq!(info.tcp_nat_type, NatType::Unknown as i32);
+
+        // Network change must immediately wipe cached UDP/TCP STUN state and bump redetect epoch.
+        let epoch_before = collector.redetect_epoch.load(Ordering::SeqCst);
+        collector.on_network_changed();
+        assert_eq!(collector.redetect_epoch.load(Ordering::SeqCst), epoch_before + 1);
+        let cleared = collector.get_stun_info();
+        assert!(cleared.public_ip.is_empty());
+        assert_eq!(cleared.udp_nat_type, NatType::Unknown as i32);
+        assert_eq!(cleared.tcp_nat_type, NatType::Unknown as i32);
     }
 }

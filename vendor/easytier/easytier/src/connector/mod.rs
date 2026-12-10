@@ -53,9 +53,9 @@ pub(crate) fn should_background_p2p_with_peer(
 
 async fn set_bind_addr_for_peer_connector(
     connector: &mut (impl TunnelConnector + ?Sized),
-    is_ipv4: bool,
+    resolved_addr: SocketAddr,
     global_ctx: &ArcGlobalCtx,
-) {
+) -> Result<(), Error> {
     if cfg!(any(
         target_os = "android",
         any(
@@ -64,15 +64,33 @@ async fn set_bind_addr_for_peer_connector(
         ),
         target_env = "ohos"
     )) {
-        return;
+        return Ok(());
     }
 
+    let is_ipv4 = resolved_addr.is_ipv4();
     let ips = global_ctx.get_ip_collector().collect_ip_addrs().await;
     if is_ipv4 {
         let mut bind_addrs = vec![];
+        // Include current primary physical IPv4 first so Wi-Fi/NIC switches recover
+        // immediately even before IPCollector's background poll ticks.
+        if !resolved_addr.ip().is_loopback() {
+            if let Some((_, primary_ip)) = crate::common::network::primary_physical_ipv4_iface() {
+                bind_addrs.push(SocketAddrV4::new(primary_ip, 0).into());
+            }
+        }
         for ipv4 in ips.interface_ipv4s {
             let socket_addr = SocketAddrV4::new(ipv4.into(), 0).into();
-            bind_addrs.push(socket_addr);
+            if !bind_addrs.contains(&socket_addr) {
+                bind_addrs.push(socket_addr);
+            }
+        }
+        // my_Remote Patch 12e: when bind_device = true and no physical IPv4 interface is
+        // currently available (e.g. mid-Wi-Fi handoff), refuse to fall back to unbound
+        // default routing so bootstrap TCP connections never leak into Clash TUN (198.18.0.1).
+        if bind_addrs.is_empty() && !resolved_addr.ip().is_loopback() {
+            return Err(Error::AnyhowError(anyhow::anyhow!(
+                "no physical ipv4 interface available while bind_device is enabled"
+            )));
         }
         connector.set_bind_addrs(bind_addrs);
     } else {
@@ -87,7 +105,7 @@ async fn set_bind_addr_for_peer_connector(
         }
         connector.set_bind_addrs(bind_addrs);
     }
-    let _ = connector;
+    Ok(())
 }
 
 struct ResolvedConnectorAddr {
@@ -271,10 +289,10 @@ pub async fn create_connector_by_url(
             if global_ctx.config.get_flags().bind_device {
                 set_bind_addr_for_peer_connector(
                     &mut connector,
-                    resolved_addr.addr.is_ipv4(),
+                    resolved_addr.addr,
                     global_ctx,
                 )
-                .await;
+                .await?;
             }
             connector
         }
