@@ -158,9 +158,11 @@ pub fn has_attached_primary_output() -> bool {
 
 /// 检查当前是否存在真实的活动主显示器输出（排除无输出、无 CCD 活动路径、幽灵 Parsec 0x10 屏、Windows 模拟屏及独占第三方冲突虚拟屏）
 pub fn has_real_attached_primary_output() -> bool {
-    has_attached_primary_output()
-        && win_vdd::has_active_ccd_primary_path()
-        && !win_vdd::should_auto_replace_primary_with_parsec_vdd()
+    if !has_attached_primary_output() {
+        return false;
+    }
+    let probe = win_vdd::probe_display_topology();
+    probe.primary_kind.is_some() && !probe.needs_auto_vdd_takeover()
 }
 
 pub fn additional_displays() -> Result<Vec<([u16; 32], u32, u32)>> {
@@ -226,15 +228,16 @@ impl DxgiCore {
                     candidates
                         .into_iter()
                         .max_by_key(|(_, _, desc)| {
-                            let is_parsec =
-                                win_vdd::is_parsec_display_device_name(&desc.DeviceName);
-                            let is_third = !is_parsec
+                            // 先检查是否为模拟屏或 0x10/PnP 缺席幽灵虚拟屏，严禁让幽灵 Parsec 屏压过真实物理屏！
+                            let is_sim =
+                                win_vdd::is_simulated_display_device_name(&desc.DeviceName);
+                            let is_parsec = !is_sim
+                                && win_vdd::is_parsec_display_device_name(&desc.DeviceName);
+                            let is_third = !is_sim
+                                && !is_parsec
                                 && win_vdd::is_third_party_virtual_display_device_name(
                                     &desc.DeviceName,
                                 );
-                            let is_sim = !is_parsec
-                                && !is_third
-                                && win_vdd::is_simulated_display_device_name(&desc.DeviceName);
                             rank_primary_output_candidate(prefer_parsec, is_parsec, is_third, is_sim)
                         })
                         .context("未发现可用的目标显示器")?
@@ -258,10 +261,15 @@ impl DxgiCore {
                     (name, sw)
                 })
                 .unwrap_or_else(|| ("Unknown".to_string(), false));
-            let is_parsec_virtual = win_vdd::is_parsec_display_device_name(&desc.DeviceName);
+            // 先结合 PnP 在位核验识别模拟屏与 0x10/PnP 缺席幽灵虚拟屏：
+            // 幽灵 Parsec 屏绝不能将 `is_parsec_virtual` 标为 true，否则会绕过运行时自动虚拟屏替换与 2s 巡检！
+            let is_ghost_or_simulated =
+                win_vdd::is_simulated_display_device_name(&desc.DeviceName);
+            let is_parsec_name = win_vdd::is_parsec_display_device_name(&desc.DeviceName);
+            let is_parsec_virtual = is_parsec_name && !is_ghost_or_simulated;
             let is_virtual_output =
-                is_parsec_virtual || win_vdd::is_virtual_display_device_name(&desc.DeviceName);
-            let third_party_virtual_name = if is_parsec_virtual {
+                is_parsec_name || win_vdd::is_virtual_display_device_name(&desc.DeviceName);
+            let third_party_virtual_name = if is_parsec_name || is_ghost_or_simulated {
                 None
             } else {
                 win_vdd::third_party_virtual_display_name(&desc.DeviceName)
@@ -269,10 +277,6 @@ impl DxgiCore {
             let is_software_fallback_on_gpu = !is_virtual_output
                 && is_software_adapter
                 && win_vdd::detect_preferred_hardware_gpu_vendor_id().is_some();
-            // 结合 PnP 在位核验：即使是 Parsec 名称，若落入 0x10 幽灵屏（is_simulated_display_device_name 返回 true）
-            // 也标记为 simulated_headless，杜绝 DXGI 死绑无守卫的幽灵屏！
-            let is_ghost_or_simulated =
-                win_vdd::is_simulated_display_device_name(&desc.DeviceName);
             let is_simulated_headless =
                 is_ghost_or_simulated || (!is_virtual_output && is_software_fallback_on_gpu);
 

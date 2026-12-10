@@ -1939,6 +1939,7 @@ pub fn schedule_post_update_cleanup() {
                 // 注意：macOS .app Bundle 不可在签名完成后再修改 Contents/MacOS 目录
                 if detect_macos_app_bundle(dir).is_none() {
                     let prev = dir.join(prev_binary_name());
+                    #[cfg(windows)]
                     let mut had_prev = prev.is_file();
                     let _ = fs::remove_file(&prev);
                     let _ = fs::remove_file(dir.join("my-remote-app.broken.exe"));
@@ -1950,7 +1951,10 @@ pub fn schedule_post_update_cleanup() {
                             }
                             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                                 if name.starts_with("my-remote-app.prev.") {
-                                    had_prev = true;
+                                    #[cfg(windows)]
+                                    {
+                                        had_prev = true;
+                                    }
                                     let _ = fs::remove_file(&p);
                                 }
                             }

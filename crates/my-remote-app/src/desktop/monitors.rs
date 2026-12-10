@@ -152,6 +152,7 @@ pub(super) fn set_monitor_resolution(
             Ok(refresh_catalog(catalog))
         }
         #[cfg(not(windows))]
+        #[allow(unreachable_patterns)]
         _ => {
             let _ = (width, height);
             anyhow::bail!("当前远端平台暂不支持动态切换副屏分辨率")

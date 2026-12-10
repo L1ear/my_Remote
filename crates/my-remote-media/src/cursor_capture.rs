@@ -468,7 +468,7 @@ fn unpremultiply_cursor_rgba_if_needed(rgba: &mut [u8]) {
 
 /// 为 XOR 反色像素（经典 I 型文字光标 / VDI 彩色反色十字）的透明邻域补 1px 深色描边，
 /// 确保在白底网页与暗色 IDE / 终端下都锐利可见。
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn apply_xor_contrast_outline(width: usize, height: usize, rgba: &mut [u8], xor_flags: &[bool]) {
     if !xor_flags.iter().any(|&v| v) {
         return;

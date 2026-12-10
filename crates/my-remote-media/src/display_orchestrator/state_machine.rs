@@ -571,14 +571,14 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
         let (final_mode, action) = if need_parsec_recovery {
             if probe.has_live_parsec_primary() && self.backend.owned_guard_count() > 0 {
                 // 活 Parsec 虚拟屏在锁屏/解锁期间保持完好：仅校验分辨率是否被 Windows 回弹到 1080p
-                self.reapply_exclusive_target_if_bounced(resume_mode, fallback_size);
+                self.reapply_session_target_if_bounced(resume_mode, fallback_size);
                 (resume_mode, UnlockRecoveryAction::Ready)
             } else if self.backend.owned_guard_count() > 0
                 && self.backend.activate_existing_parsec_primary()
             {
-                self.reapply_exclusive_target_if_bounced(resume_mode, fallback_size);
+                self.reapply_session_target_if_bounced(resume_mode, fallback_size);
                 (resume_mode, UnlockRecoveryAction::RemountedLiveParsec)
-            } else if self.auto_virtual_display
+            } else if (self.auto_virtual_display || expects_parsec)
                 && self.backend.supports_virtual_display()
                 && self.backend.query_driver_status().is_ready()
             {
@@ -593,15 +593,14 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
                     Ok(()) => {
                         let recovered_mode = match resume_mode {
                             BaseDisplayMode::ExclusiveVdd { target_size, .. } => {
-                                let m = BaseDisplayMode::ExclusiveVdd {
+                                BaseDisplayMode::ExclusiveVdd {
                                     target_size,
                                     extra_extended: 0,
-                                };
-                                self.reapply_exclusive_target_if_bounced(m, fallback_size);
-                                m
+                                }
                             }
                             _ => BaseDisplayMode::AutoFallbackVdd,
                         };
+                        self.reapply_session_target_if_bounced(recovered_mode, fallback_size);
                         (recovered_mode, UnlockRecoveryAction::RemountedLiveParsec)
                     }
                     Err(e) => {
@@ -626,22 +625,25 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
         action
     }
 
-    fn reapply_exclusive_target_if_bounced(
+    fn reapply_session_target_if_bounced(
         &mut self,
         mode: BaseDisplayMode,
         fallback_size: (u32, u32),
     ) {
-        if let BaseDisplayMode::ExclusiveVdd {
-            target_size: Some((tw, th)),
-            ..
-        } = mode
-        {
+        let target = match mode {
+            BaseDisplayMode::ExclusiveVdd { target_size, .. } => {
+                target_size.or(self.last_preferred_size)
+            }
+            BaseDisplayMode::AutoFallbackVdd => self.last_preferred_size,
+            _ => None,
+        };
+        if let Some((tw, th)) = target {
             let snap = self.backend.display_snapshot(fallback_size);
             if (snap.current_width, snap.current_height) != (tw, th)
                 && self.backend.primary_supports_mode(tw, th)
             {
                 tracing::info!(
-                    "解锁恢复检测到独占虚拟屏分辨率由 {}×{} 回弹，立即恢复会话目标分辨率 {tw}×{th}",
+                    "解锁恢复检测到会话虚拟屏分辨率由 {}×{} 回弹，立即恢复会话目标分辨率 {tw}×{th}",
                     snap.current_width,
                     snap.current_height
                 );
@@ -749,28 +751,31 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
         }
 
         if let Some(st) = self.backend.primary_guard_status() {
-            if st.age_ms >= 3_500 {
+            let on_secure = matches!(self.state, DisplayModeState::SecureDesktop { .. })
+                || self.backend.is_input_desktop_secure();
+            if st.age_ms >= 3_500 && !on_secure {
                 let probe = self.backend.probe_topology();
-                let targets_gone = probe.available_live_parsec_targets == 0;
-                let exclusive_lost = self.state.is_exclusive()
-                    && !probe.has_live_parsec_primary()
-                    && self.backend.owned_guard_count() == 1
-                    && !matches!(self.state, DisplayModeState::SecureDesktop { .. });
-                if targets_gone || exclusive_lost {
-                    tracing::warn!(
-                        "HostDisplayCoordinator 巡检发现 Parsec 虚拟屏已从真实 CCD 拓扑中消失 (state={:?}, guards={}, targets_gone={})，自动释放残留句柄",
-                        self.state,
-                        self.backend.owned_guard_count(),
-                        targets_gone
-                    );
-                    self.backend.drop_all_guards();
-                    self.backend.clear_saved_topology();
-                    self.state = DisplayModeState::PhysicalActive;
-                    self.last_notice = Some(
-                        "检测到虚拟显示器已被系统意外移除，已同步重置状态；可重新点击「仅用虚拟屏」"
-                            .to_string(),
-                    );
-                    return true;
+                if !probe.ccd_query_failed {
+                    let targets_gone = probe.available_live_parsec_targets == 0;
+                    let exclusive_lost = self.state.is_exclusive()
+                        && !probe.has_live_parsec_primary()
+                        && self.backend.owned_guard_count() == 1;
+                    if targets_gone || exclusive_lost {
+                        tracing::warn!(
+                            "HostDisplayCoordinator 巡检发现 Parsec 虚拟屏已从真实 CCD 拓扑中消失 (state={:?}, guards={}, targets_gone={})，自动释放残留句柄",
+                            self.state,
+                            self.backend.owned_guard_count(),
+                            targets_gone
+                        );
+                        self.backend.drop_all_guards();
+                        self.backend.clear_saved_topology();
+                        self.state = DisplayModeState::PhysicalActive;
+                        self.last_notice = Some(
+                            "检测到虚拟显示器已被系统意外移除，已同步重置状态；可重新点击「仅用虚拟屏」"
+                                .to_string(),
+                        );
+                        return true;
+                    }
                 }
             }
         }
@@ -869,10 +874,9 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
         }
         self.pending_deferred_exclusive = None;
 
-        let need_refresh_for_preferred = valid_preferred.is_some_and(|(w, h)| {
-            !self.backend.inspect_vdd_config(Some((w, h))).presets_ok
-                || !self.backend.primary_supports_mode(w, h)
-        });
+        // 仅当当前活动主屏尚不支持目标分辨率时才需要写入预置并热插/重载；若已直接支持则原地复用零闪烁！
+        let need_refresh_for_preferred =
+            valid_preferred.is_some_and(|(w, h)| !self.backend.primary_supports_mode(w, h));
 
         let probe = self.backend.probe_topology();
 
@@ -915,7 +919,9 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
                     && self.backend.inspect_vdd_config(Some((pw, ph))).presets_ok
                 {
                     if let Err(e) = self.auto_reload_and_replug_exclusive(pw, ph) {
-                        tracing::warn!("刷新独占虚拟屏后自动热重载驱动未完成: {e:#}");
+                        tracing::warn!("刷新独占虚拟屏后自动热重载驱动失败: {e:#}");
+                        self.last_notice = Some(format!("自动热重载虚拟屏驱动失败: {e:#}"));
+                        return Err(e);
                     }
                 }
                 self.last_notice = Some(format!(
@@ -936,12 +942,6 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
             && probe.active_real_physical_count == 0
             && probe.active_third_party_virtual_count == 0
         {
-            if let Err(e) = self
-                .backend
-                .configure_vdd_presets(valid_preferred, false, false)
-            {
-                tracing::debug!("升级 AutoFallbackVdd 时预写 Parsec VDD 预置表失败: {e:#}");
-            }
             if !need_refresh_for_preferred {
                 let extra = self.backend.owned_guard_count().saturating_sub(1);
                 self.state = DisplayModeState::ExclusiveVdd {
@@ -952,6 +952,12 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
                     "已切入「仅使用虚拟屏」（标准 SDR 画面，已复用当前无头虚拟屏）".to_string(),
                 );
                 return Ok(EnableExclusiveOutcome::Active);
+            }
+            if let Err(e) = self
+                .backend
+                .configure_vdd_presets(valid_preferred, false, false)
+            {
+                tracing::debug!("升级 AutoFallbackVdd 时预写 Parsec VDD 预置表失败: {e:#}");
             }
             if let Some((pw, ph)) = valid_preferred {
                 if self.backend.inspect_vdd_config(Some((pw, ph))).presets_ok {
@@ -965,7 +971,9 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
                     };
                     if !self.backend.primary_supports_mode(pw, ph) {
                         if let Err(e) = self.auto_reload_and_replug_exclusive(pw, ph) {
-                            tracing::warn!("升级独占虚拟屏后自动热重载驱动未完成: {e:#}");
+                            tracing::warn!("升级独占虚拟屏后自动热重载驱动失败: {e:#}");
+                            self.last_notice = Some(format!("自动热重载虚拟屏驱动失败: {e:#}"));
+                            return Err(e);
                         }
                     }
                     self.last_notice = Some(format!(
@@ -1026,7 +1034,9 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
                 && self.backend.inspect_vdd_config(Some((pw, ph))).presets_ok
             {
                 if let Err(e) = self.auto_reload_and_replug_exclusive(pw, ph) {
-                    tracing::warn!("首次切换虚拟屏后自动热重载驱动未完成: {e:#}");
+                    tracing::warn!("首次切换虚拟屏后自动热重载驱动失败: {e:#}");
+                    self.last_notice = Some(format!("自动热重载虚拟屏驱动失败: {e:#}"));
+                    return Err(e);
                 }
             }
         }
@@ -1179,7 +1189,14 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
             self.backend.drop_all_guards();
             self.backend.sleep_ms(200);
             if !self.state.is_closed() {
-                self.state = DisplayModeState::PhysicalActive;
+                self.state = if matches!(self.state, DisplayModeState::SecureDesktop { .. }) {
+                    DisplayModeState::SecureDesktop {
+                        resume_mode: BaseDisplayMode::PhysicalActive,
+                        deferred_exclusive: None,
+                    }
+                } else {
+                    DisplayModeState::PhysicalActive
+                };
             }
             self.last_notice = Some("已关闭虚拟屏并恢复原始显示器".to_string());
             return Ok(());
@@ -1199,7 +1216,14 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
         self.backend.drop_all_guards();
         self.backend.sleep_ms(180);
         if !self.state.is_closed() {
-            self.state = DisplayModeState::PhysicalActive;
+            self.state = if matches!(self.state, DisplayModeState::SecureDesktop { .. }) {
+                DisplayModeState::SecureDesktop {
+                    resume_mode: BaseDisplayMode::PhysicalActive,
+                    deferred_exclusive: None,
+                }
+            } else {
+                DisplayModeState::PhysicalActive
+            };
         }
         self.last_notice = Some("已卸载全部虚拟显示器".to_string());
         Ok(())
@@ -1209,7 +1233,6 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
     pub fn begin_driver_reload(&mut self) -> (bool, Option<(u32, u32)>) {
         let was_exclusive = self.state.is_exclusive();
         let preferred = self.last_preferred_size;
-        self.driver_installing = true;
         if let Err(e) = self.disable_all(true) {
             tracing::warn!("重载驱动前释放会话虚拟屏句柄异常: {e:#}");
         }
@@ -1279,6 +1302,9 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
         drag_wireframe: Option<bool>,
         fallback_size: (u32, u32),
     ) -> RemoteDisplayState {
+        if self.state.is_closed() {
+            return self.backend.display_snapshot(fallback_size);
+        }
         let snap = self.backend.apply_display_config(
             width,
             height,
@@ -1287,7 +1313,7 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
             drag_wireframe,
             fallback_size,
         );
-        // 若在独占虚拟屏状态下成功切换分辨率，同步更新目标分辨率记忆，确保锁屏解锁后防 1080p 回弹！
+        // 若在独占/自动虚拟屏状态下成功切换分辨率，同步更新目标分辨率记忆，确保锁屏解锁后防 1080p 回弹！
         if let (Some(w), Some(h)) = (width, height) {
             if (snap.current_width, snap.current_height) == (w, h) {
                 self.last_preferred_size = Some((w, h));
@@ -1313,6 +1339,9 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
     }
 
     pub fn restore_original_display(&mut self, fallback_size: (u32, u32)) -> RemoteDisplayState {
+        if self.state.is_closed() {
+            return self.backend.display_snapshot(fallback_size);
+        }
         self.backend.restore_original_display(fallback_size)
     }
 

@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-my-remote-common = { path = "../my-remote-common" }
 my-remote-proto = { path = "../my-remote-proto" }
 tracing.workspace = true
 
@@ -14,6 +13,7 @@ tracing.workspace = true
 libloading = "0.8"
 
 [target.'cfg(windows)'.dependencies]
+my-remote-common = { path = "../my-remote-common" }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",

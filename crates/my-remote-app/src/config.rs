@@ -644,6 +644,7 @@ impl WorkerLiveStatus {
         }
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn save(&self) {
         let path = AppConfig::service_worker_status_path();
         if let Ok(json) = serde_json::to_string(self) {

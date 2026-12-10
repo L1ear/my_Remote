@@ -9,6 +9,7 @@
 //! - macOS / Linux 下提供零开销安全占位（`is_available() == false`），不影响三端编译与关闭行为。
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum TrayAction {
     ShowWindow,
     ToggleAllowIncoming,

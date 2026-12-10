@@ -38,6 +38,9 @@ struct MockDisplayBackend {
     teardown_skip_restore_args: Vec<bool>,
     configure_preset_restarts: usize,
     fail_plug_in: bool,
+    fail_configure_presets: bool,
+    fail_force_restart_presets: bool,
+    restore_original_calls: usize,
 }
 
 impl Default for MockDisplayBackend {
@@ -70,6 +73,9 @@ impl Default for MockDisplayBackend {
             teardown_skip_restore_args: Vec::new(),
             configure_preset_restarts: 0,
             fail_plug_in: false,
+            fail_configure_presets: false,
+            fail_force_restart_presets: false,
+            restore_original_calls: 0,
         }
     }
 }
@@ -170,8 +176,14 @@ impl DisplayBackend for MockDisplayBackend {
         allow_restart: bool,
         force_restart: bool,
     ) -> Result<()> {
+        if self.fail_configure_presets {
+            bail!("mock non-admin registry write denied");
+        }
+        if force_restart && self.fail_force_restart_presets {
+            bail!("mock driver restart failed");
+        }
         if let Some(sz) = preferred_size {
-            if !self.supported_modes.contains(&sz) {
+            if !self.fail_force_restart_presets && !self.supported_modes.contains(&sz) {
                 self.supported_modes.push(sz);
             }
             self.presets_ok = true;
@@ -355,6 +367,7 @@ impl DisplayBackend for MockDisplayBackend {
     }
 
     fn restore_original_display(&mut self, fallback_size: (u32, u32)) -> RemoteDisplayState {
+        self.restore_original_calls += 1;
         self.current_size = (1920, 1080);
         self.display_snapshot(fallback_size)
     }
@@ -626,4 +639,171 @@ fn handle_stale_vdd_guard_protects_pin_unlock_window_and_drops_dead_guard() {
     assert!(orch.handle_stale_vdd_guard(6_500, Some(5_500), true));
     assert_eq!(orch.backend().owned_guard_count(), 0);
     assert_eq!(orch.state(), DisplayModeState::PhysicalActive);
+}
+
+#[test]
+fn reconcile_live_state_protects_live_guard_on_secure_desktop_and_ccd_query_failure() {
+    let mut orch = DisplayOrchestrator::new(MockDisplayBackend::headless(), true);
+    orch.prepare_initial_display((1920, 1080));
+    orch.enable_exclusive(Some((2560, 1440))).unwrap();
+    orch.backend_mut().guards[0].age_ms = 10_000;
+
+    // 1. 处于 Winlogon 安全桌面期间，即使 QueryDisplayConfig 返回空目标列表也绝不能误杀活守卫！
+    orch.backend_mut().secure_desktop = true;
+    orch.on_enter_secure_desktop();
+    orch.backend_mut().topology.available_live_parsec_targets = 0;
+    orch.backend_mut().topology.primary_kind = None;
+    assert!(!orch.reconcile_live_state());
+    assert_eq!(orch.backend().owned_guard_count(), 1);
+    assert!(matches!(
+        orch.state(),
+        DisplayModeState::SecureDesktop {
+            resume_mode: BaseDisplayMode::ExclusiveVdd { .. },
+            ..
+        }
+    ));
+
+    // 2. 即使在普通桌面下，若 QueryDisplayConfig 返回 ERROR_ACCESS_DENIED (ccd_query_failed=true) 同样绝不误杀！
+    orch.backend_mut().secure_desktop = false;
+    orch.backend_mut().topology.available_live_parsec_targets = 1;
+    orch.backend_mut().topology.primary_kind = Some(DisplayPathKind::LiveParsecVirtual);
+    let _ = orch.on_exit_secure_desktop((1920, 1080));
+    orch.backend_mut().topology.available_live_parsec_targets = 0;
+    orch.backend_mut().topology.primary_kind = None;
+    orch.backend_mut().topology.ccd_query_failed = true;
+    assert!(!orch.reconcile_live_state());
+    assert_eq!(orch.backend().owned_guard_count(), 1);
+    assert!(orch.is_exclusive());
+}
+
+#[test]
+fn closed_orchestrator_rejects_late_display_config_and_restore_mutations() {
+    let mut orch = DisplayOrchestrator::new(MockDisplayBackend::default(), true);
+    orch.prepare_initial_display((1920, 1080));
+    orch.teardown_for_shutdown();
+    assert!(orch.is_closed());
+
+    let _ = orch.apply_display_config(Some(2560), Some(1440), None, None, None, (1920, 1080));
+    let _ = orch.restore_original_display((1920, 1080));
+    assert!(
+        orch.backend().apply_config_calls.is_empty(),
+        "Closed 状态绝不能再调用底层 apply_display_config"
+    );
+    assert_eq!(
+        orch.backend().restore_original_calls,
+        0,
+        "Closed 状态绝不能再调用底层 restore_original_display"
+    );
+}
+
+#[test]
+fn auto_fallback_restores_bounced_resolution_and_explicit_exclusive_recovers_without_auto_vdd() {
+    // 1. 无头主机处于 AutoFallbackVdd，用户直接 SetDisplayConfig 切到 2560x1440，锁屏解锁被弹回 1080p 后必须恢复 2560x1440
+    let mut orch = DisplayOrchestrator::new(MockDisplayBackend::headless(), true);
+    orch.prepare_initial_display((1920, 1080));
+    assert_eq!(orch.state(), DisplayModeState::AutoFallbackVdd);
+    orch.apply_display_config(Some(2560), Some(1440), None, None, None, (1920, 1080));
+    assert_eq!(orch.backend().current_size, (2560, 1440));
+
+    orch.backend_mut().secure_desktop = true;
+    orch.on_enter_secure_desktop();
+    orch.backend_mut().current_size = (1920, 1080);
+    orch.backend_mut().secure_desktop = false;
+    let act = orch.on_exit_secure_desktop((1920, 1080));
+    assert_eq!(act, UnlockRecoveryAction::Ready);
+    assert_eq!(orch.backend().current_size, (2560, 1440));
+
+    // 2. auto_virtual_display=false 但用户显式开启了 ExclusiveVdd：锁屏期间守卫死亡，解锁后仍应自动重建用户显式独占屏
+    let mut manual = DisplayOrchestrator::new(MockDisplayBackend::default(), false);
+    manual.prepare_initial_display((1920, 1080));
+    manual.enable_exclusive(Some((2560, 1440))).unwrap();
+    manual.apply_display_config(Some(2560), Some(1440), None, None, None, (1920, 1080));
+
+    manual.backend_mut().secure_desktop = true;
+    manual.on_enter_secure_desktop();
+    manual.backend_mut().guards[0].alive = false;
+    manual.backend_mut().topology = DisplayTopologyProbe {
+        active_ghost_virtual_count: 1,
+        primary_kind: Some(DisplayPathKind::GhostVirtual),
+        available_live_parsec_targets: 0,
+        active_unique_desktops: 1,
+        ..Default::default()
+    };
+    manual.backend_mut().current_size = (1920, 1080);
+    manual.backend_mut().secure_desktop = false;
+
+    let act2 = manual.on_exit_secure_desktop((1920, 1080));
+    assert_eq!(act2, UnlockRecoveryAction::RemountedLiveParsec);
+    assert_eq!(manual.backend().owned_guard_count(), 1);
+    assert_eq!(manual.backend().current_size, (2560, 1440));
+    assert!(manual.is_exclusive());
+}
+
+#[test]
+fn enable_exclusive_handles_non_admin_presets_and_propagates_auto_reload_error() {
+    // 1. AutoFallbackVdd 已原生支持 2560x1440，即使 presets_ok=false 也不应冗余拔插或重载驱动
+    let mut b1 = MockDisplayBackend::headless();
+    b1.presets_ok = false;
+    let mut orch1 = DisplayOrchestrator::new(b1, true);
+    orch1.prepare_initial_display((1920, 1080));
+    assert_eq!(orch1.backend().plug_in_calls, 1);
+    let out1 = orch1.enable_exclusive(Some((2560, 1440))).unwrap();
+    assert_eq!(out1, EnableExclusiveOutcome::Active);
+    assert_eq!(orch1.backend().plug_in_calls, 1);
+    assert_eq!(orch1.backend().configure_preset_restarts, 0);
+
+    // 2. 非管理员在 AutoFallbackVdd 下请求未支持自定义分辨率 (3420x2214) 且无权写注册表：
+    //    原地升级为 ExclusiveVdd 并提示用户点击「修复/重载驱动」，不拔掉现有无头虚拟屏
+    let mut b2 = MockDisplayBackend::headless();
+    b2.presets_ok = false;
+    b2.fail_configure_presets = true;
+    let mut orch2 = DisplayOrchestrator::new(b2, true);
+    orch2.prepare_initial_display((1920, 1080));
+    let out2 = orch2.enable_exclusive(Some((3420, 2214))).unwrap();
+    assert_eq!(out2, EnableExclusiveOutcome::Active);
+    assert_eq!(orch2.backend().owned_guard_count(), 1);
+    assert_eq!(orch2.backend().plug_in_calls, 1);
+    assert!(orch2
+        .vdd_snapshot(false)
+        .last_notice
+        .as_deref()
+        .is_some_and(|n| n.contains("修复/重载驱动")));
+
+    // 3. 若 auto_reload_and_replug_exclusive 失败（已释放全部守卫并回退 PhysicalActive），
+    //    绝不能吞掉错误伪报 Ok(Active)！
+    let mut b3 = MockDisplayBackend::headless();
+    b3.presets_ok = false;
+    b3.fail_force_restart_presets = true;
+    let mut orch3 = DisplayOrchestrator::new(b3, true);
+    orch3.prepare_initial_display((1920, 1080));
+    let err3 = orch3.enable_exclusive(Some((3420, 2214)));
+    assert!(err3.is_err(), "driver reload failure must propagate as Err");
+    assert_eq!(orch3.state(), DisplayModeState::PhysicalActive);
+    assert_eq!(orch3.backend().owned_guard_count(), 0);
+}
+
+#[test]
+fn driver_reload_finish_allows_reconcile_and_disable_all_preserves_secure_desktop() {
+    let mut orch = DisplayOrchestrator::new(MockDisplayBackend::default(), true);
+    orch.prepare_initial_display((1920, 1080));
+    orch.enable_exclusive(Some((2560, 1440))).unwrap();
+
+    let _ = orch.begin_driver_reload();
+    assert!(orch.is_reloading());
+    orch.finish_driver_reload();
+    assert!(!orch.is_reloading());
+    assert!(!orch.is_installing());
+
+    // 重新启用独占屏并切入安全桌面后调用 disable_all(false)，应保持 SecureDesktop 而非丢失锁屏状态
+    orch.enable_exclusive(Some((2560, 1440))).unwrap();
+    orch.backend_mut().secure_desktop = true;
+    orch.on_enter_secure_desktop();
+    orch.disable_all(false).unwrap();
+    assert_eq!(
+        orch.state(),
+        DisplayModeState::SecureDesktop {
+            resume_mode: BaseDisplayMode::PhysicalActive,
+            deferred_exclusive: None,
+        }
+    );
 }

@@ -9,6 +9,7 @@
 
 use anyhow::{ensure, Context, Result};
 use std::ffi::OsString;
+use std::marker::PhantomData;
 use std::mem::{size_of, MaybeUninit};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -89,6 +90,7 @@ impl WinSessionImpersonator {
                 match unsafe { ImpersonateLoggedOnUser(HANDLE(effective.as_raw_handle())) } {
                     Ok(()) => Some(ImpersonationGuard {
                         _token: Some(effective),
+                        _not_send_sync: PhantomData,
                     }),
                     Err(e) => {
                         tracing::debug!(
@@ -151,13 +153,18 @@ impl WinSessionImpersonator {
         self.verify_logon()?;
         unsafe { ImpersonateLoggedOnUser(HANDLE(self.token.as_raw_handle())) }
             .context("无法切换到 Windows 桌面用户权限")?;
-        Ok(ImpersonationGuard { _token: None })
+        Ok(ImpersonationGuard {
+            _token: None,
+            _not_send_sync: PhantomData,
+        })
     }
 }
 
 /// RAII 模拟守卫：离开作用域强制调用 `RevertToSelf()`，若恢复失败立即 `abort()` 防止污染线程池。
+/// 显式约束为 `!Send + !Sync`（线程本地安全上下文严禁跨 `.await` 或跨线程传递）。
 pub struct ImpersonationGuard {
     _token: Option<OwnedHandle>,
+    _not_send_sync: PhantomData<*mut ()>,
 }
 
 impl Drop for ImpersonationGuard {

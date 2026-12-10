@@ -194,16 +194,16 @@ pub(crate) fn rank_primary_output_candidate(
     is_third_party_virtual: bool,
     is_simulated_headless: bool,
 ) -> u8 {
+    if is_simulated_headless {
+        return 0;
+    }
     if is_parsec {
         return if prefer_parsec { 4 } else { 3 };
     }
-    if !is_simulated_headless && !is_third_party_virtual {
+    if !is_third_party_virtual {
         return 3;
     }
-    if is_third_party_virtual {
-        return 1;
-    }
-    0
+    1
 }
 
 /// 刚退出安全桌面（或切换显示模式）后，允许对首帧僵死 DXGI 执行“GDI 补图 + 重建 DXGI”的最大重试次数。

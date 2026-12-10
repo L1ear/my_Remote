@@ -26,6 +26,9 @@ pub struct DisplayTopologyProbe {
     pub available_live_parsec_targets: usize,
     /// 独立桌面坐标区域数
     pub active_unique_desktops: usize,
+    /// `QueryDisplayConfig` 本次查询是否失败（例如锁屏/Winlogon 桌面切换瞬间返回 `ERROR_ACCESS_DENIED`）：
+    /// 为 `true` 时绝不能把空结果误判为“虚拟屏已被系统移除”而误杀健康守卫！
+    pub ccd_query_failed: bool,
 }
 
 impl DisplayTopologyProbe {
@@ -291,49 +294,58 @@ mod imp {
         let has_hw_gpu = detect_preferred_hardware_gpu_vendor_id().is_some();
 
         let mut probe = DisplayTopologyProbe::default();
-        if let Ok((paths, modes)) = query_ccd(QDC_ONLY_ACTIVE_PATHS) {
-            let mut origins: HashSet<(i32, i32)> = HashSet::new();
-            for p in &paths {
-                let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx as usize };
-                if let Some(m) = modes.get(idx) {
-                    if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                        let pos = unsafe { m.Anonymous.sourceMode.position };
-                        origins.insert((pos.x, pos.y));
+        match query_ccd(QDC_ONLY_ACTIVE_PATHS) {
+            Ok((paths, modes)) => {
+                let mut origins: HashSet<(i32, i32)> = HashSet::new();
+                for p in &paths {
+                    let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx as usize };
+                    if let Some(m) = modes.get(idx) {
+                        if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                            let pos = unsafe { m.Anonymous.sourceMode.position };
+                            origins.insert((pos.x, pos.y));
+                        }
+                    }
+                    let kind = classify_live_ccd_path(p, present.as_ref(), has_hw_gpu);
+                    match kind {
+                        DisplayPathKind::RealPhysical => probe.active_real_physical_count += 1,
+                        DisplayPathKind::LiveParsecVirtual => probe.active_live_parsec_count += 1,
+                        DisplayPathKind::ThirdPartyVirtual => {
+                            probe.active_third_party_virtual_count += 1
+                        }
+                        DisplayPathKind::GhostVirtual => probe.active_ghost_virtual_count += 1,
+                        DisplayPathKind::SimulatedHeadless => {
+                            probe.active_simulated_headless_count += 1
+                        }
+                    }
+                    if path_is_primary(p, &modes) {
+                        // 若 `(0, 0)` 上存在克隆路径，优先保留真实在位路径类型（LiveParsec > RealPhysical > ThirdParty > Ghost/Simulated）
+                        probe.primary_kind = Some(match (probe.primary_kind, kind) {
+                            (Some(DisplayPathKind::LiveParsecVirtual), _)
+                            | (_, DisplayPathKind::LiveParsecVirtual) => {
+                                DisplayPathKind::LiveParsecVirtual
+                            }
+                            (Some(DisplayPathKind::RealPhysical), _)
+                            | (_, DisplayPathKind::RealPhysical) => DisplayPathKind::RealPhysical,
+                            (Some(DisplayPathKind::ThirdPartyVirtual), _)
+                            | (_, DisplayPathKind::ThirdPartyVirtual) => {
+                                DisplayPathKind::ThirdPartyVirtual
+                            }
+                            (Some(DisplayPathKind::GhostVirtual), _)
+                            | (_, DisplayPathKind::GhostVirtual) => DisplayPathKind::GhostVirtual,
+                            _ => DisplayPathKind::SimulatedHeadless,
+                        });
                     }
                 }
-                let kind = classify_live_ccd_path(p, present.as_ref(), has_hw_gpu);
-                match kind {
-                    DisplayPathKind::RealPhysical => probe.active_real_physical_count += 1,
-                    DisplayPathKind::LiveParsecVirtual => probe.active_live_parsec_count += 1,
-                    DisplayPathKind::ThirdPartyVirtual => {
-                        probe.active_third_party_virtual_count += 1
-                    }
-                    DisplayPathKind::GhostVirtual => probe.active_ghost_virtual_count += 1,
-                    DisplayPathKind::SimulatedHeadless => probe.active_simulated_headless_count += 1,
-                }
-                if path_is_primary(p, &modes) {
-                    // 若 `(0, 0)` 上存在克隆路径，优先保留真实在位路径类型（LiveParsec > RealPhysical > ThirdParty > Ghost/Simulated）
-                    probe.primary_kind = Some(match (probe.primary_kind, kind) {
-                        (Some(DisplayPathKind::LiveParsecVirtual), _)
-                        | (_, DisplayPathKind::LiveParsecVirtual) => {
-                            DisplayPathKind::LiveParsecVirtual
-                        }
-                        (Some(DisplayPathKind::RealPhysical), _)
-                        | (_, DisplayPathKind::RealPhysical) => DisplayPathKind::RealPhysical,
-                        (Some(DisplayPathKind::ThirdPartyVirtual), _)
-                        | (_, DisplayPathKind::ThirdPartyVirtual) => {
-                            DisplayPathKind::ThirdPartyVirtual
-                        }
-                        (Some(DisplayPathKind::GhostVirtual), _)
-                        | (_, DisplayPathKind::GhostVirtual) => DisplayPathKind::GhostVirtual,
-                        _ => DisplayPathKind::SimulatedHeadless,
-                    });
-                }
+                probe.active_unique_desktops = origins.len();
             }
-            probe.active_unique_desktops = origins.len();
+            Err(_) => {
+                probe.ccd_query_failed = true;
+            }
         }
-        probe.available_live_parsec_targets =
-            list_available_live_parsec_targets_with_pnp(present.as_ref(), has_hw_gpu).len();
+        match list_available_live_parsec_targets_with_pnp_checked(present.as_ref(), has_hw_gpu) {
+            Some(targets) => probe.available_live_parsec_targets = targets.len(),
+            None => probe.ccd_query_failed = true,
+        }
         probe
     }
 
@@ -341,17 +353,16 @@ mod imp {
     pub fn list_available_parsec_targets() -> HashSet<TargetKey> {
         let present = query_present_pnp_monitors();
         let has_hw_gpu = detect_preferred_hardware_gpu_vendor_id().is_some();
-        list_available_live_parsec_targets_with_pnp(present.as_ref(), has_hw_gpu)
+        list_available_live_parsec_targets_with_pnp_checked(present.as_ref(), has_hw_gpu)
+            .unwrap_or_default()
     }
 
-    fn list_available_live_parsec_targets_with_pnp(
+    fn list_available_live_parsec_targets_with_pnp_checked(
         present_monitors: Option<&HashSet<String>>,
         has_hardware_gpu: bool,
-    ) -> HashSet<TargetKey> {
+    ) -> Option<HashSet<TargetKey>> {
+        let (paths, _) = query_ccd(QDC_ALL_PATHS).ok()?;
         let mut set = HashSet::new();
-        let Ok((paths, _)) = query_ccd(QDC_ALL_PATHS) else {
-            return set;
-        };
         for p in &paths {
             if classify_live_ccd_path(p, present_monitors, has_hardware_gpu)
                 == DisplayPathKind::LiveParsecVirtual
@@ -359,7 +370,7 @@ mod imp {
                 set.insert(TargetKey::from_luid(p.targetInfo.adapterId, p.targetInfo.id));
             }
         }
-        set
+        Some(set)
     }
 
     pub fn is_virtual_display_device_name(device_name: &[u16; 32]) -> bool {
@@ -712,9 +723,14 @@ mod imp {
         }
     }
 
-    /// 若当前已存在真实在位（非幽灵）的 Parsec 目标但尚未接管 `(0, 0)` 主屏，直接通过 CCD 将其提升为独占主屏
+    /// 若当前已存在真实在位（非幽灵）的 Parsec 目标但尚未独占接管 `(0, 0)` 主屏（或仍有物理/第三方虚拟屏残留），
+    /// 直接通过 CCD 将其提升为独占主屏
     pub fn activate_existing_parsec_primary() -> bool {
-        if has_active_parsec_primary_path() {
+        let probe = probe_display_topology();
+        if probe.has_live_parsec_primary()
+            && probe.active_real_physical_count == 0
+            && probe.active_third_party_virtual_count == 0
+        {
             return true;
         }
         let Some(target) = list_available_parsec_targets().into_iter().next() else {

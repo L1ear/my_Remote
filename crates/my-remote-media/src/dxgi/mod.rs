@@ -574,9 +574,11 @@ mod tests {
         let physical_rank = rank_primary_output_candidate(true, false, false, false);
         let third_party_rank = rank_primary_output_candidate(true, false, true, false);
         let simulated_rank = rank_primary_output_candidate(true, false, false, true);
+        let ghost_parsec_rank = rank_primary_output_candidate(true, true, false, true);
         assert!(parsec_rank > physical_rank);
         assert!(physical_rank > third_party_rank);
         assert!(third_party_rank > simulated_rank);
+        assert_eq!(ghost_parsec_rank, 0);
     }
 
     #[test]

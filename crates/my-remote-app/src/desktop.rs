@@ -529,6 +529,7 @@ async fn session_with_hello(
     let stop_for_input = session_stop.0.clone();
     let stop_for_video = session_stop.0.clone();
     let video_workers = TaskTracker::new();
+    let workers_for_ctrl = video_workers.clone();
     #[cfg(windows)]
     let workers_for_watcher = video_workers.clone();
     let trusted_session = !matches!(auth, HostAuthPolicy::Assistance(_));
@@ -851,9 +852,9 @@ async fn session_with_hello(
                 ControlMsg::QueryDisplayState => {
                     let fb = current_fallback();
                     let coord_ref = display_coord_for_ctrl.clone();
-                    let snap =
-                        tokio::task::spawn_blocking(move || coord_ref.display_snapshot(fb))
-                            .await?;
+                    let snap = workers_for_ctrl
+                        .spawn_blocking(move || coord_ref.display_snapshot(fb))
+                        .await?;
                     let _ = ctrl_out_for_reader
                         .send(ControlMsg::DisplayState(snap))
                         .await;
@@ -881,8 +882,13 @@ async fn session_with_hello(
                         let cat_ref = display_catalog_for_ctrl.clone();
                         let priv_ref = privacy_ctrl_for_ctrl.clone();
                         let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                        let stop_ref = stop_for_ctrl.clone();
                         let allow_auto_vdd = client_supports_v14;
-                        tokio::task::spawn_blocking(move || {
+                        workers_for_ctrl
+                            .spawn_blocking(move || {
+                            if stop_ref.load(Ordering::Acquire) || coord_ref.is_closed() {
+                                return (coord_ref.display_snapshot(fb), None);
+                            }
                             if allow_auto_vdd {
                                 if let Some((tw, th)) = req_w.zip(req_h) {
                                     let cur_modes = coord_ref.display_snapshot(fb).available_modes;
@@ -936,6 +942,11 @@ async fn session_with_hello(
                                                 );
                                                 return (disp_snap, Some((vdd_snap, Vec::new())));
                                             }
+                                            if stop_ref.load(Ordering::Acquire)
+                                                || coord_ref.is_closed()
+                                            {
+                                                return (coord_ref.display_snapshot(fb), None);
+                                            }
                                             priv_ref.lock().unwrap().refresh_curtain_now();
                                             let mut disp_snap = coord_ref.apply_display_config(
                                                 Some(tw),
@@ -948,10 +959,17 @@ async fn session_with_hello(
                                             for wait_ms in [220u64, 420u64] {
                                                 if (disp_snap.current_width, disp_snap.current_height)
                                                     == (tw, th)
+                                                    || stop_ref.load(Ordering::Acquire)
+                                                    || coord_ref.is_closed()
                                                 {
                                                     break;
                                                 }
                                                 std::thread::sleep(Duration::from_millis(wait_ms));
+                                                if stop_ref.load(Ordering::Acquire)
+                                                    || coord_ref.is_closed()
+                                                {
+                                                    break;
+                                                }
                                                 disp_snap = coord_ref.apply_display_config(
                                                     Some(tw),
                                                     Some(th),
@@ -1003,17 +1021,18 @@ async fn session_with_hello(
                         .await?
                     };
                     #[cfg(not(windows))]
-                    let snap = tokio::task::spawn_blocking(move || {
-                        coord_ref.apply_display_config(
-                            req_w,
-                            req_h,
-                            scale_percent,
-                            restore_on_disconnect,
-                            drag_wireframe,
-                            fb,
-                        )
-                    })
-                    .await?;
+                    let snap = workers_for_ctrl
+                        .spawn_blocking(move || {
+                            coord_ref.apply_display_config(
+                                req_w,
+                                req_h,
+                                scale_percent,
+                                restore_on_disconnect,
+                                drag_wireframe,
+                                fb,
+                            )
+                        })
+                        .await?;
                     #[cfg(windows)]
                     let pushed_auto_vdd = if let Some((vdd_snap, mon_list)) = auto_vdd_updates {
                         let cur_warn = primary_capture_warning_for_ctrl.lock().unwrap().clone();
@@ -1067,34 +1086,34 @@ async fn session_with_hello(
                         let priv_ref = privacy_ctrl_for_ctrl.clone();
                         let hdr_ref = primary_is_hdr_for_ctrl.clone();
                         let allow_vdd_restore = client_supports_v14;
-                        tokio::task::spawn_blocking(move || {
-                            let exited_vdd = if allow_vdd_restore && coord_ref.is_exclusive() {
-                                if let Err(e) = coord_ref.disable_all(false) {
-                                    tracing::warn!("恢复原始显示设置时退出独占虚拟屏异常: {e:#}");
-                                }
-                                priv_ref.lock().unwrap().refresh_curtain_now();
-                                true
-                            } else {
-                                false
-                            };
-                            let disp_snap = coord_ref.restore_original_display(fb);
-                            let updates = if exited_vdd {
-                                let mon_list = monitors::refresh_catalog(&cat_ref);
-                                let vdd_snap =
-                                    coord_ref.vdd_snapshot(hdr_ref.load(Ordering::Relaxed));
-                                Some((vdd_snap, mon_list))
-                            } else {
-                                None
-                            };
-                            (disp_snap, updates)
-                        })
-                        .await?
+                        workers_for_ctrl
+                            .spawn_blocking(move || {
+                                let exited_vdd = if allow_vdd_restore && coord_ref.is_exclusive() {
+                                    if let Err(e) = coord_ref.disable_all(false) {
+                                        tracing::warn!("恢复原始显示设置时退出独占虚拟屏异常: {e:#}");
+                                    }
+                                    priv_ref.lock().unwrap().refresh_curtain_now();
+                                    true
+                                } else {
+                                    false
+                                };
+                                let disp_snap = coord_ref.restore_original_display(fb);
+                                let updates = if exited_vdd {
+                                    let mon_list = monitors::refresh_catalog(&cat_ref);
+                                    let vdd_snap =
+                                        coord_ref.vdd_snapshot(hdr_ref.load(Ordering::Relaxed));
+                                    Some((vdd_snap, mon_list))
+                                } else {
+                                    None
+                                };
+                                (disp_snap, updates)
+                            })
+                            .await?
                     };
                     #[cfg(not(windows))]
-                    let snap = tokio::task::spawn_blocking(move || {
-                        coord_ref.restore_original_display(fb)
-                    })
-                    .await?;
+                    let snap = workers_for_ctrl
+                        .spawn_blocking(move || coord_ref.restore_original_display(fb))
+                        .await?;
                     force_idr_ctrl.store(true, Ordering::Relaxed);
                     display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
                     #[cfg(windows)]
@@ -1413,10 +1432,19 @@ async fn session_with_hello(
                             let cat_ref = display_catalog_for_ctrl.clone();
                             let priv_ref = privacy_ctrl_for_ctrl.clone();
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
+                            let stop_ref = stop_for_ctrl.clone();
                             let fb = current_fallback();
                             let req_size = req_w.zip(req_h);
-                            let (mut vdd_snap, disp_snap, mon_list, deferred) =
-                                tokio::task::spawn_blocking(move || {
+                            let (mut vdd_snap, disp_snap, mon_list, deferred) = workers_for_ctrl
+                                .spawn_blocking(move || {
+                                    if stop_ref.load(Ordering::Acquire) || coord_ref.is_closed() {
+                                        return (
+                                            coord_ref.vdd_snapshot(hdr_ref.load(Ordering::Relaxed)),
+                                            coord_ref.display_snapshot(fb),
+                                            Vec::new(),
+                                            false,
+                                        );
+                                    }
                                     let was_on_vdd = coord_ref.is_exclusive()
                                         || coord_ref.is_auto_fallback_active();
                                     let (ok, deferred) = match coord_ref.enable_exclusive(req_size)
@@ -1437,6 +1465,14 @@ async fn session_with_hello(
                                             .vdd_snapshot(hdr_ref.load(Ordering::Relaxed));
                                         return (vdd_snap, disp_snap, Vec::new(), true);
                                     }
+                                    if stop_ref.load(Ordering::Acquire) || coord_ref.is_closed() {
+                                        return (
+                                            coord_ref.vdd_snapshot(hdr_ref.load(Ordering::Relaxed)),
+                                            coord_ref.display_snapshot(fb),
+                                            Vec::new(),
+                                            false,
+                                        );
+                                    }
                                     priv_ref.lock().unwrap().refresh_curtain_now();
                                     let mut disp_snap = if ok {
                                         if let Some((tw, th)) = req_size {
@@ -1451,10 +1487,17 @@ async fn session_with_hello(
                                             for wait_ms in [220u64, 420u64] {
                                                 if (snap.current_width, snap.current_height)
                                                     == (tw, th)
+                                                    || stop_ref.load(Ordering::Acquire)
+                                                    || coord_ref.is_closed()
                                                 {
                                                     break;
                                                 }
                                                 std::thread::sleep(Duration::from_millis(wait_ms));
+                                                if stop_ref.load(Ordering::Acquire)
+                                                    || coord_ref.is_closed()
+                                                {
+                                                    break;
+                                                }
                                                 snap = coord_ref.apply_display_config(
                                                     Some(tw),
                                                     Some(th),
@@ -1536,8 +1579,8 @@ async fn session_with_hello(
                             let priv_ref = privacy_ctrl_for_ctrl.clone();
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
                             let fb = current_fallback();
-                            let (vdd_snap, disp_snap, mon_list) =
-                                tokio::task::spawn_blocking(move || {
+                            let (vdd_snap, disp_snap, mon_list) = workers_for_ctrl
+                                .spawn_blocking(move || {
                                     if let Err(e) = coord_ref.add_extended(req_size) {
                                         tracing::warn!("新增虚拟扩展副屏失败: {e:#}");
                                     }
@@ -1565,8 +1608,8 @@ async fn session_with_hello(
                             let priv_ref = privacy_ctrl_for_ctrl.clone();
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
                             let fb = current_fallback();
-                            let (vdd_snap, disp_snap, mon_list) =
-                                tokio::task::spawn_blocking(move || {
+                            let (vdd_snap, disp_snap, mon_list) = workers_for_ctrl
+                                .spawn_blocking(move || {
                                     let _ = coord_ref.remove_last_extended();
                                     priv_ref.lock().unwrap().refresh_curtain_now();
                                     let mon_list = monitors::refresh_catalog(&cat_ref);
@@ -1592,8 +1635,8 @@ async fn session_with_hello(
                             let priv_ref = privacy_ctrl_for_ctrl.clone();
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
                             let fb = current_fallback();
-                            let (vdd_snap, disp_snap, mon_list) =
-                                tokio::task::spawn_blocking(move || {
+                            let (vdd_snap, disp_snap, mon_list) = workers_for_ctrl
+                                .spawn_blocking(move || {
                                     let _ = coord_ref.disable_all(false);
                                     priv_ref.lock().unwrap().refresh_curtain_now();
                                     let mon_list = monitors::refresh_catalog(&cat_ref);
@@ -1631,23 +1674,24 @@ async fn session_with_hello(
                     let cat_ref = display_catalog_for_ctrl.clone();
                     let coord_ref = display_coord_for_ctrl.clone();
                     let hdr_ref = primary_is_hdr_for_ctrl.clone();
-                    let (mon_list_res, vdd_snap) = tokio::task::spawn_blocking(move || {
-                        let res =
-                            monitors::set_monitor_resolution(&cat_ref, display_id, req_w, req_h);
-                        let notice = match &res {
-                            Ok(list) => list
-                                .iter()
-                                .find(|m| m.id == display_id)
-                                .map(|m| format!("屏幕 {display_id} 已切换为 {}×{}", m.width, m.height)),
-                            Err(e) => Some(format!("切换屏幕 {display_id} 分辨率失败: {e:#}")),
-                        };
-                        if notice.is_some() {
-                            coord_ref.set_notice(notice);
-                        }
-                        let vdd_snap = coord_ref.vdd_snapshot(hdr_ref.load(Ordering::Relaxed));
-                        (res, vdd_snap)
-                    })
-                    .await?;
+                    let (mon_list_res, vdd_snap) = workers_for_ctrl
+                        .spawn_blocking(move || {
+                            let res =
+                                monitors::set_monitor_resolution(&cat_ref, display_id, req_w, req_h);
+                            let notice = match &res {
+                                Ok(list) => list
+                                    .iter()
+                                    .find(|m| m.id == display_id)
+                                    .map(|m| format!("屏幕 {display_id} 已切换为 {}×{}", m.width, m.height)),
+                                Err(e) => Some(format!("切换屏幕 {display_id} 分辨率失败: {e:#}")),
+                            };
+                            if notice.is_some() {
+                                coord_ref.set_notice(notice);
+                            }
+                            let vdd_snap = coord_ref.vdd_snapshot(hdr_ref.load(Ordering::Relaxed));
+                            (res, vdd_snap)
+                        })
+                        .await?;
                     if let Ok(mon_list) = mon_list_res {
                         let _ = ctrl_out_for_reader
                             .send(ControlMsg::MonitorList(mon_list))

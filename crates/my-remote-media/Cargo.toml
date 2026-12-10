@@ -6,13 +6,13 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-my-remote-common = { path = "../my-remote-common" }
 my-remote-proto = { path = "../my-remote-proto" }
 rayon = "1.10"
 tracing.workspace = true
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+my-remote-common = { path = "../my-remote-common" }
 windows = { version = "0.62.2", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",

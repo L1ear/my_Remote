@@ -55,8 +55,12 @@ impl AtomicWriteOptions {
     }
 }
 
+fn effective_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
 fn unique_temp_path(target: &Path) -> PathBuf {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let parent = effective_parent(target).unwrap_or_else(|| Path::new("."));
     let stem = target
         .file_name()
         .and_then(|s| s.to_str())
@@ -72,7 +76,7 @@ pub fn write_atomic_preserving_acl(
     data: &[u8],
     opts: AtomicWriteOptions,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = effective_parent(path) {
         if !parent.exists() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("创建父目录失败: {}", parent.display()))?;
@@ -148,6 +152,7 @@ fn create_and_fill_temp(tmp: &Path, data: &[u8], opts: AtomicWriteOptions) -> Re
 /// 任何其他 I/O 错误返回 `Err`，调用方绝不应静默回退为空默认配置！
 pub fn read_to_string_atomic(path: &Path) -> Result<Option<String>> {
     let mut last_err: Option<std::io::Error> = None;
+    #[cfg(windows)]
     let mut not_found_streak = 0u32;
     for attempt in 0..8u32 {
         match read_once_locked(path) {
@@ -157,14 +162,13 @@ pub fn read_to_string_atomic(path: &Path) -> Result<Option<String>> {
                 // 若父目录存在，短暂复核一次确认文件确实不存在而非处于原子交换间隙。
                 #[cfg(windows)]
                 {
-                    let parent_exists = path.parent().is_some_and(Path::exists);
+                    let parent_exists = effective_parent(path).is_none_or(Path::exists);
                     if parent_exists && not_found_streak < 2 {
                         not_found_streak += 1;
                         std::thread::sleep(Duration::from_millis(4));
                         continue;
                     }
                 }
-                let _ = not_found_streak;
                 return Ok(None);
             }
             Err(e) if is_transient_replace_io_error(&e) && attempt < 7 => {
@@ -365,7 +369,15 @@ impl WinFileLock {
                 u32::MAX,
                 &mut overlapped,
             )
-            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0))?;
+            .map_err(|e| {
+                let raw = e.code().0 as u32;
+                let os_code = if (raw >> 16) == 0x8007 {
+                    (raw & 0xFFFF) as i32
+                } else {
+                    e.code().0
+                };
+                std::io::Error::from_raw_os_error(os_code)
+            })?;
         }
         Ok(Self { file })
     }
@@ -395,14 +407,17 @@ impl Drop for WinFileLock {
 #[cfg(windows)]
 fn write_locked_in_place(path: &Path, data: &[u8], opts: AtomicWriteOptions) -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    // 省略 FILE_SHARE_DELETE：持排他锁原地写入期间阻止并发 MoveFileExW 静默卸载当前 inode，
+    // 迫使并发原子替换重试并串行化，彻底消除两路径混合写入丢更新。
+    const FILE_SHARE_RW: u32 = 0x0000_0001 | 0x0000_0002;
 
-    // 关键：严禁在拿到排他锁之前传 truncate(true)！先持锁再定位覆写并截断尾部。
+    // 关键：仅打开既有文件且严禁在拿到排他锁之前传 truncate(true)！先持锁再定位覆写并截断尾部。
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .share_mode(FILE_SHARE_ALL)
+        .create(false)
+        .truncate(false)
+        .share_mode(FILE_SHARE_RW)
         .open(path)?;
     let mut locked = WinFileLock::lock(file, true)?;
     locked.file.seek(SeekFrom::Start(0))?;
@@ -475,11 +490,17 @@ impl UnixFileLock {
         } else {
             libc::LOCK_SH
         };
-        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
-        Ok(Self { file })
     }
 }
 
@@ -498,7 +519,8 @@ fn write_locked_in_place(path: &Path, data: &[u8], opts: AtomicWriteOptions) -> 
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(false)
+        .truncate(false)
         .open(path)?;
     let mut locked = UnixFileLock::lock(file, true)?;
     locked.file.seek(SeekFrom::Start(0))?;
@@ -647,5 +669,131 @@ mod tests {
             "observed torn/empty/failed read during concurrent atomic updates"
         );
         assert!(good_reads.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn bare_relative_filename_does_not_try_to_create_empty_parent_dir() {
+        assert_eq!(effective_parent(Path::new("config.json")), None);
+        assert_eq!(effective_parent(Path::new("")), None);
+        assert_eq!(
+            effective_parent(Path::new("sub/config.json")),
+            Some(Path::new("sub"))
+        );
+        let tmp = unique_temp_path(Path::new("config.json"));
+        assert_eq!(tmp.parent(), Some(Path::new(".")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_restricted_parent_dir_falls_back_to_locked_in_place_without_torn_reads() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let file_path = Arc::new(dir_path.join("config.json"));
+        let initial = r#"{"seq":0,"payload":"initial-restricted-acl-payload"}"#;
+        write_atomic_preserving_acl(
+            &file_path,
+            initial.as_bytes(),
+            AtomicWriteOptions::config_private(),
+        )
+        .unwrap();
+
+        // 显式为当前用户授予目标文件修改权，同时禁止在父目录新建文件（模拟 %ProgramData%\my_Remote Users:RX），
+        // 并用 RAII 守卫确保无论测试成功与否都恢复目录权限以便 tempdir 清理。
+        let whoami = Command::new("whoami")
+            .output()
+            .expect("whoami should work on Windows");
+        assert!(whoami.status.success());
+        let user = String::from_utf8_lossy(&whoami.stdout).trim().to_string();
+
+        struct AclRestoreGuard {
+            dir: PathBuf,
+            user: String,
+        }
+        impl Drop for AclRestoreGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("icacls")
+                    .arg(&self.dir)
+                    .arg("/remove:d")
+                    .arg(&self.user)
+                    .status();
+            }
+        }
+        let _acl_guard = AclRestoreGuard {
+            dir: dir_path.clone(),
+            user: user.clone(),
+        };
+
+        // 给文件本身授予显式修改权，再在父目录拒绝新建文件 (WD)
+        let grant = Command::new("icacls")
+            .arg(&*file_path)
+            .arg("/grant")
+            .arg(format!("{user}:(M)"))
+            .status()
+            .unwrap();
+        assert!(grant.success());
+        let deny = Command::new("icacls")
+            .arg(&dir_path)
+            .arg("/deny")
+            .arg(format!("{user}:(WD)"))
+            .status()
+            .unwrap();
+        assert!(deny.success());
+
+        // 确认父目录确实拒绝新建 .tmp（证明本次测试真正走入了 write_locked_in_place 回退分支！）
+        assert!(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir_path.join(".probe_should_fail.tmp"))
+                .is_err(),
+            "parent dir should reject temp file creation under explicit WD deny"
+        );
+
+        let done = Arc::new(AtomicBool::new(false));
+        let good = Arc::new(AtomicUsize::new(0));
+        let torn = Arc::new(AtomicUsize::new(0));
+
+        let r_path = file_path.clone();
+        let r_done = done.clone();
+        let r_good = good.clone();
+        let r_torn = torn.clone();
+        let reader = std::thread::spawn(move || {
+            while !r_done.load(Ordering::Acquire) {
+                match read_to_string_atomic(&r_path) {
+                    Ok(Some(text)) => {
+                        if text.starts_with(r#"{"seq":"#) && text.ends_with(r#""}"#) {
+                            r_good.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            r_torn.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        r_torn.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+
+        // 交替写入更长与更短的 JSON，验证无预截断 + LockFileEx 在只读父目录下零撕裂
+        for seq in 1..=40usize {
+            let pad_len = if seq % 2 == 0 { 16 } else { 512 };
+            let pad = "Z".repeat(pad_len);
+            let body = format!(r#"{{"seq":{seq},"payload":"{pad}"}}"#);
+            write_atomic_preserving_acl(
+                &file_path,
+                body.as_bytes(),
+                AtomicWriteOptions::status_public(),
+            )
+            .expect("locked in-place fallback must succeed in restricted parent dir");
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+
+        assert_eq!(torn.load(Ordering::Relaxed), 0);
+        assert!(good.load(Ordering::Relaxed) > 0);
+        let final_body = read_to_string_atomic(&file_path).unwrap().unwrap();
+        assert!(final_body.starts_with(r#"{"seq":40,"#));
     }
 }

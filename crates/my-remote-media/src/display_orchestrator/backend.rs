@@ -158,12 +158,21 @@ mod imp {
             let need_warmup = self.guards.is_empty();
             let guard = VirtualDisplayGuard::plug_in(need_warmup)?;
 
-            let deadline = Instant::now() + Duration::from_millis(2800);
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(2800);
             let mut chosen_target: Option<TargetKey> = None;
             while Instant::now() < deadline {
                 let cur_targets = ccd_topology::list_available_parsec_targets();
                 if let Some(&new_t) = cur_targets.difference(&before_targets).next() {
                     chosen_target = Some(new_t);
+                    break;
+                }
+                // 锁屏 Winlogon 桌面下 QueryDisplayConfig 常返回 ERROR_ACCESS_DENIED：
+                // 无需白白空等 2.8 秒，短暂稳定 350ms 后即可安全挂起守卫待解锁绑定主屏。
+                if my_remote_common::win_desktop::is_input_desktop_secure()
+                    && started.elapsed() >= Duration::from_millis(350)
+                    && ccd_topology::probe_display_topology().ccd_query_failed
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(80));

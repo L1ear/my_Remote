@@ -414,6 +414,7 @@ pub(crate) mod tests {
 
     /// 将真实编码器产出的 Annex-B 码流中 SPS 的 `vui_parameters_present_flag` 置为 `0`，
     /// 模拟未附带 `bitstream_restriction_flag` / `max_num_reorder_frames=0` 的第三方硬件编码器（如裸 VideoToolbox）
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) fn strip_annex_b_sps_vui_for_test(annex_b: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(annex_b.len());
         for nal in split_annex_b_nals(annex_b) {
@@ -432,6 +433,7 @@ pub(crate) mod tests {
         out
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
     fn strip_sps_vui(sps_nal: &[u8]) -> Option<Vec<u8>> {
         let nal_header = sps_nal[0];
         let (rbsp, total_bits) = ebsp_to_rbsp_payload(&sps_nal[1..])?;

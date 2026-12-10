@@ -11,6 +11,7 @@ pub enum WindowsServiceState {
     Stopped,
     Starting,
     Running,
+    #[cfg_attr(not(windows), allow(dead_code))]
     Stopping,
 }
 
