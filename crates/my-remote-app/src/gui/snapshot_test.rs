@@ -1801,6 +1801,27 @@ fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
         should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
         None
     );
+    // 无实体屏自动兜底 (AutoFallback, 出厂 1080p) 时：即使未开启「连接自动仅用虚拟屏」，
+    // 也必须自动适配主控端本机分辨率，绝不停留在 1080p！
+    info.desktop_size = (1920, 1080);
+    info.virtual_display_state.as_mut().unwrap().mode =
+        my_remote_proto::VirtualDisplayMode::AutoFallback;
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
+        Some((3420, 2214))
+    );
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(true, true, &info, Some((3420, 2214))),
+        None
+    );
+    info.desktop_size = (3420, 2214);
+    assert_eq!(
+        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
+        None
+    );
+
+    // 物理屏在线 (Off) 时仅当开启了「连接自动仅用虚拟屏」才触发
+    info.virtual_display_state.as_mut().unwrap().mode = my_remote_proto::VirtualDisplayMode::Off;
     info.auto_exclusive_virtual_display = true;
     assert_eq!(
         should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
@@ -1815,19 +1836,7 @@ fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
         None
     );
 
-    // 无头兜底模式下若分辨率与本机不一致，也应触发一次精确适配；已一致或已独占则不再触发
-    info.desktop_size = (1920, 1080);
-    info.virtual_display_state.as_mut().unwrap().mode =
-        my_remote_proto::VirtualDisplayMode::AutoFallback;
-    assert_eq!(
-        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
-        Some((3420, 2214))
-    );
-    info.desktop_size = (3420, 2214);
-    assert_eq!(
-        should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
-        None
-    );
+    // 已独占虚拟屏则不再重复触发
     info.virtual_display_state.as_mut().unwrap().mode =
         my_remote_proto::VirtualDisplayMode::Exclusive;
     assert_eq!(

@@ -556,21 +556,39 @@ impl VideoEncoder for MfH264Encoder {
             }
 
             let mut latest_annex_b: Option<Vec<u8>> = None;
-            // 事件驱动泵：喂入当前帧并取回最新压缩输出（低延迟硬件 MFT 通常 1~3ms 内返回）
-            for _ in 0..12 {
-                let flags = if fed && latest_annex_b.is_some() {
-                    MF_EVENT_FLAG_NO_WAIT.0 as u32
-                } else {
-                    0
-                };
+            // 有界非阻塞事件泵：喂入当前帧并取回最新压缩输出（低延迟硬件 MFT 通常 1~3ms 内返回）；
+            // 绝不使用阻塞式 `GetEvent(0)`，避免锁屏解锁 / 显卡热切换 / 虚拟屏拓扑变更时异步 MFT 永久卡死视频采集线程！
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let mut events_handled = 0u32;
+            while events_handled < 24 {
                 let ev = unsafe {
-                    match gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(flags)) {
+                    match gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(
+                        MF_EVENT_FLAG_NO_WAIT.0 as u32,
+                    )) {
                         Ok(e) => e,
-                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                        Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            if fed && latest_annex_b.is_some() {
+                                break;
+                            }
+                            if std::time::Instant::now() >= deadline {
+                                anyhow::bail!(
+                                    "Windows 硬件 H.264 编码器事件等待超时 (fed={fed}, has_out={})，触发重建或降级",
+                                    latest_annex_b.is_some()
+                                );
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            continue;
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 };
+                events_handled += 1;
                 let ev_type = unsafe { ev.GetType()? };
+                if ev_type == 1 {
+                    // MEError (1): 硬件编码器内部设备失效/桌面切换异常，立即报错重建
+                    let status = unsafe { ev.GetStatus() };
+                    anyhow::bail!("Windows 硬件 H.264 编码器报告 MEError ({status:?})");
+                }
                 if ev_type == METransformNeedInput.0 as u32 {
                     if !fed {
                         unsafe {

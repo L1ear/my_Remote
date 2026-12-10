@@ -50,8 +50,10 @@ pub fn is_light_theme() -> bool {
     theme::is_light()
 }
 
-/// 纯逻辑判定：连入远端设备且收到首份虚拟显示器状态后，是否应按设备记忆偏好自动启用
-/// 「仅用虚拟屏」并匹配主控端当前显示器的物理像素分辨率。
+/// 纯逻辑判定：连入远端设备且收到虚拟显示器状态后，是否应自动启用/适配高分虚拟屏并匹配主控端当前显示器物理像素分辨率：
+/// 1. 若用户为该设备开启了「连接自动仅用虚拟屏」：物理屏在线 (`Off`) 时自动切入独占高分虚拟屏；
+/// 2. 若远端无实体屏/物理关屏触发了无头自动虚拟屏 (`AutoFallback`，Parsec VDD 出厂默认 1080p)：
+///    即使未勾选「连接自动仅用虚拟屏」，只要分辨率与主控端不一致也自动适配至主控端分辨率，避免停留在 1080p。
 pub(crate) fn should_trigger_auto_exclusive_vdd(
     already_triggered: bool,
     is_primary_window: bool,
@@ -59,9 +61,6 @@ pub(crate) fn should_trigger_auto_exclusive_vdd(
     local_monitor_px: Option<(u32, u32)>,
 ) -> Option<(u32, u32)> {
     if already_triggered || !is_primary_window || info.assisted || info.view_only {
-        return None;
-    }
-    if !info.auto_exclusive_virtual_display {
         return None;
     }
     let (mw, mh) = local_monitor_px?;
@@ -73,7 +72,7 @@ pub(crate) fn should_trigger_auto_exclusive_vdd(
         return None;
     }
     match vdd.mode {
-        VirtualDisplayMode::Off => Some((mw, mh)),
+        VirtualDisplayMode::Off if info.auto_exclusive_virtual_display => Some((mw, mh)),
         VirtualDisplayMode::AutoFallback if info.desktop_size != (mw, mh) => Some((mw, mh)),
         _ => None,
     }
@@ -505,6 +504,7 @@ impl ActiveSessionWindow {
         }
 
         let window = Arc::new(wb.build(target)?);
+        webview_hub::configure_macos_unified_titlebar(&window, true);
         sync_window_theme(&window, appearance.theme_mode, appearance.effective_light());
 
         let mut renderer = rt.block_on(renderer::Renderer::new_shell(window.clone()))?;
@@ -807,9 +807,9 @@ impl HybridGuiController {
     fn drop_session_windows(&mut self, notify_engine_disconnect: bool) {
         if !self.session_windows.is_empty() {
             self.release_session_focus();
-            for mut sess in self.session_windows.drain(..) {
-                sess.set_fullscreen(false);
-            }
+            // 直接释放会话窗口（先销毁 wgpu::Surface，再由 NSWindow::close / DestroyWindow 干净关闭）：
+            // 绝不在销毁前调用 set_fullscreen(false) 触发 macOS 退出全屏缩小动画中途关窗导致的窗口缩小/黑屏残留异常！
+            self.session_windows.clear();
         }
         // 无远控会话时卸载全局低级键盘钩子，避免托盘长期闲置期间触发 Windows LowLevelHooksTimeout 被静默摘除
         self.kbd_hook = None;
@@ -914,17 +914,13 @@ impl HybridGuiController {
                 Some((request.id, frames.clone()))
             })
             .collect();
-        self.session_windows.retain_mut(|sess| {
+        self.session_windows.retain(|sess| {
             let Some(id) = sess.detached_display_id else {
                 return true;
             };
-            let keep = detached.iter().any(|(display_id, frames)| {
+            detached.iter().any(|(display_id, frames)| {
                 id == *display_id && sess.frames.as_ref().is_some_and(|f| Arc::ptr_eq(f, frames))
-            });
-            if !keep {
-                sess.set_fullscreen(false);
-            }
-            keep
+            })
         });
         if self
             .focused_session
@@ -1418,6 +1414,8 @@ impl HybridGuiController {
         }
 
         let mut request_close_session = false;
+        let mut request_disconnect_all = false;
+        let mut request_lock_and_disconnect_all = false;
         let mut closing_display = None;
         let mut tab_action = None;
         let mut need_sync_hook = false;
@@ -1600,27 +1598,36 @@ impl HybridGuiController {
                         .map(|m| (m.size().width, m.size().height));
                     if !sess.ui_state.auto_vdd_triggered
                         && sess.ui_state.remote_monitor_id.is_none()
-                        && info.virtual_display_state.is_some()
                         && local_monitor_px.is_some()
                     {
-                        sess.ui_state.auto_vdd_triggered = true;
-                        if let Some((mw, mh)) = should_trigger_auto_exclusive_vdd(
-                            false,
-                            true,
-                            info,
-                            local_monitor_px,
-                        ) {
-                            tracing::info!(
-                                "按设备记忆偏好自动启用独占虚拟屏并适配本机分辨率 {}×{}",
-                                mw,
-                                mh
-                            );
-                            self.engine.send(EngineCommand::VirtualDisplayCommand(
-                                VirtualDisplayAction::EnableExclusive {
-                                    width: Some(mw),
-                                    height: Some(mh),
-                                },
-                            ));
+                        if let Some(vdd) = info.virtual_display_state.as_ref() {
+                            if let Some((mw, mh)) = should_trigger_auto_exclusive_vdd(
+                                false,
+                                true,
+                                info,
+                                local_monitor_px,
+                            ) {
+                                sess.ui_state.auto_vdd_triggered = true;
+                                tracing::info!(
+                                    "按设备偏好或无头自动虚拟屏适配本机分辨率 {}×{} (vdd_mode={:?})",
+                                    mw,
+                                    mh,
+                                    vdd.mode
+                                );
+                                self.engine.send(EngineCommand::VirtualDisplayCommand(
+                                    VirtualDisplayAction::EnableExclusive {
+                                        width: Some(mw),
+                                        height: Some(mh),
+                                    },
+                                ));
+                            } else if matches!(
+                                vdd.mode,
+                                VirtualDisplayMode::Exclusive | VirtualDisplayMode::Extended
+                            ) {
+                                // 已处于独占/扩展虚拟屏时不再重复自动触发；若当前仅为 Off 则保留未触发态，
+                                // 以便远端关屏检测 1.5~2.5s 后切入 AutoFallback 时仍能自动升至本机分辨率。
+                                sess.ui_state.auto_vdd_triggered = true;
+                            }
                         }
                     }
                     let prev_scale_mode = sess.ui_state.scale_mode;
@@ -1785,20 +1792,24 @@ impl HybridGuiController {
                         need_promote_hook = true;
                         self.engine.send_input(InputEvent::ReleaseAll);
                     }
-                    if sess.ui_state.request_exit_fullscreen {
-                        sess.ui_state.request_exit_fullscreen = false;
-                        if sess.window.fullscreen().is_some() {
-                            sess.set_fullscreen(false);
-                            fullscreen_changed = true;
-                            need_promote_hook = true;
-                        }
+                    if sess.ui_state.request_disconnect {
+                        sess.ui_state.request_disconnect = false;
+                        request_disconnect_all = true;
+                    }
+                    if sess.ui_state.request_lock_and_disconnect {
+                        sess.ui_state.request_lock_and_disconnect = false;
+                        request_lock_and_disconnect_all = true;
                     }
                     if sess.ui_state.request_open_file_transfer {
                         sess.ui_state.request_open_file_transfer = false;
                         (self.wake)(GuiWake::OpenFileTransfer);
                     }
 
-                    if !request_close_session && !fullscreen_changed {
+                    if !request_close_session
+                        && !request_disconnect_all
+                        && !request_lock_and_disconnect_all
+                        && !fullscreen_changed
+                    {
                         let ppp = full_output.pixels_per_point;
                         match sess
                             .renderer
@@ -2189,13 +2200,12 @@ impl HybridGuiController {
             }
             if request_close_session {
                 closing_display = sess.detached_display_id;
-                if closing_display.is_some() {
-                    sess.window.set_visible(false);
-                }
             }
         }
 
-        if !request_close_session && (need_sync_hook || need_reinstall_hook || need_promote_hook) {
+        let closing_any =
+            request_close_session || request_disconnect_all || request_lock_and_disconnect_all;
+        if !closing_any && (need_sync_hook || need_reinstall_hook || need_promote_hook) {
             if need_reinstall_hook {
                 tracing::warn!("检测到 Windows 低级键盘钩子未响应或被系统卸载，正在自动重建");
                 self.ensure_kbd_hook_started(true);
@@ -2211,19 +2221,17 @@ impl HybridGuiController {
             }
         }
 
-        if request_close_session {
+        if request_lock_and_disconnect_all {
+            self.engine.send(EngineCommand::LockAndDisconnectRemote);
+            self.drop_session_windows(false);
+        } else if request_disconnect_all {
+            self.drop_session_windows(true);
+        } else if request_close_session {
             if let Some(display_id) = closing_display {
                 if self.focused_session == Some(window_id) {
                     self.release_session_focus();
                 }
-                self.session_windows.retain_mut(|s| {
-                    if s.window.id() == window_id {
-                        s.set_fullscreen(false);
-                        false
-                    } else {
-                        true
-                    }
-                });
+                self.session_windows.retain(|s| s.window.id() != window_id);
                 if let Some(main) = self.session_windows.first_mut() {
                     if let Some(tabs) = main.ui_state.display_tabs.as_mut() {
                         tabs.close_detached(display_id, &self.engine);
@@ -2319,6 +2327,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
     }
 
     let hub_window = Arc::new(wb.build(&event_loop)?);
+    webview_hub::configure_macos_unified_titlebar(&hub_window, false);
 
     let proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let wake_fn: Arc<dyn Fn(GuiWake) + Send + Sync> = Arc::new(move |ev| {

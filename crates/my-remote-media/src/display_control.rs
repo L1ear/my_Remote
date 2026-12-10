@@ -765,6 +765,38 @@ fn device_name_to_wide_z(device_name: &[u16; 32]) -> Vec<u16> {
     out
 }
 
+/// 检查当前活动 Windows 主显示器枚举模式表中是否已实际暴露目标分辨率 `(width, height)`
+#[cfg(windows)]
+pub fn primary_supports_mode(width: u32, height: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::*;
+
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let active_dev = find_primary_device_name();
+    let dev = match &active_dev {
+        Some(buf) => windows::core::PCWSTR(buf.as_ptr()),
+        None => windows::core::PCWSTR::null(),
+    };
+    unsafe {
+        let mut cur_dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let has_cur = EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &mut cur_dm).as_bool();
+        if has_cur && cur_dm.dmPelsWidth == width && cur_dm.dmPelsHeight == height {
+            return true;
+        }
+        let cur_orient = if has_cur && (cur_dm.dmFields & DM_DISPLAYORIENTATION).0 != 0 {
+            Some(cur_dm.Anonymous1.Anonymous2.dmDisplayOrientation.0)
+        } else {
+            None
+        };
+        let by_res = enumerate_device_modes_win(dev, cur_orient);
+        by_res.contains_key(&(width, height))
+    }
+}
+
 /// 查询指定 Windows GDI 显示器（如 `\\.\DISPLAY2`）所有可用分辨率模式（支持副屏与虚拟扩展屏）
 #[cfg(windows)]
 pub fn query_device_modes_by_name(device_name: &[u16; 32]) -> Vec<DisplayModeInfo> {

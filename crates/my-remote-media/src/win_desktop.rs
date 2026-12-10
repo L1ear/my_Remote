@@ -23,6 +23,8 @@ pub struct DesktopSyncResult {
     pub is_secure: bool,
     /// 本次调用是否执行了线程桌面切换
     pub switched: bool,
+    /// 当前调用线程所在桌面是否已与活动输入桌面一致（若 `SetThreadDesktop` 返回 `ERROR_BUSY` 则为 `false`）
+    pub thread_matched: bool,
 }
 
 fn desktop_name(hdesk: HDESK) -> Option<String> {
@@ -47,10 +49,38 @@ fn desktop_name(hdesk: HDESK) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// 只读查询当前活动输入桌面名称（不调用 `SetThreadDesktop`，绝不修改调用线程桌面绑定）
+pub fn query_input_desktop_name() -> Option<String> {
+    unsafe {
+        let input_desk = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            DESKTOP_ACCESS_FLAGS(DESKTOP_READ_FALLBACK),
+        )
+        .ok()?;
+        let name = desktop_name(input_desk);
+        let _ = CloseDesktop(input_desk);
+        name
+    }
+}
+
+/// 只读查询当前活动输入桌面是否为安全桌面（`Some(true)` = `Winlogon`/锁屏/UAC，`Some(false)` = 普通 `Default` 桌面，`None` = 无权限访问）
+pub fn query_input_desktop_state() -> Option<bool> {
+    let name = query_input_desktop_name()?;
+    Some(!name.is_empty() && !name.eq_ignore_ascii_case("Default"))
+}
+
+/// 判断当前活动输入桌面是否明确处于安全桌面（`Winlogon` / 锁屏 / 登录页 / UAC）
+pub fn is_input_desktop_secure() -> bool {
+    query_input_desktop_state().unwrap_or(false)
+}
+
 /// 将当前调用线程切换到当前活动输入桌面（如 `Default`、`Winlogon`）。
 ///
 /// - 若当前线程尚未拥有任何 HWND 窗口且进程具备足够权限（`SYSTEM` 服务助手），
 ///   当用户按 `Win+L` 锁屏或触发 UAC 时会自动把线程切进 `Winlogon` 安全桌面；
+/// - 若 `SetThreadDesktop` 失败（例如线程曾绑定过 D3D/GDI/钩子返回 `ERROR_BUSY`），
+///   `thread_matched` 会返回 `false`，调用方可据此重建干净的采集线程彻底脱离旧桌面；
 /// - 若当前进程是普通用户态（无权打开 `Winlogon`），静默返回 `None`，绝不阻塞或崩溃。
 pub fn sync_thread_to_input_desktop() -> Option<DesktopSyncResult> {
     unsafe {
@@ -73,22 +103,30 @@ pub fn sync_thread_to_input_desktop() -> Option<DesktopSyncResult> {
         let cur_name = cur_desk.and_then(desktop_name).unwrap_or_default();
 
         let mut switched = false;
-        if !input_name.is_empty() && !input_name.eq_ignore_ascii_case(&cur_name) {
-            if SetThreadDesktop(input_desk).is_ok() {
-                switched = true;
-                tracing::info!(
-                    "已自动切换线程桌面: '{}' -> '{}'",
-                    if cur_name.is_empty() { "?" } else { &cur_name },
-                    input_name
-                );
-            } else {
-                tracing::debug!(
-                    "SetThreadDesktop('{}' -> '{}') 失败（可能线程含窗口或非 SYSTEM 权限）",
-                    cur_name,
-                    input_name
-                );
+        let thread_matched = if input_name.is_empty() || input_name.eq_ignore_ascii_case(&cur_name)
+        {
+            true
+        } else {
+            match SetThreadDesktop(input_desk) {
+                Ok(()) => {
+                    switched = true;
+                    tracing::info!(
+                        "已自动切换线程桌面: '{}' -> '{}'",
+                        if cur_name.is_empty() { "?" } else { &cur_name },
+                        input_name
+                    );
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "SetThreadDesktop('{}' -> '{}') 失败 ({e:?})，线程仍滞留在旧桌面（将触发干净采集线程重建）",
+                        if cur_name.is_empty() { "?" } else { &cur_name },
+                        input_name
+                    );
+                    false
+                }
             }
-        }
+        };
 
         let _ = CloseDesktop(input_desk);
         let is_secure = !input_name.is_empty() && !input_name.eq_ignore_ascii_case("Default");
@@ -96,6 +134,7 @@ pub fn sync_thread_to_input_desktop() -> Option<DesktopSyncResult> {
             name: input_name,
             is_secure,
             switched,
+            thread_matched,
         })
     }
 }

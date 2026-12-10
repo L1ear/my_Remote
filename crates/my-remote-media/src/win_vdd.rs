@@ -13,6 +13,7 @@ pub const MAX_SESSION_VIRTUAL_DISPLAYS: u32 = 3;
 
 static DRIVER_RELOAD_IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_VDD_GUARD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SESSION_EXCLUSIVE_OWNED_GUARD: AtomicUsize = AtomicUsize::new(0);
 
 /// 查询当前进程是否正在执行 ParsecVDA 驱动热重载（供 `DxgiCapturer` 主动释放无头自动虚拟屏句柄，避免自锁 PnP 禁用）
 pub fn is_driver_reload_in_progress() -> bool {
@@ -22,6 +23,44 @@ pub fn is_driver_reload_in_progress() -> bool {
 /// 查询当前进程内仍处于存活态的 `VirtualDisplayGuard` 数量（用于重载驱动前确认所有设备句柄已彻底关闭）
 pub fn active_guard_count() -> usize {
     ACTIVE_VDD_GUARD_COUNT.load(Ordering::Acquire)
+}
+
+/// 查询当前是否存在会话控制器托管的独占 Parsec 虚拟主屏守卫（供 `DxgiCapturer` 识别并回收冗余的无头兜底守卫）
+pub fn is_session_exclusive_guard_active() -> bool {
+    SESSION_EXCLUSIVE_OWNED_GUARD.load(Ordering::Acquire) > 0
+}
+
+/// 无头 / 锁屏解锁过渡期中对已存活 `VirtualDisplayGuard` 的陈旧检测决策：
+/// 避免仅因用户在锁屏页输入 PIN 耗时超过 4 秒，就在切回 `Default` 桌面的首帧误杀唯一虚拟屏导致黑屏卡死。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleVddGuardAction {
+    /// 保持现有虚拟屏守卫，等待桌面与 DXGI 收敛
+    Keep,
+    /// 确认已在普通桌面持续无输出超时，尝试激活现有路径或重置陈旧守卫
+    TryActivateOrReset,
+    /// 心跳已确认断开（例如驱动已热重载），立即释放死守卫
+    DropDead,
+}
+
+pub fn decide_stale_vdd_guard_action(
+    guard_alive: bool,
+    guard_age_ms: u64,
+    continuous_no_output_ms: u64,
+    since_secure_exit_ms: Option<u64>,
+) -> StaleVddGuardAction {
+    if !guard_alive {
+        return StaleVddGuardAction::DropDead;
+    }
+    // 刚离开 Winlogon 安全桌面后保留至少 5 秒宽限期，让 DWM / Explorer / ParsecVDA 完成桌面重绑定
+    if since_secure_exit_ms.is_some_and(|ms| ms < 5_000) {
+        return StaleVddGuardAction::Keep;
+    }
+    // 同时要求守卫自身已存活 >= 6 秒且“持续无可用输出”已累计 >= 6 秒，防止瞬态抖动误杀唯一虚拟屏
+    if guard_age_ms >= 6_000 && continuous_no_output_ms >= 6_000 {
+        StaleVddGuardAction::TryActivateOrReset
+    } else {
+        StaleVddGuardAction::Keep
+    }
 }
 
 /// RAII 驱动重载协调守卫：置位期间阻止采集器挂载新虚拟屏并促使其释放旧句柄，离开作用域自动恢复
@@ -314,8 +353,8 @@ mod imp {
         is_third_party_virtual_display_descriptor, is_virtual_display_descriptor,
         parsec_vdd_presets_satisfy, should_restart_parsec_vda_for_config, ParsecVddConfigStatus,
         VirtualDisplayDriverStatus, ACTIVE_VDD_GUARD_COUNT, LUCIDESK_VDD_CONFIG_REV,
-        MAX_SESSION_VIRTUAL_DISPLAYS, VDD_IOCTL_ADD, VDD_IOCTL_REMOVE, VDD_IOCTL_UPDATE,
-        VDD_IOCTL_VERSION,
+        MAX_SESSION_VIRTUAL_DISPLAYS, SESSION_EXCLUSIVE_OWNED_GUARD, VDD_IOCTL_ADD,
+        VDD_IOCTL_REMOVE, VDD_IOCTL_UPDATE, VDD_IOCTL_VERSION,
     };
     use anyhow::{bail, Context, Result};
     use my_remote_proto::{RemoteVirtualDisplayState, VirtualDisplayMode};
@@ -1457,7 +1496,9 @@ mod imp {
     impl Drop for VirtualDisplayGuard {
         fn drop(&mut self) {
             if let Some(saved) = self.restore_topology.take() {
-                if !super::is_driver_reload_in_progress() {
+                if !super::is_driver_reload_in_progress()
+                    && !super::is_session_exclusive_guard_active()
+                {
                     if let Err(e) = restore_ccd_topology(&saved) {
                         tracing::debug!(
                             "自动虚拟屏退出时恢复原显示器拓扑未完成（原物理屏可能仍关闭）: {e:#}"
@@ -2086,6 +2127,7 @@ mod imp {
         driver_installing: bool,
         last_notice: Option<String>,
         last_preferred_size: Option<(u32, u32)>,
+        deferred_exclusive_request: Option<Option<(u32, u32)>>,
     }
 
     impl VirtualDisplaySessionController {
@@ -2098,6 +2140,23 @@ mod imp {
                 driver_installing: false,
                 last_notice: None,
                 last_preferred_size: None,
+                deferred_exclusive_request: None,
+            }
+        }
+
+        fn set_exclusive_mode(&mut self, active: bool) {
+            if self.exclusive_mode == active {
+                return;
+            }
+            self.exclusive_mode = active;
+            if active {
+                SESSION_EXCLUSIVE_OWNED_GUARD.fetch_add(1, Ordering::AcqRel);
+            } else {
+                let _ = SESSION_EXCLUSIVE_OWNED_GUARD.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |v| Some(v.saturating_sub(1)),
+                );
             }
         }
 
@@ -2105,6 +2164,7 @@ mod imp {
         /// 此后即使后台异步驱动重载任务延迟完成，也绝不会再次启用独占或扩展虚拟屏。
         pub fn close_for_shutdown(&mut self) {
             self.closed = true;
+            self.deferred_exclusive_request = None;
             if let Err(e) = self.disable_all(true) {
                 tracing::warn!("会话结束清理虚拟显示器异常: {e:#}");
             }
@@ -2112,6 +2172,18 @@ mod imp {
 
         pub fn is_closed(&self) -> bool {
             self.closed
+        }
+
+        pub fn is_deferred_for_secure_desktop(&self) -> bool {
+            self.deferred_exclusive_request.is_some()
+        }
+
+        pub fn has_deferred_exclusive(&self) -> bool {
+            self.deferred_exclusive_request.is_some()
+        }
+
+        pub fn take_deferred_exclusive(&mut self) -> Option<Option<(u32, u32)>> {
+            self.deferred_exclusive_request.take()
         }
 
         pub fn set_installing(&mut self, installing: bool, notice: Option<String>) {
@@ -2141,7 +2213,7 @@ mod imp {
         pub fn prune_stale_guards(&mut self) {
             self.guards.retain(|g| g.is_alive());
             if self.guards.is_empty() {
-                self.exclusive_mode = false;
+                self.set_exclusive_mode(false);
             }
         }
 
@@ -2173,7 +2245,7 @@ mod imp {
                         self.guards.len(),
                         parsec_targets_gone
                     );
-                    self.exclusive_mode = false;
+                    self.set_exclusive_mode(false);
                     self.saved_topology = None;
                     self.guards.clear();
                     self.last_notice = Some(
@@ -2270,8 +2342,32 @@ mod imp {
                 self.last_notice = Some(msg.to_string());
                 bail!("{msg}");
             }
-            let need_refresh_for_preferred = valid_preferred
-                .is_some_and(|sz| !inspect_parsec_vdd_config(Some(sz)).presets_ok);
+
+            // 锁屏 / PIN 登录 / UAC 安全桌面期间绝不调用 SetDisplayConfig 或热插第二块虚拟屏，
+            // 仅预写目标分辨率到注册表（不重启驱动），暂存请求待解锁进入 Default 桌面后自动完成适配。
+            if crate::win_desktop::is_input_desktop_secure() {
+                if let Some(sz) = valid_preferred {
+                    if let Err(e) = configure_parsec_vdd_driver(Some(sz), false) {
+                        tracing::debug!("锁屏期间预写 Parsec VDD 分辨率注册表失败: {e:#}");
+                    }
+                }
+                self.deferred_exclusive_request = Some(valid_preferred);
+                self.last_notice = Some(
+                    "远端正处于锁屏界面，已暂存虚拟屏分辨率适配，解锁进入桌面后自动生效"
+                        .to_string(),
+                );
+                tracing::info!(
+                    "远端处于 Winlogon 安全桌面，暂缓启用/刷新独占虚拟屏 (preferred={:?})，待解锁进入桌面后自动执行",
+                    valid_preferred
+                );
+                return Ok(());
+            }
+            self.deferred_exclusive_request = None;
+
+            let need_refresh_for_preferred = valid_preferred.is_some_and(|(w, h)| {
+                !inspect_parsec_vdd_config(Some((w, h))).presets_ok
+                    || !crate::display_control::primary_supports_mode(w, h)
+            });
 
             if self.exclusive_mode {
                 if has_active_parsec_primary_path() {
@@ -2286,6 +2382,9 @@ mod imp {
                     };
                     if let Err(e) = configure_parsec_vdd_driver(Some((pw, ph)), false) {
                         tracing::warn!("刷新自定义虚拟屏预置 {pw}×{ph} 失败: {e:#}");
+                        if !inspect_parsec_vdd_config(Some((pw, ph))).presets_ok {
+                            return Ok(());
+                        }
                     }
                     let before_targets = list_available_parsec_targets();
                     let new_guard = match VirtualDisplayGuard::plug_in() {
@@ -2342,7 +2441,7 @@ mod imp {
                     return Ok(());
                 }
                 tracing::warn!("独占虚拟屏状态与系统主屏不一致，清理残留句柄后重新挂载");
-                self.exclusive_mode = false;
+                self.set_exclusive_mode(false);
                 self.saved_topology = None;
                 self.guards.clear();
             }
@@ -2353,12 +2452,19 @@ mod imp {
                 tracing::warn!("预配置 Parsec VDD 注册表/重载未成功: {e:#}");
             }
 
+            let primary_ready_for_preferred = valid_preferred
+                .map(|(w, h)| crate::display_control::primary_supports_mode(w, h))
+                .unwrap_or(true);
+            let presets_ready_after = valid_preferred
+                .map(|sz| inspect_parsec_vdd_config(Some(sz)).presets_ok)
+                .unwrap_or(true);
+
             let non_parsec_active = count_active_non_parsec_paths();
             if auto_fallback_active
                 && non_parsec_active == 0
                 && self.guards.is_empty()
                 && !should_auto_replace_primary_with_parsec_vdd()
-                && !need_refresh_for_preferred
+                && (primary_ready_for_preferred || !presets_ready_after)
             {
                 let cfg_diag = inspect_parsec_vdd_config(preferred_size);
                 self.last_notice = Some(if !cfg_diag.is_fully_configured() {
@@ -2455,7 +2561,7 @@ mod imp {
             if self.saved_topology.is_none() {
                 self.saved_topology = saved_before;
             }
-            self.exclusive_mode = true;
+            self.set_exclusive_mode(true);
             self.last_notice = Some(
                 "已切入「仅使用虚拟屏」（标准 SDR 画面，原显示器已暂时屏蔽，断开自动恢复）"
                     .to_string(),
@@ -2597,6 +2703,7 @@ mod imp {
         }
 
         pub fn disable_all(&mut self, force_for_shutdown: bool) -> Result<()> {
+            self.deferred_exclusive_request = None;
             if !self.exclusive_mode && self.guards.is_empty() {
                 self.last_notice = None;
                 return Ok(());
@@ -2632,7 +2739,7 @@ mod imp {
                     return Ok(());
                 }
 
-                self.exclusive_mode = false;
+                self.set_exclusive_mode(false);
                 self.saved_topology = None;
                 self.guards.clear();
                 std::thread::sleep(Duration::from_millis(220));
@@ -2653,6 +2760,7 @@ mod imp {
             if let Err(e) = self.disable_all(true) {
                 tracing::warn!("会话结束清理虚拟显示器异常: {e:#}");
             }
+            self.set_exclusive_mode(false);
         }
     }
 }
@@ -2801,6 +2909,18 @@ mod imp {
 
         pub fn is_closed(&self) -> bool {
             false
+        }
+
+        pub fn is_deferred_for_secure_desktop(&self) -> bool {
+            false
+        }
+
+        pub fn has_deferred_exclusive(&self) -> bool {
+            false
+        }
+
+        pub fn take_deferred_exclusive(&mut self) -> Option<Option<(u32, u32)>> {
+            None
         }
 
         pub fn close_for_shutdown(&mut self) {}
@@ -3265,5 +3385,46 @@ mod tests {
         ensure_console_display_power_monitor();
         let _ = is_console_display_off();
         let _ = console_display_off_duration();
+    }
+
+    #[test]
+    fn stale_vdd_guard_decision_protects_pin_unlock_transition() {
+        // 死守卫始终立即释放
+        assert_eq!(
+            decide_stale_vdd_guard_action(false, 500, 0, Some(0)),
+            StaleVddGuardAction::DropDead
+        );
+
+        // 用户在锁屏输入 PIN 花了 20 秒，刚刚解锁切回 Default 桌面（since_secure_exit < 5s）：
+        // 绝不可因 guard_age=20s 而在首帧误杀唯一虚拟屏！
+        assert_eq!(
+            decide_stale_vdd_guard_action(true, 20_000, 10_000, Some(100)),
+            StaleVddGuardAction::Keep
+        );
+        assert_eq!(
+            decide_stale_vdd_guard_action(true, 20_000, 10_000, Some(4_999)),
+            StaleVddGuardAction::Keep
+        );
+
+        // 解锁满 5 秒后，若持续无输出时间不足 6 秒仍保持等待
+        assert_eq!(
+            decide_stale_vdd_guard_action(true, 20_000, 2_000, Some(5_500)),
+            StaleVddGuardAction::Keep
+        );
+        // 守卫年龄本身不足 6 秒也不提前重置
+        assert_eq!(
+            decide_stale_vdd_guard_action(true, 4_500, 6_500, None),
+            StaleVddGuardAction::Keep
+        );
+
+        // 仅当离开安全桌面 >= 5 秒（或未处于解锁过渡）、守卫存活 >= 6 秒且持续无输出 >= 6 秒时才触发激活/重置
+        assert_eq!(
+            decide_stale_vdd_guard_action(true, 6_000, 6_000, Some(5_000)),
+            StaleVddGuardAction::TryActivateOrReset
+        );
+        assert_eq!(
+            decide_stale_vdd_guard_action(true, 10_000, 6_000, None),
+            StaleVddGuardAction::TryActivateOrReset
+        );
     }
 }

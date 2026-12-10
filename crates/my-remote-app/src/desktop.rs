@@ -500,6 +500,8 @@ async fn session(
     let mode_for_ctrl = mode_atomic.clone();
     let force_idr = Arc::new(AtomicBool::new(false));
     let force_idr_ctrl = force_idr.clone();
+    #[cfg(windows)]
+    let force_idr_for_watcher = force_idr.clone();
     let last_input_us = Arc::new(AtomicU64::new(now_us()));
     let last_input_for_in = last_input_us.clone();
     let left_button_down = Arc::new(AtomicBool::new(false));
@@ -840,24 +842,36 @@ async fn session(
                                         tracing::info!(
                                             "远端当前显示器不支持 {tw}×{th} 且虚拟显示器驱动已就绪，自动切入「仅用虚拟屏」精确适配..."
                                         );
-                                        let enabled = {
+                                        let (enabled, deferred) = {
                                             let mut guard = vdd_ref.lock().unwrap();
                                             match guard.enable_exclusive(auto_flag, Some((tw, th))) {
                                                 Ok(()) => {
-                                                    guard.set_notice(Some(format!(
-                                                        "当前物理屏不支持 {tw}×{th}，已自动切入「仅用虚拟屏」精确适配（断开自动恢复原显示器）"
-                                                    )));
-                                                    true
+                                                    let is_deferred =
+                                                        guard.is_deferred_for_secure_desktop();
+                                                    if !is_deferred {
+                                                        guard.set_notice(Some(format!(
+                                                            "当前物理屏不支持 {tw}×{th}，已自动切入「仅用虚拟屏」精确适配（断开自动恢复原显示器）"
+                                                        )));
+                                                    }
+                                                    (true, is_deferred)
                                                 }
                                                 Err(e) => {
                                                     tracing::warn!(
                                                         "自动切入虚拟屏适配 {tw}×{th} 失败，回退至当前显示器: {e:#}"
                                                     );
-                                                    false
+                                                    (false, false)
                                                 }
                                             }
                                         };
                                         if enabled {
+                                            if deferred {
+                                                let disp_snap = ctrl_ref.lock().unwrap().snapshot(fb);
+                                                let vdd_snap = vdd_ref.lock().unwrap().snapshot(
+                                                    auto_flag,
+                                                    hdr_ref.load(Ordering::Relaxed),
+                                                );
+                                                return (disp_snap, Some((vdd_snap, Vec::new())));
+                                            }
                                             priv_ref.lock().unwrap().refresh_curtain_now();
                                             let first = ctrl_ref.lock().unwrap().apply_config(
                                                 Some(tw),
@@ -1366,18 +1380,28 @@ async fn session(
                             let hdr_ref = primary_is_hdr_for_ctrl.clone();
                             let fb = current_fallback();
                             let req_size = req_w.zip(req_h);
-                            let (mut vdd_snap, disp_snap, mon_list) =
+                            let (mut vdd_snap, disp_snap, mon_list, deferred) =
                                 tokio::task::spawn_blocking(move || {
-                                    let ok = {
+                                    let (ok, deferred) = {
                                         let mut guard = vdd_ref.lock().unwrap();
                                         match guard.enable_exclusive(auto_flag, req_size) {
-                                            Ok(()) => true,
+                                            Ok(()) => {
+                                                (true, guard.is_deferred_for_secure_desktop())
+                                            }
                                             Err(e) => {
                                                 tracing::warn!("启用独占虚拟屏失败: {e:#}");
-                                                false
+                                                (false, false)
                                             }
                                         }
                                     };
+                                    if deferred {
+                                        let disp_snap = disp_ref.lock().unwrap().snapshot(fb);
+                                        let vdd_snap = vdd_ref
+                                            .lock()
+                                            .unwrap()
+                                            .snapshot(auto_flag, hdr_ref.load(Ordering::Relaxed));
+                                        return (vdd_snap, disp_snap, Vec::new(), true);
+                                    }
                                     // 切入独占虚拟屏后立刻刷新隐私屏保，撤除可能残留的遮罩窗
                                     priv_ref.lock().unwrap().refresh_curtain_now();
                                     let disp_snap = if ok {
@@ -1416,10 +1440,11 @@ async fn session(
                                         .lock()
                                         .unwrap()
                                         .snapshot(auto_flag, hdr_ref.load(Ordering::Relaxed));
-                                    (vdd_snap, disp_snap, mon_list)
+                                    (vdd_snap, disp_snap, mon_list, false)
                                 })
                                 .await?;
-                            if disp_snap.available_modes.len() <= 1
+                            if !deferred
+                                && disp_snap.available_modes.len() <= 1
                                 && req_size.is_some_and(|(w, h)| {
                                     w != disp_snap.current_width || h != disp_snap.current_height
                                 })
@@ -1431,11 +1456,15 @@ async fn session(
                             }
                             let cur_warn = primary_capture_warning_for_ctrl.lock().unwrap().clone();
                             let vdd_snap = enrich_vdd_snapshot(vdd_snap, cur_warn);
-                            force_idr_ctrl.store(true, Ordering::Relaxed);
-                            display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
-                            let _ = ctrl_out_for_reader
-                                .send(ControlMsg::MonitorList(mon_list))
-                                .await;
+                            if !deferred {
+                                force_idr_ctrl.store(true, Ordering::Relaxed);
+                                display_epoch_for_ctrl.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if !mon_list.is_empty() {
+                                let _ = ctrl_out_for_reader
+                                    .send(ControlMsg::MonitorList(mon_list))
+                                    .await;
+                            }
                             let _ = ctrl_out_for_reader
                                 .send(ControlMsg::DisplayState(disp_snap))
                                 .await;
@@ -1617,6 +1646,8 @@ async fn session(
         let mut last_hdr_flag = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
         let mut last_auto_vdd_flag = auto_vdd_for_watcher.load(Ordering::Relaxed);
         let mut last_capture_warn = primary_capture_warning_for_watcher.lock().unwrap().clone();
+        #[cfg(windows)]
+        let mut deferred_default_since: Option<Instant> = None;
         let mut tick_count = 0u32;
         while !stop_for_cursor.load(Ordering::Relaxed) && !ctrl_out_tx.is_closed() {
             if local_abort_for_watcher.load(Ordering::Relaxed) {
@@ -1664,6 +1695,104 @@ async fn session(
                 if priv_snap.privacy_curtain_active != last_priv_active {
                     last_priv_active = priv_snap.privacy_curtain_active;
                     let _ = ctrl_out_tx.blocking_send(ControlMsg::PrivacyState(priv_snap));
+                }
+            }
+            #[cfg(windows)]
+            if client_supports_v14 && tick_count % 10 == 0 {
+                let has_deferred = vdd_ctrl_for_watcher
+                    .lock()
+                    .unwrap()
+                    .has_deferred_exclusive();
+                if has_deferred {
+                    if my_remote_media::win_desktop::query_input_desktop_state() == Some(false) {
+                        let since = *deferred_default_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(450) {
+                            deferred_default_since = None;
+                            if let Some(req_size) = vdd_ctrl_for_watcher
+                                .lock()
+                                .unwrap()
+                                .take_deferred_exclusive()
+                            {
+                                let cur_auto_vdd = auto_vdd_for_watcher.load(Ordering::Relaxed);
+                                let cur_hdr = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
+                                tracing::info!(
+                                    "远端已解锁进入普通桌面，开始自动执行锁屏期间暂存的虚拟屏分辨率适配 (preferred={:?})",
+                                    req_size
+                                );
+                                let (ok, still_deferred) = {
+                                    let mut guard = vdd_ctrl_for_watcher.lock().unwrap();
+                                    match guard.enable_exclusive(cur_auto_vdd, req_size) {
+                                        Ok(()) => (true, guard.is_deferred_for_secure_desktop()),
+                                        Err(e) => {
+                                            tracing::warn!("解锁后自动执行暂存虚拟屏适配失败: {e:#}");
+                                            (false, false)
+                                        }
+                                    }
+                                };
+                                if ok && !still_deferred {
+                                    privacy_ctrl_for_watcher
+                                        .lock()
+                                        .unwrap()
+                                        .refresh_curtain_now();
+                                    let packed = active_size_for_watcher.load(Ordering::Relaxed);
+                                    let fb = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
+                                    let disp_snap = if let Some((tw, th)) = req_size {
+                                        let first =
+                                            display_ctrl_for_watcher.lock().unwrap().apply_config(
+                                                Some(tw),
+                                                Some(th),
+                                                None,
+                                                None,
+                                                None,
+                                                fb,
+                                            );
+                                        if (first.current_width, first.current_height) != (tw, th) {
+                                            std::thread::sleep(Duration::from_millis(220));
+                                            display_ctrl_for_watcher.lock().unwrap().apply_config(
+                                                Some(tw),
+                                                Some(th),
+                                                None,
+                                                None,
+                                                None,
+                                                fb,
+                                            )
+                                        } else {
+                                            first
+                                        }
+                                    } else {
+                                        display_ctrl_for_watcher.lock().unwrap().snapshot(fb)
+                                    };
+                                    force_idr_for_watcher.store(true, Ordering::Relaxed);
+                                    display_epoch_for_cursor.fetch_add(1, Ordering::Relaxed);
+                                    let mon_list =
+                                        monitors::refresh_catalog(&display_catalog_for_watcher);
+                                    let cur_warn = primary_capture_warning_for_watcher
+                                        .lock()
+                                        .unwrap()
+                                        .clone();
+                                    let vdd_snap = enrich_vdd_snapshot(
+                                        vdd_ctrl_for_watcher
+                                            .lock()
+                                            .unwrap()
+                                            .snapshot(cur_auto_vdd, cur_hdr),
+                                        cur_warn,
+                                    );
+                                    if !mon_list.is_empty() {
+                                        let _ = ctrl_out_tx
+                                            .blocking_send(ControlMsg::MonitorList(mon_list));
+                                    }
+                                    let _ = ctrl_out_tx
+                                        .blocking_send(ControlMsg::DisplayState(disp_snap));
+                                    let _ = ctrl_out_tx
+                                        .blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
+                                }
+                            }
+                        }
+                    } else {
+                        deferred_default_since = None;
+                    }
+                } else {
+                    deferred_default_since = None;
                 }
             }
             if client_supports_v14 && (tick_count % 15 == 0 || tick_count % 50 == 0) {
@@ -2405,9 +2534,25 @@ async fn video(
             }
             let tick_ms = elapsed_ms();
 
-            // 检测采集器分辨率热切换（来自远端切换分辨率或本机显示设置变更），无缝原地重建编码器！
+            // 检测采集器桌面切换（如 Winlogon 锁屏解锁进入 Default）与分辨率热切换，无缝原地重建编码器！
+            let desktop_switched = capture.take_desktop_switched();
             let (cur_w, cur_h) = capture.display_size();
             let resolution_changed = cur_w > 0 && cur_h > 0 && (cur_w != width || cur_h != height);
+            if desktop_switched && !resolution_changed {
+                tracing::info!(
+                    "视频管线检测到远端桌面会话切换（如锁屏解锁），重建硬件编码器并强制刷新关键帧..."
+                );
+                need_h264_idr = true;
+                last_h264_idr_ms = 0;
+                last_h264_emit_ms = 0;
+                ambient_small_streak = 0;
+                has_pending_refine = false;
+                actively_draining_refine = false;
+                tile_encoder.reset();
+                if let VideoOutput::Primary { display_epoch, .. } = &output {
+                    display_epoch.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if resolution_changed {
                 tracing::info!(
                     "视频管线检测到分辨率热切换: {}×{} -> {}×{}，正在无缝重建编码器...",
@@ -2444,7 +2589,7 @@ async fn video(
                     display_epoch.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if resolution_changed || target_quality != encoder_quality {
+            if resolution_changed || desktop_switched || target_quality != encoder_quality {
                 encoder_quality = target_quality;
                 need_h264_idr = true;
                 last_h264_idr_ms = 0;

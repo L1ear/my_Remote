@@ -354,7 +354,8 @@ pub struct UiLocalState {
     /// 当前缓存的远端自定义光标 GPU 纹理（按 64-bit 内容哈希复用，断开会话时释放）
     pub custom_cursor_tex: Option<(u64, egui::TextureHandle)>,
     pub request_toggle_fullscreen: bool,
-    pub request_exit_fullscreen: bool,
+    pub request_disconnect: bool,
+    pub request_lock_and_disconnect: bool,
     pub request_open_file_transfer: bool,
     /// 主题偏好、强调色与当前系统是否为深色（跟随系统时使用）
     pub theme_mode: ThemeMode,
@@ -407,7 +408,8 @@ impl UiLocalState {
             focused: true,
             custom_cursor_tex: None,
             request_toggle_fullscreen: false,
-            request_exit_fullscreen: false,
+            request_disconnect: false,
+            request_lock_and_disconnect: false,
             request_open_file_transfer: false,
             theme_mode: appearance.theme_mode,
             accent: appearance.accent,

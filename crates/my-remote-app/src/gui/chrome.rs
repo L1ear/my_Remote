@@ -145,7 +145,7 @@ pub fn render_session_bar(
             drag_region(ui, bar_rect, "session_bar", ui_state);
 
             let cy = snap(bar_rect.center().y, ppp);
-            let left_pad = if CHROME == Chrome::Mac { 78.0 } else { 14.0 };
+            let left_pad = if CHROME == Chrome::Mac { 84.0 } else { 14.0 };
             let right_pad = match CHROME {
                 Chrome::Windows => WIN_BTN_W * 3.0 + 10.0,
                 Chrome::Linux => GNOME_SESSION_BTN * 3.0 + GNOME_GAP * 2.0 + GNOME_PAD + 12.0,

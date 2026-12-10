@@ -586,8 +586,7 @@ pub fn render_remote_hud(
                             .on_hover_text("结束本次远控会话并返回设备中心")
                             .clicked()
                         {
-                            ui_state.request_exit_fullscreen = true;
-                            engine.send(EngineCommand::CancelOrDisconnect);
+                            ui_state.request_disconnect = true;
                         }
                     });
                 }
@@ -3131,8 +3130,7 @@ fn render_privacy_popover(
                                     .clicked()
                                 {
                                     ui_state.hud.show_privacy = false;
-                                    ui_state.request_exit_fullscreen = true;
-                                    engine.send(EngineCommand::LockAndDisconnectRemote);
+                                    ui_state.request_lock_and_disconnect = true;
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     widgets::text(

@@ -81,6 +81,12 @@ pub trait ScreenCapturer: Send {
     fn capture_health_warning(&self) -> Option<String> {
         None
     }
+
+    /// 若采集器刚刚完成安全桌面（锁屏/UAC `Winlogon`）与普通桌面（`Default`）之间的切换并恢复采集，
+    /// 返回 `true` 并清除一次性标记，供视频管线立即重建编码器与强刷首帧 IDR。
+    fn take_desktop_switched(&mut self) -> bool {
+        false
+    }
 }
 
 /// 跨平台合成 2K 代码编辑器测试源（用于无显示器 CI 与 P2P 4:4:4 链路压测）

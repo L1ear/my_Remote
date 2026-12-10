@@ -458,6 +458,47 @@ mod macos_webview_support {
         f(obj, sel, a0);
     }
 
+    unsafe fn msg1_void_isize(obj: *const c_void, sel_name: &[u8], a0: isize) {
+        if obj.is_null() {
+            return;
+        }
+        let sel = sel_registerName(sel_name.as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void, isize) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel, a0);
+    }
+
+    unsafe fn msg1_void_bool(obj: *const c_void, sel_name: &[u8], a0: i8) {
+        if obj.is_null() {
+            return;
+        }
+        let sel = sel_registerName(sel_name.as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void, i8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel, a0);
+    }
+
+    unsafe fn msg1_id_id(obj: *const c_void, sel_name: &[u8], a0: *const c_void) -> *const c_void {
+        if obj.is_null() {
+            return std::ptr::null();
+        }
+        let sel = sel_registerName(sel_name.as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> *const c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel, a0)
+    }
+
+    unsafe fn responds_to_selector(obj: *const c_void, sel_name: &[u8]) -> bool {
+        if obj.is_null() {
+            return false;
+        }
+        let target_sel = sel_registerName(sel_name.as_ptr().cast());
+        let check_sel = sel_registerName(b"respondsToSelector:\0".as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, check_sel, target_sel) != 0
+    }
+
     unsafe fn ns_string(utf8_nul: &[u8]) -> *const c_void {
         let cls = objc_getClass(b"NSString\0".as_ptr().cast());
         if cls.is_null() {
@@ -581,4 +622,60 @@ mod macos_webview_support {
             msg1_void_usize(webview, b"setAutoresizingMask:\0", 18);
         }
     }
+
+    /// 挂载空 `NSToolbar` 并设置 Apple HIG 标准的 `NSWindowToolbarStyleUnified` (Hub) /
+    /// `NSWindowToolbarStyleUnifiedCompact` (远控会话窗) 与 `NSTitlebarSeparatorStyleNone`：
+    /// - 避免 `fullsize_content_view` 无 toolbar 时红绿灯停留在 `(9, 9)` 直接压在圆角侧栏边框上；
+    /// - 主工作台红绿灯原生内嵌至 `(19, 19)`（与 `.sb` 圆角同心且与 52px 顶栏垂直居中对齐）；
+    /// - 远控会话窗红绿灯原生居中于 40px 标题栏 `(12, 13)`，且完全不遮挡子视图点击事件。
+    pub fn configure_unified_titlebar(window: &Window, compact: bool) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        unsafe {
+            let ns_view = appkit.ns_view.as_ptr() as *const c_void;
+            let ns_window = msg0_id(ns_view, b"window\0");
+            if ns_window.is_null() {
+                return;
+            }
+            let tb_cls = objc_getClass(b"NSToolbar\0".as_ptr().cast());
+            let tb_alloc = msg0_id(tb_cls, b"alloc\0");
+            let ident = ns_string(if compact {
+                b"LucideskSessionToolbar\0"
+            } else {
+                b"LucideskHubToolbar\0"
+            });
+            let toolbar = msg1_id_id(tb_alloc, b"initWithIdentifier:\0", ident);
+            if toolbar.is_null() {
+                return;
+            }
+            msg1_void_bool(toolbar, b"setAllowsUserCustomization:\0", 0);
+            msg1_void_bool(toolbar, b"setAutosavesConfiguration:\0", 0);
+            if responds_to_selector(toolbar, b"setShowsBaselineSeparator:\0") {
+                msg1_void_bool(toolbar, b"setShowsBaselineSeparator:\0", 0);
+            }
+            msg1_void_id(ns_window, b"setToolbar:\0", toolbar);
+            if responds_to_selector(ns_window, b"setToolbarStyle:\0") {
+                // NSWindowToolbarStyleUnified = 3, NSWindowToolbarStyleUnifiedCompact = 4
+                let style: isize = if compact { 4 } else { 3 };
+                msg1_void_isize(ns_window, b"setToolbarStyle:\0", style);
+            }
+            if responds_to_selector(ns_window, b"setTitlebarSeparatorStyle:\0") {
+                // NSTitlebarSeparatorStyleNone = 1
+                msg1_void_isize(ns_window, b"setTitlebarSeparatorStyle:\0", 1);
+            }
+            msg0_void(toolbar, b"release\0");
+        }
+    }
 }
+
+#[cfg(target_os = "macos")]
+pub(super) fn configure_macos_unified_titlebar(window: &Window, compact: bool) {
+    macos_webview_support::configure_unified_titlebar(window, compact);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn configure_macos_unified_titlebar(_window: &Window, _compact: bool) {}
