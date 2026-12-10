@@ -776,10 +776,23 @@ fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
         );
         assert!(tab_center(&output, "屏幕 2").is_none());
         let plus = tab_center(&output, "+").expect("reopen button");
-        run(&mut state, vec![egui::Event::PointerMoved(plus)]);
-        run(&mut state, vec![mouse_button(plus, true)]);
+        let button_fill = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.size() == egui::vec2(26.0, 22.0) && rect.rect.contains(plus) =>
+                {
+                    Some(rect.fill)
+                }
+                _ => None,
+            })
+        };
+        let hover = run(&mut state, vec![egui::Event::PointerMoved(plus)]);
+        let pressed = run(&mut state, vec![mouse_button(plus, true)]);
+        assert_ne!(button_fill(&hover), button_fill(&pressed));
         run(&mut state, vec![mouse_button(plus, false)]);
         let output = run(&mut state, Vec::new());
+        assert!(display_tabs::is_menu_open(&ctx));
+        assert_ne!(button_fill(&hover), button_fill(&output));
         let item = tab_center(&output, "屏幕 2 · 2560×1440").expect("closed display menu item");
         run(&mut state, vec![egui::Event::PointerMoved(item)]);
         run(&mut state, vec![mouse_button(item, true)]);
@@ -788,6 +801,25 @@ fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
             state.display_tab_action.take(),
             Some(DisplayTabAction::Select(2))
         );
+
+        #[cfg(windows)]
+        {
+            state.display_tabs.as_mut().unwrap().select(2, &engine);
+            for _ in 0..2 {
+                super::display_tab_drag::reset_targets(&ctx);
+                run(&mut state, vec![egui::Event::PointerMoved(egui::pos2(320.0, 3.0))]);
+            }
+            super::display_tab_drag::reset_targets(&ctx);
+            let output = run(&mut state, Vec::new());
+            let current_secondary = tab_center(&output, "屏幕 2").expect("returned tab");
+            assert_eq!(
+                super::display_tab_drag::target_at(&ctx, current_secondary).map(|target| target.id),
+                Some(2),
+                "native tab hit in fullscreen={fullscreen} at {current_secondary:?}, layer {:?}",
+                ctx.layer_id_at(current_secondary),
+            );
+            assert!(super::display_tab_drag::target_at(&ctx, current_secondary + (close - secondary)).is_none());
+        }
 
         if !fullscreen {
             state.display_tabs = None;
@@ -811,19 +843,40 @@ fn display_tabs_keep_the_remaining_stream_when_its_window_becomes_the_tab_owner(
 
     for (closed, remaining) in [(1, 2), (2, 1)] {
         tabs.select(closed, &engine);
-        tabs.detach(remaining, None, &engine);
+        tabs.detach(remaining, None, None, &engine);
         let request = tabs.detached[0].request;
         tabs.promote(remaining, &engine);
-        tabs.hide(closed);
 
         assert_eq!(tabs.selected_id(), remaining);
         assert!(!tabs.is_detached(remaining));
-        assert_eq!(tabs.alternate_tab(remaining, &info), None);
+        assert_eq!(tabs.alternate_tab(remaining, &info), Some(closed));
         assert_eq!(tabs.selected, request);
         tabs.select(closed, &engine);
         assert_eq!(tabs.selected_id(), closed);
         assert_eq!(tabs.alternate_tab(closed, &info), Some(remaining));
     }
+}
+
+#[test]
+fn closing_a_detached_window_returns_the_tab_and_failed_placement_restores_the_selection() {
+    let info = mock_multi_monitor_info();
+    let engine = dummy_engine(mock_populated_snapshot());
+    let mut tabs = display_tabs::DisplayTabs::default();
+    tabs.detach(2, None, None, &engine);
+    assert_eq!(tabs.alternate_tab(1, &info), None);
+    tabs.close_detached(2, &engine);
+    assert_eq!(tabs.alternate_tab(1, &info), Some(2));
+    assert_eq!(tabs.selected_id(), 1);
+
+    tabs.select(2, &engine);
+    let selected = tabs.selected;
+    tabs.detach(2, None, Some(1), &engine);
+    assert_eq!(tabs.selected_id(), 1);
+    let detached_request = tabs.detached[0].request;
+    assert_ne!(detached_request, selected);
+    tabs.placement_failed(2, &engine);
+    assert_eq!(tabs.selected, detached_request);
+    assert!(!tabs.is_detached(2));
 }
 
 #[test]
