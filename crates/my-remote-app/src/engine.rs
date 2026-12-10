@@ -1817,10 +1817,11 @@ async fn run_viewer_session_task(
         // and images stay deadlocked until the viewer happens to copy bulk data first).
         let (mut clip_tx, clip_rx) = conn.open_bi().await?;
         crate::clipboard::activate_bulk_stream(&mut clip_tx).await?;
+        tracing::info!("剪贴板 Stream 3 双向通道已激活 (viewer)");
         Some(tokio::spawn(async move {
             let _ = clip_tx.set_priority(-10);
             if let Err(e) = sync.drive_bulk_io(clip_tx, clip_rx).await {
-                tracing::debug!("剪贴板流式通道结束 (viewer): {e:#}");
+                tracing::warn!("剪贴板流式通道异常结束 (viewer): {e:#}");
             }
         }))
     } else {

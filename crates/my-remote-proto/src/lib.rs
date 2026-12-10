@@ -638,6 +638,38 @@ pub async fn read_framed_msg_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(
     Ok(msg)
 }
 
+/// 读取一条带 4 字节大端长度前缀的消息，并精确区分「帧边界处的正常 EOF (`Ok(None)`)」
+/// 与「半帧截断 / 超大帧 / 反序列化失败 / 底层流异常 (`Err`)」。
+pub async fn read_framed_msg_limited_opt<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<T>> {
+    use bincode::Options;
+    let mut len_buf = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        let n = reader.read(&mut len_buf[filled..]).await?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(None);
+            }
+            return Err(anyhow!("流在帧长度头处意外截断 ({filled}/4 bytes)"));
+        }
+        filled += n;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > limit {
+        return Err(anyhow!("收到非法超大帧 ({len} bytes > {limit})"));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    let msg = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(len as u64)
+        .deserialize(&buf)?;
+    Ok(Some(msg))
+}
+
 pub mod assistance;
 
 #[cfg(test)]

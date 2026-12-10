@@ -17,11 +17,12 @@
 //!    启动自动清扫过期残留目录，会话内滚动保留最近 3 次传输缓存，退出自动回收历史目录。
 
 use anyhow::{anyhow, ensure, Context, Result};
+#[cfg(not(windows))]
 use arboard::ImageData;
 use my_remote_proto::{
-    read_framed_msg_limited, write_framed_msg, ClipboardFileEntry, ClipboardStreamMsg, ControlMsg,
-    CLIPBOARD_CHUNK_BYTES, CLIPBOARD_STREAM_MAX_FRAME_BYTES, MAX_CLIPBOARD_FILES_TOTAL_BYTES,
-    MAX_CLIPBOARD_FILE_ENTRIES, MAX_CLIPBOARD_IMAGE_RAW_BYTES,
+    read_framed_msg_limited_opt, write_framed_msg, ClipboardFileEntry, ClipboardStreamMsg,
+    ControlMsg, CLIPBOARD_CHUNK_BYTES, CLIPBOARD_STREAM_MAX_FRAME_BYTES,
+    MAX_CLIPBOARD_FILES_TOTAL_BYTES, MAX_CLIPBOARD_FILE_ENTRIES, MAX_CLIPBOARD_IMAGE_RAW_BYTES,
 };
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -126,6 +127,8 @@ fn local_file_list_fingerprint(paths: &[PathBuf]) -> Option<[u8; 32]> {
     if paths.is_empty() {
         return None;
     }
+    #[cfg(windows)]
+    let _imp = win_clip::InteractiveUserImpersonationGuard::acquire();
     let mut sorted: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
     sorted.sort();
     let mut hasher = Sha256::new();
@@ -542,6 +545,9 @@ fn format_files_label(top_names: &[String]) -> String {
 /// 同一批本地文件在 OS 剪贴板序列号再次变化时允许重发的最小防抖间隔（避免 Explorer 单次复制触发双 seq 变更导致重复传大文件）
 const LOCAL_FILE_RESYNC_DEBOUNCE: Duration = Duration::from_millis(1500);
 
+/// 同一张本地图片在 OS 剪贴板序列号再次变化时允许重发的最小防抖间隔（避免微信/截图工具单次复制触发双 seq 变更导致重复传大图）
+const LOCAL_IMAGE_RESYNC_DEBOUNCE: Duration = Duration::from_millis(1500);
+
 /// 纯逻辑文本防回环状态机（保留全部跨平台无头单测覆盖）
 #[derive(Debug, Default)]
 struct ClipboardSyncTracker {
@@ -600,26 +606,70 @@ impl ClipboardSyncTracker {
     }
 }
 
-/// 图片与文件的防回环哈希集
+/// 图片与文件的防回环与重复制状态机
 #[derive(Default)]
 struct BulkSyncTracker {
-    known_image_hashes: VecDeque<[u8; 32]>,
+    /// 连接前或只读态下本机已存在的图片静默基线（不主动推送；但若 OS 序列号随后变化，允许用户显式重复制）
+    baseline_image: Option<[u8; 32]>,
+    /// 最近一次已同步图片的规范化哈希集合（含写入系统剪贴板后回读的哈希，兼容 macOS TIFF / Windows DIB 转换）与时间点；
+    /// 当本机或远端切换为文本/文件/空剪贴板时立即清空，确保“复制图 A -> 复制文本/文件 -> 再复制图 A”始终正常同步。
+    last_synced_image: Option<(Vec<[u8; 32]>, Instant)>,
     baseline_files_fp: Option<[u8; 32]>,
     last_sent_files: Option<([u8; 32], Instant)>,
 }
 
 impl BulkSyncTracker {
-    fn is_known_image(&self, hash: &[u8; 32]) -> bool {
-        self.known_image_hashes.iter().any(|h| h == hash)
+    fn seed_baseline_image(&mut self, hash: [u8; 32]) {
+        self.baseline_image = Some(hash);
+        self.last_synced_image = None;
     }
 
-    fn record_image(&mut self, hash: [u8; 32]) {
-        if !self.is_known_image(&hash) {
-            if self.known_image_hashes.len() >= 6 {
-                self.known_image_hashes.pop_front();
+    fn matches_last_synced_image(&self, hash: &[u8; 32]) -> bool {
+        self.last_synced_image
+            .as_ref()
+            .is_some_and(|(hashes, _)| hashes.iter().any(|h| h == hash))
+    }
+
+    fn should_accept_remote_image(&self, hash: &[u8; 32]) -> bool {
+        !self.matches_last_synced_image(hash)
+    }
+
+    fn should_send_local_image(&self, hash: &[u8; 32], os_changed: bool, now: Instant) -> bool {
+        if let Some((hashes, synced_at)) = &self.last_synced_image {
+            if hashes.iter().any(|h| h == hash) {
+                return os_changed && now.duration_since(*synced_at) >= LOCAL_IMAGE_RESYNC_DEBOUNCE;
             }
-            self.known_image_hashes.push_back(hash);
         }
+        if self.baseline_image.as_ref() == Some(hash) {
+            return os_changed;
+        }
+        true
+    }
+
+    fn commit_local_image(&mut self, hash: [u8; 32], now: Instant) {
+        self.baseline_image = None;
+        self.last_synced_image = Some((vec![hash], now));
+    }
+
+    fn commit_remote_image(
+        &mut self,
+        hash: [u8; 32],
+        readback_hash: Option<[u8; 32]>,
+        now: Instant,
+    ) {
+        self.baseline_image = None;
+        let mut hashes = vec![hash];
+        if let Some(rb) = readback_hash {
+            if rb != hash {
+                hashes.push(rb);
+            }
+        }
+        self.last_synced_image = Some((hashes, now));
+    }
+
+    fn clear_image(&mut self) {
+        self.baseline_image = None;
+        self.last_synced_image = None;
     }
 
     fn seed_baseline_files(&mut self, fp: [u8; 32]) {
@@ -650,6 +700,1119 @@ impl BulkSyncTracker {
     }
 }
 
+/// 纯 Rust 解码 Windows `CF_DIB` / `CF_DIBV5` 内存块为紧凑 RGBA8（`width × height × 4`）。
+///
+/// 彻底绕开 `arboard 3.7.0` + `image 0.25.10` 在 32-bit `BITMAPV5HEADER` (`BI_RGB` + `bV5AlphaMask = 0xff000000`)
+/// 上原地改写 `BI_BITFIELDS` 导致多跳 12 字节掩码偏移并报 `ConversionFailure` 的上游 Bug：
+/// - 严格遵循微软 DIB 规范：仅 `biSize == 40` (`BITMAPINFOHEADER`) + `BI_BITFIELDS`/`BI_ALPHABITFIELDS`
+///   在头后紧跟 12/16 字节位掩码；`biSize >= 52` (`BITMAPV2`..`BITMAPV5`) 的位掩码内嵌于头内 `[40..56]`，像素紧随头+调色板之后；
+/// - 支持 32bpp / 24bpp / 16bpp / 8bpp、`BI_RGB` / `BI_BITFIELDS` / `BI_ALPHABITFIELDS`、自底向上 (`biHeight > 0`)
+///   与自顶向下 (`biHeight < 0`)；
+/// - 智能处理 32bpp Alpha：保留真实透明通道（微信/Chrome/Edge/PixPin/Snipaste），同时在全图 Alpha 均为 0
+///   （传统 GDI BGRX 截屏）时自动补全不透明 Alpha=255。
+#[cfg(any(windows, test))]
+pub(crate) fn decode_windows_dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+    const BI_ALPHABITFIELDS: u32 = 6;
+
+    #[inline]
+    fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([buf[off], buf[off + 1]])
+    }
+    #[inline]
+    fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+    #[inline]
+    fn read_i32_le(buf: &[u8], off: usize) -> i32 {
+        i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+    #[inline]
+    fn extract_masked_u8(pixel: u32, mask: u32) -> u8 {
+        if mask == 0 {
+            return 0;
+        }
+        let shift = mask.trailing_zeros();
+        let shifted = (pixel & mask) >> shift;
+        let max_val = mask >> shift;
+        if max_val == 0 {
+            return 0;
+        }
+        if max_val == 0xFF {
+            return shifted as u8;
+        }
+        ((shifted as u64 * 255 + (max_val as u64 / 2)) / (max_val as u64)) as u8
+    }
+
+    ensure!(dib.len() >= 40, "DIB 数据长度不足 ({} < 40)", dib.len());
+    let header_size = read_u32_le(dib, 0) as usize;
+    ensure!(
+        header_size >= 40 && header_size <= dib.len(),
+        "非法 DIB 头长度: {header_size} (总长 {})",
+        dib.len()
+    );
+    let raw_width = read_i32_le(dib, 4);
+    let raw_height = read_i32_le(dib, 8);
+    ensure!(
+        raw_width > 0 && raw_height != 0 && raw_height != i32::MIN,
+        "非法 DIB 图像尺寸: {raw_width}×{raw_height}"
+    );
+    let width = raw_width as u32;
+    let top_down = raw_height < 0;
+    let height = raw_height.unsigned_abs();
+    let out_bytes = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow!("DIB 图像尺寸溢出: {width}×{height}"))?;
+    ensure!(
+        out_bytes <= MAX_CLIPBOARD_IMAGE_RAW_BYTES,
+        "DIB 图像超出大小上限 ({width}×{height}, {} MiB)",
+        out_bytes / (1024 * 1024)
+    );
+
+    let bit_count = read_u16_le(dib, 14);
+    let compression = read_u32_le(dib, 16);
+    let clr_used = read_u32_le(dib, 32) as usize;
+    ensure!(
+        matches!(compression, BI_RGB | BI_BITFIELDS | BI_ALPHABITFIELDS),
+        "暂不支持压缩 DIB 格式 (compression={compression}, bpp={bit_count})"
+    );
+
+    let (extra_mask_bytes, mut r_mask, mut g_mask, mut b_mask, mut a_mask) = if header_size == 40 {
+        match compression {
+            BI_BITFIELDS if matches!(bit_count, 16 | 32) => {
+                ensure!(
+                    dib.len() >= 52,
+                    "BITMAPINFOHEADER BI_BITFIELDS 缺少 12 字节位掩码"
+                );
+                (
+                    12usize,
+                    read_u32_le(dib, 40),
+                    read_u32_le(dib, 44),
+                    read_u32_le(dib, 48),
+                    0u32,
+                )
+            }
+            BI_ALPHABITFIELDS if matches!(bit_count, 16 | 32) => {
+                ensure!(
+                    dib.len() >= 56,
+                    "BITMAPINFOHEADER BI_ALPHABITFIELDS 缺少 16 字节位掩码"
+                );
+                (
+                    16usize,
+                    read_u32_le(dib, 40),
+                    read_u32_le(dib, 44),
+                    read_u32_le(dib, 48),
+                    read_u32_le(dib, 52),
+                )
+            }
+            _ => (0usize, 0u32, 0u32, 0u32, 0u32),
+        }
+    } else if header_size >= 52 {
+        let rm = read_u32_le(dib, 40);
+        let gm = read_u32_le(dib, 44);
+        let bm = read_u32_le(dib, 48);
+        let am = if header_size >= 56 {
+            read_u32_le(dib, 52)
+        } else {
+            0
+        };
+        (0usize, rm, gm, bm, am)
+    } else {
+        (0usize, 0u32, 0u32, 0u32, 0u32)
+    };
+
+    let palette_entries = if bit_count <= 8 {
+        if clr_used == 0 {
+            1usize << bit_count
+        } else {
+            clr_used
+        }
+    } else {
+        clr_used
+    };
+    let palette_offset = header_size
+        .checked_add(extra_mask_bytes)
+        .ok_or_else(|| anyhow!("DIB 调色板偏移溢出"))?;
+    let palette_bytes = palette_entries
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("DIB 调色板长度溢出"))?;
+    let pixel_offset = palette_offset
+        .checked_add(palette_bytes)
+        .ok_or_else(|| anyhow!("DIB 像素偏移溢出"))?;
+
+    let bits_per_row = (width as usize)
+        .checked_mul(bit_count as usize)
+        .ok_or_else(|| anyhow!("DIB 行宽溢出"))?;
+    let row_stride = bits_per_row
+        .checked_add(31)
+        .ok_or_else(|| anyhow!("DIB 行步长溢出"))?
+        / 32
+        * 4;
+    let pixel_bytes = row_stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| anyhow!("DIB 像素总长度溢出"))?;
+    let pixel_end = pixel_offset
+        .checked_add(pixel_bytes)
+        .ok_or_else(|| anyhow!("DIB 像素结束偏移溢出"))?;
+    ensure!(
+        pixel_end <= dib.len(),
+        "DIB 像素区越界 (offset={pixel_offset}, need={pixel_bytes}, total={}, hdr={header_size}, comp={compression}, bpp={bit_count})",
+        dib.len()
+    );
+
+    let pixels = &dib[pixel_offset..pixel_end];
+    let mut rgba = vec![0u8; out_bytes as usize];
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+
+    match bit_count {
+        32 => {
+            if compression == BI_RGB {
+                // BI_RGB 32bpp 固定为 BGRA 字节序；若为 V3/V4/V5 头且明确 bV5AlphaMask == 0，则直接按不透明处理
+                let read_alpha = if header_size >= 56 { a_mask != 0 } else { true };
+                let mut any_alpha_nonzero = false;
+                let mut any_rgb_nonzero = false;
+                for src_y in 0..h_usize {
+                    let dst_y = if top_down { src_y } else { h_usize - 1 - src_y };
+                    let src_row = &pixels[src_y * row_stride..src_y * row_stride + w_usize * 4];
+                    let dst_row = &mut rgba[dst_y * w_usize * 4..(dst_y + 1) * w_usize * 4];
+                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        let r = s[2];
+                        let g = s[1];
+                        let b = s[0];
+                        let a = if read_alpha { s[3] } else { 255 };
+                        if a != 0 {
+                            any_alpha_nonzero = true;
+                        }
+                        if (r | g | b) != 0 {
+                            any_rgb_nonzero = true;
+                        }
+                        d[0] = r;
+                        d[1] = g;
+                        d[2] = b;
+                        d[3] = a;
+                    }
+                }
+                if read_alpha
+                    && !any_alpha_nonzero
+                    && (header_size < 56 || any_rgb_nonzero)
+                {
+                    for px in rgba.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+            } else {
+                if r_mask == 0 && g_mask == 0 && b_mask == 0 {
+                    r_mask = 0x00FF_0000;
+                    g_mask = 0x0000_FF00;
+                    b_mask = 0x0000_00FF;
+                }
+                let standard_bgra =
+                    r_mask == 0x00FF_0000 && g_mask == 0x0000_FF00 && b_mask == 0x0000_00FF;
+                let standard_alpha = a_mask == 0xFF00_0000;
+                let has_alpha = a_mask != 0;
+                let mut any_alpha_nonzero = false;
+                let mut any_rgb_nonzero = false;
+
+                for src_y in 0..h_usize {
+                    let dst_y = if top_down { src_y } else { h_usize - 1 - src_y };
+                    let src_row = &pixels[src_y * row_stride..src_y * row_stride + w_usize * 4];
+                    let dst_row = &mut rgba[dst_y * w_usize * 4..(dst_y + 1) * w_usize * 4];
+                    if standard_bgra && (a_mask == 0 || standard_alpha) {
+                        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                            let r = s[2];
+                            let g = s[1];
+                            let b = s[0];
+                            let a = if has_alpha { s[3] } else { 255 };
+                            if a != 0 {
+                                any_alpha_nonzero = true;
+                            }
+                            if (r | g | b) != 0 {
+                                any_rgb_nonzero = true;
+                            }
+                            d[0] = r;
+                            d[1] = g;
+                            d[2] = b;
+                            d[3] = a;
+                        }
+                    } else {
+                        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                            let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                            let r = extract_masked_u8(px, r_mask);
+                            let g = extract_masked_u8(px, g_mask);
+                            let b = extract_masked_u8(px, b_mask);
+                            let a = if has_alpha {
+                                extract_masked_u8(px, a_mask)
+                            } else {
+                                255
+                            };
+                            if a != 0 {
+                                any_alpha_nonzero = true;
+                            }
+                            if (r | g | b) != 0 {
+                                any_rgb_nonzero = true;
+                            }
+                            d[0] = r;
+                            d[1] = g;
+                            d[2] = b;
+                            d[3] = a;
+                        }
+                    }
+                }
+                if has_alpha && !any_alpha_nonzero && any_rgb_nonzero {
+                    for px in rgba.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+            }
+        }
+        24 => {
+            ensure!(compression == BI_RGB, "24bpp DIB 仅支持 BI_RGB");
+            for src_y in 0..h_usize {
+                let dst_y = if top_down { src_y } else { h_usize - 1 - src_y };
+                let src_row = &pixels[src_y * row_stride..src_y * row_stride + w_usize * 3];
+                let dst_row = &mut rgba[dst_y * w_usize * 4..(dst_y + 1) * w_usize * 4];
+                for (s, d) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+        }
+        16 => {
+            if compression == BI_RGB || (r_mask == 0 && g_mask == 0 && b_mask == 0) {
+                r_mask = 0x7C00;
+                g_mask = 0x03E0;
+                b_mask = 0x001F;
+                a_mask = 0;
+            }
+            let has_alpha = a_mask != 0;
+            let mut any_alpha_nonzero = false;
+            let mut any_rgb_nonzero = false;
+            for src_y in 0..h_usize {
+                let dst_y = if top_down { src_y } else { h_usize - 1 - src_y };
+                let src_row = &pixels[src_y * row_stride..src_y * row_stride + w_usize * 2];
+                let dst_row = &mut rgba[dst_y * w_usize * 4..(dst_y + 1) * w_usize * 4];
+                for (s, d) in src_row.chunks_exact(2).zip(dst_row.chunks_exact_mut(4)) {
+                    let px = u16::from_le_bytes([s[0], s[1]]) as u32;
+                    let r = extract_masked_u8(px, r_mask);
+                    let g = extract_masked_u8(px, g_mask);
+                    let b = extract_masked_u8(px, b_mask);
+                    let a = if has_alpha {
+                        extract_masked_u8(px, a_mask)
+                    } else {
+                        255
+                    };
+                    if a != 0 {
+                        any_alpha_nonzero = true;
+                    }
+                    if (r | g | b) != 0 {
+                        any_rgb_nonzero = true;
+                    }
+                    d[0] = r;
+                    d[1] = g;
+                    d[2] = b;
+                    d[3] = a;
+                }
+            }
+            if has_alpha && !any_alpha_nonzero && any_rgb_nonzero {
+                for px in rgba.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+        8 => {
+            ensure!(compression == BI_RGB, "8bpp DIB 仅支持 BI_RGB");
+            let palette = &dib[palette_offset..palette_offset + palette_bytes];
+            for src_y in 0..h_usize {
+                let dst_y = if top_down { src_y } else { h_usize - 1 - src_y };
+                let src_row = &pixels[src_y * row_stride..src_y * row_stride + w_usize];
+                let dst_row = &mut rgba[dst_y * w_usize * 4..(dst_y + 1) * w_usize * 4];
+                for (&idx, d) in src_row.iter().zip(dst_row.chunks_exact_mut(4)) {
+                    let off = (idx as usize) * 4;
+                    if off + 3 < palette.len() {
+                        d[0] = palette[off + 2];
+                        d[1] = palette[off + 1];
+                        d[2] = palette[off];
+                        d[3] = 255;
+                    } else {
+                        d[0] = 0;
+                        d[1] = 0;
+                        d[2] = 0;
+                        d[3] = 255;
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(anyhow!("暂不支持直接解码 {other}bpp DIB，需回退 GDI"));
+        }
+    }
+
+    Ok((width, height, rgba))
+}
+
+/// 构造标准 124 字节 `BITMAPV5HEADER` (`BI_BITFIELDS` 32bpp 自底向上 BGRA) 内存块，用于写入 Windows `CF_DIBV5`
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_dibv5_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| anyhow!("构建 DIBV5 尺寸溢出"))?;
+    ensure!(
+        width > 0 && height > 0 && rgba.len() == expected,
+        "构建 DIBV5 参数非法: {width}×{height}, len={}",
+        rgba.len()
+    );
+    let mut out = vec![0u8; 124 + expected];
+    out[0..4].copy_from_slice(&124u32.to_le_bytes()); // bV5Size
+    out[4..8].copy_from_slice(&(width as i32).to_le_bytes()); // bV5Width
+    out[8..12].copy_from_slice(&(height as i32).to_le_bytes()); // bV5Height (bottom-up)
+    out[12..14].copy_from_slice(&1u16.to_le_bytes()); // bV5Planes
+    out[14..16].copy_from_slice(&32u16.to_le_bytes()); // bV5BitCount
+    out[16..20].copy_from_slice(&3u32.to_le_bytes()); // bV5Compression = BI_BITFIELDS
+    out[20..24].copy_from_slice(&(expected as u32).to_le_bytes()); // bV5SizeImage
+    out[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // bV5RedMask
+    out[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // bV5GreenMask
+    out[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // bV5BlueMask
+    out[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
+    out[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes()); // bV5CSType = LCS_sRGB
+    out[108..112].copy_from_slice(&4u32.to_le_bytes()); // bV5Intent = LCS_GM_IMAGES
+
+    let row_bytes = (width as usize) * 4;
+    let h = height as usize;
+    for y in 0..h {
+        let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        let dst_off = 124 + (h - 1 - y) * row_bytes;
+        let dst_row = &mut out[dst_off..dst_off + row_bytes];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            d[0] = s[2]; // B
+            d[1] = s[1]; // G
+            d[2] = s[0]; // R
+            d[3] = s[3]; // A
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+mod win_clip {
+    use super::*;
+    use std::ffi::OsString;
+    use std::io::Cursor;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, GlobalFree, ERROR_NO_TOKEN, ERROR_PRIVILEGE_NOT_HELD, HANDLE,
+        HGLOBAL,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+    };
+    use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetOpenClipboardWindow,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
+    use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    /// 普通用户进程无 `SE_TCB_NAME` 权限时记录一次，避免后续轮询重复触发 `WTSQueryUserToken` 系统调用
+    static NO_TCB_PRIVILEGE: AtomicBool = AtomicBool::new(false);
+
+    /// RAII 交互用户令牌模拟守卫：
+    /// 当被控端 `service-host-worker` 以 `NT AUTHORITY\SYSTEM` 身份运行时，临时模拟当前控制台登录用户，
+    /// 使 Explorer `OleSetClipboard` 延迟渲染 (`WM_RENDERFORMAT`)、用户映射盘与云盘路径均对剪贴板读取和文件打开可见；
+    /// 离开作用域时立即 `RevertToSelf` + `CloseHandle`；在普通用户进程或锁屏无用户令牌时优雅降级不报错。
+    pub(super) struct InteractiveUserImpersonationGuard {
+        token: Option<HANDLE>,
+        impersonating: bool,
+    }
+
+    impl InteractiveUserImpersonationGuard {
+        pub(super) fn acquire() -> Self {
+            if NO_TCB_PRIVILEGE.load(Ordering::Relaxed) {
+                return Self {
+                    token: None,
+                    impersonating: false,
+                };
+            }
+            unsafe {
+                let session_id = WTSGetActiveConsoleSessionId();
+                if session_id == 0xFFFF_FFFF {
+                    return Self {
+                        token: None,
+                        impersonating: false,
+                    };
+                }
+                let mut token = HANDLE::default();
+                match WTSQueryUserToken(session_id, &mut token) {
+                    Ok(()) => match ImpersonateLoggedOnUser(token) {
+                        Ok(()) => Self {
+                            token: Some(token),
+                            impersonating: true,
+                        },
+                        Err(e) => {
+                            let _ = CloseHandle(token);
+                            tracing::debug!(
+                                "ImpersonateLoggedOnUser(session={session_id}) 失败，降级使用当前令牌: {e}"
+                            );
+                            Self {
+                                token: None,
+                                impersonating: false,
+                            }
+                        }
+                    },
+                    Err(e) => {
+                        if e.code() == ERROR_PRIVILEGE_NOT_HELD.to_hresult() {
+                            NO_TCB_PRIVILEGE.store(true, Ordering::Relaxed);
+                        } else if e.code() != ERROR_NO_TOKEN.to_hresult() {
+                            tracing::debug!(
+                                "WTSQueryUserToken(session={session_id}) 未获取到登录用户令牌: {e}"
+                            );
+                        }
+                        Self {
+                            token: None,
+                            impersonating: false,
+                        }
+                    }
+                }
+            }
+        }
+
+        pub(super) fn is_active(&self) -> bool {
+            self.impersonating
+        }
+    }
+
+    impl Drop for InteractiveUserImpersonationGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.impersonating {
+                    let _ = RevertToSelf();
+                }
+                if let Some(tok) = self.token.take() {
+                    if !tok.is_invalid() {
+                        let _ = CloseHandle(tok);
+                    }
+                }
+            }
+        }
+    }
+
+    struct ClipboardLock;
+
+    impl ClipboardLock {
+        fn open() -> std::result::Result<Self, windows::core::Error> {
+            unsafe { OpenClipboard(None)? };
+            Ok(Self)
+        }
+    }
+
+    impl Drop for ClipboardLock {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseClipboard() };
+        }
+    }
+
+    pub(super) struct WinClipErrorThrottle {
+        last_msg: String,
+        last_logged_at: Option<Instant>,
+    }
+
+    impl WinClipErrorThrottle {
+        pub(super) fn new() -> Self {
+            Self {
+                last_msg: String::new(),
+                last_logged_at: None,
+            }
+        }
+
+        pub(super) fn warn(&mut self, msg: String) {
+            let should_log = self.last_msg != msg
+                || self
+                    .last_logged_at
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(5));
+            if should_log {
+                tracing::warn!("{msg}");
+                self.last_msg = msg;
+                self.last_logged_at = Some(Instant::now());
+            }
+        }
+    }
+
+    fn register_format_cached(slot: &'static OnceLock<u32>, name: &str) -> u32 {
+        *slot.get_or_init(|| {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
+        })
+    }
+
+    fn png_clipboard_format() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        register_format_cached(&FMT, "PNG")
+    }
+
+    fn preferred_drop_effect_format() -> u32 {
+        static FMT: OnceLock<u32> = OnceLock::new();
+        register_format_cached(&FMT, "Preferred DropEffect")
+    }
+
+    fn copy_hglobal_bytes(handle: HANDLE) -> Result<Vec<u8>> {
+        let hglobal = HGLOBAL(handle.0);
+        unsafe {
+            let size = GlobalSize(hglobal);
+            ensure!(size > 0, "GlobalSize 返回 0 (err={:?})", GetLastError());
+            let ptr = GlobalLock(hglobal);
+            ensure!(!ptr.is_null(), "GlobalLock 返回空指针 (err={:?})", GetLastError());
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size).to_vec();
+            let _ = GlobalUnlock(hglobal);
+            Ok(bytes)
+        }
+    }
+
+    fn alloc_hglobal_bytes(bytes: &[u8]) -> Result<HGLOBAL> {
+        unsafe {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len())
+                .context("GlobalAlloc 失败")?;
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                let err = GetLastError();
+                let _ = GlobalFree(Some(hmem));
+                return Err(anyhow!("GlobalLock 失败 ({err:?})"));
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hmem);
+            Ok(hmem)
+        }
+    }
+
+    fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+        use image::ImageDecoder;
+        let decoder = image::codecs::png::PngDecoder::new(Cursor::new(png_bytes))
+            .context("解析剪贴板 PNG 头失败")?;
+        let (w, h) = decoder.dimensions();
+        let raw_bytes = (w as u64)
+            .checked_mul(h as u64)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow!("PNG 尺寸溢出: {w}×{h}"))?;
+        ensure!(
+            w > 0 && h > 0 && raw_bytes <= MAX_CLIPBOARD_IMAGE_RAW_BYTES,
+            "PNG 图像尺寸非法或超限 ({w}×{h})"
+        );
+        let dyn_img = image::DynamicImage::from_decoder(decoder).context("解码剪贴板 PNG 失败")?;
+        let rgba = dyn_img.into_rgba8().into_raw();
+        Ok((w, h, rgba))
+    }
+
+    fn encode_rgba_to_png_fast(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::ImageEncoder;
+        let mut out = Vec::new();
+        let encoder =
+            PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
+        encoder
+            .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+            .context("编码剪贴板 PNG 失败")?;
+        Ok(out)
+    }
+
+    fn read_cf_hdrop_files(handle: HANDLE) -> Result<Vec<PathBuf>> {
+        let hdrop = HDROP(handle.0);
+        unsafe {
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            ensure!(
+                count > 0,
+                "DragQueryFileW 返回 0 个文件 (err={:?})",
+                GetLastError()
+            );
+            let mut files = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if written > 0 {
+                    let s = OsString::from_wide(&buf[..written as usize]);
+                    files.push(PathBuf::from(s));
+                }
+            }
+            ensure!(!files.is_empty(), "DragQueryFileW 未提取到有效路径");
+            Ok(files)
+        }
+    }
+
+    fn read_cf_bitmap_to_rgba(handle: HANDLE) -> Result<(u32, u32, Vec<u8>)> {
+        let hbmp = HBITMAP(handle.0);
+        unsafe {
+            let mut bmp = BITMAP::default();
+            let got = GetObjectW(
+                HGDIOBJ(hbmp.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bmp as *mut BITMAP).cast()),
+            );
+            ensure!(got != 0, "GetObjectW(CF_BITMAP) 失败 ({:?})", GetLastError());
+            ensure!(
+                bmp.bmWidth > 0 && bmp.bmHeight > 0,
+                "CF_BITMAP 尺寸非法 ({}×{})",
+                bmp.bmWidth,
+                bmp.bmHeight
+            );
+            let width = bmp.bmWidth as u32;
+            let height = bmp.bmHeight as u32;
+            let raw_bytes = (width as u64)
+                .checked_mul(height as u64)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| anyhow!("CF_BITMAP 尺寸溢出"))?;
+            ensure!(
+                raw_bytes <= MAX_CLIPBOARD_IMAGE_RAW_BYTES,
+                "CF_BITMAP 超出上限 ({width}×{height})"
+            );
+
+            let hdc = GetDC(None);
+            ensure!(!hdc.is_invalid(), "GetDC(NULL) 失败 ({:?})", GetLastError());
+            struct ScreenDcGuard(windows::Win32::Graphics::Gdi::HDC);
+            impl Drop for ScreenDcGuard {
+                fn drop(&mut self) {
+                    let _ = unsafe { ReleaseDC(None, self.0) };
+                }
+            }
+            let _dc_guard = ScreenDcGuard(hdc);
+
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // Top-down BGRA
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; raw_bytes as usize];
+            let lines = GetDIBits(
+                hdc,
+                hbmp,
+                0,
+                height,
+                Some(buf.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            ensure!(lines != 0, "GetDIBits(CF_BITMAP) 失败 ({:?})", GetLastError());
+
+            let mut any_alpha_nonzero = false;
+            for px in buf.chunks_exact_mut(4) {
+                px.swap(0, 2); // BGRA -> RGBA
+                if px[3] != 0 {
+                    any_alpha_nonzero = true;
+                }
+            }
+            if !any_alpha_nonzero {
+                for px in buf.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+            Ok((width, height, buf))
+        }
+    }
+
+    fn read_cf_unicodetext(handle: HANDLE) -> Result<String> {
+        let bytes = copy_hglobal_bytes(handle)?;
+        let u16_count = bytes.len() / 2;
+        let mut units = Vec::with_capacity(u16_count);
+        for ch in bytes.chunks_exact(2) {
+            let v = u16::from_le_bytes([ch[0], ch[1]]);
+            if v == 0 {
+                break;
+            }
+            units.push(v);
+        }
+        Ok(String::from_utf16_lossy(&units))
+    }
+
+    /// 原生读取已加锁的 Windows 剪贴板图片（顺序：PNG -> CF_DIBV5 -> CF_DIB -> CF_BITMAP）
+    fn read_locked_windows_image() -> Option<Result<(u32, u32, Vec<u8>)>> {
+        let png_fmt = png_clipboard_format();
+        let png_avail =
+            png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt).is_ok() };
+        let dibv5_avail = unsafe { IsClipboardFormatAvailable(CF_DIBV5.0 as u32).is_ok() };
+        let dib_avail = unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() };
+        let bmp_avail = unsafe { IsClipboardFormatAvailable(CF_BITMAP.0 as u32).is_ok() };
+
+        if !png_avail && !dibv5_avail && !dib_avail && !bmp_avail {
+            return None;
+        }
+
+        let mut errs: Vec<String> = Vec::new();
+        if png_avail {
+            match unsafe { GetClipboardData(png_fmt) }
+                .context("GetClipboardData(PNG) 失败")
+                .and_then(copy_hglobal_bytes)
+                .and_then(|b| decode_png_to_rgba(&b))
+            {
+                Ok(img) => return Some(Ok(img)),
+                Err(e) => errs.push(format!("PNG: {e:#}")),
+            }
+        }
+        if dibv5_avail {
+            match unsafe { GetClipboardData(CF_DIBV5.0 as u32) }
+                .context("GetClipboardData(CF_DIBV5) 失败")
+                .and_then(copy_hglobal_bytes)
+                .and_then(|b| decode_windows_dib_to_rgba(&b))
+            {
+                Ok(img) => return Some(Ok(img)),
+                Err(e) => errs.push(format!("CF_DIBV5: {e:#}")),
+            }
+        }
+        if dib_avail {
+            match unsafe { GetClipboardData(CF_DIB.0 as u32) }
+                .context("GetClipboardData(CF_DIB) 失败")
+                .and_then(copy_hglobal_bytes)
+                .and_then(|b| decode_windows_dib_to_rgba(&b))
+            {
+                Ok(img) => return Some(Ok(img)),
+                Err(e) => errs.push(format!("CF_DIB: {e:#}")),
+            }
+        }
+        if bmp_avail {
+            match unsafe { GetClipboardData(CF_BITMAP.0 as u32) }
+                .context("GetClipboardData(CF_BITMAP) 失败")
+                .and_then(read_cf_bitmap_to_rgba)
+            {
+                Ok(img) => return Some(Ok(img)),
+                Err(e) => errs.push(format!("CF_BITMAP: {e:#}")),
+            }
+        }
+        Some(Err(anyhow!(
+            "[png={png_avail}, dibv5={dibv5_avail}, dib={dib_avail}, bmp={bmp_avail}] {}",
+            errs.join(" | ")
+        )))
+    }
+
+    pub(super) fn read_local_clipboard_windows(
+        role: &str,
+        throttle: &mut WinClipErrorThrottle,
+    ) -> LocalClipboardItem {
+        let imp = InteractiveUserImpersonationGuard::acquire();
+
+        let mut last_open_err: Option<windows::core::Error> = None;
+        let mut lock = None;
+        for attempt in 0..3 {
+            match ClipboardLock::open() {
+                Ok(l) => {
+                    lock = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    last_open_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                }
+            }
+        }
+        let Some(_lock) = lock else {
+            let owner = unsafe { GetOpenClipboardWindow() }
+                .ok()
+                .filter(|h| !h.0.is_null());
+            if owner.is_none() {
+                if let Some(err) = last_open_err {
+                    throttle.warn(format!(
+                        "读取 Windows 剪贴板 OpenClipboard 失败 ({role}, impersonating={}, owner=null): {err}",
+                        imp.is_active()
+                    ));
+                }
+            }
+            return LocalClipboardItem::Occupied;
+        };
+
+        // 1. 最高优先级：文件列表 CF_HDROP
+        if unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() } {
+            match unsafe { GetClipboardData(CF_HDROP.0 as u32) }
+                .map_err(|e| anyhow!("GetClipboardData(CF_HDROP) 失败: {e}"))
+                .and_then(read_cf_hdrop_files)
+            {
+                Ok(files) => return LocalClipboardItem::Files(files),
+                Err(e) => {
+                    throttle.warn(format!(
+                        "读取 Windows 文件剪贴板失败 ({role}, impersonating={}): {e:#}",
+                        imp.is_active()
+                    ));
+                    return LocalClipboardItem::Empty;
+                }
+            }
+        }
+
+        // 2. 次高优先级：图片（PNG -> CF_DIBV5 -> CF_DIB -> CF_BITMAP）
+        if let Some(img_res) = read_locked_windows_image() {
+            match img_res {
+                Ok((width, height, rgba)) => {
+                    return LocalClipboardItem::Image {
+                        width,
+                        height,
+                        rgba,
+                    };
+                }
+                Err(e) => {
+                    throttle.warn(format!(
+                        "读取 Windows 图片剪贴板失败 ({role}, impersonating={}): {e:#}",
+                        imp.is_active()
+                    ));
+                    return LocalClipboardItem::Empty;
+                }
+            }
+        }
+
+        // 3. 普通 UTF-16 文本 CF_UNICODETEXT
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() } {
+            match unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }
+                .map_err(|e| anyhow!("GetClipboardData(CF_UNICODETEXT) 失败: {e}"))
+                .and_then(read_cf_unicodetext)
+            {
+                Ok(text) if !text.is_empty() => return LocalClipboardItem::Text(text),
+                Ok(_) => {}
+                Err(e) => {
+                    throttle.warn(format!(
+                        "读取 Windows 文本剪贴板失败 ({role}, impersonating={}): {e:#}",
+                        imp.is_active()
+                    ));
+                }
+            }
+        }
+
+        LocalClipboardItem::Empty
+    }
+
+    pub(super) fn readback_windows_image_sha256() -> Option<[u8; 32]> {
+        let _imp = InteractiveUserImpersonationGuard::acquire();
+        let _lock = ClipboardLock::open().ok()?;
+        let Ok((w, h, rgba)) = read_locked_windows_image()? else {
+            return None;
+        };
+        Some(canonical_rgba_sha256(w, h, &rgba))
+    }
+
+    pub(super) fn write_windows_text_with_retry(text: &str) -> bool {
+        let imp = InteractiveUserImpersonationGuard::acquire();
+        let wide_bytes: Vec<u8> = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut last_err = String::new();
+        for attempt in 0..5 {
+            match ClipboardLock::open() {
+                Ok(_lock) => {
+                    let hmem = match alloc_hglobal_bytes(&wide_bytes) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            last_err = format!("{e:#}");
+                            break;
+                        }
+                    };
+                    let res = unsafe {
+                        EmptyClipboard()
+                            .context("EmptyClipboard 失败")
+                            .and_then(|()| {
+                                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0)))
+                                    .context("SetClipboardData(CF_UNICODETEXT) 失败")
+                            })
+                    };
+                    match res {
+                        Ok(_) => return true,
+                        Err(e) => {
+                            let _ = unsafe { GlobalFree(Some(hmem)) };
+                            last_err = format!("{e:#}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("OpenClipboard 失败: {e}");
+                }
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        tracing::warn!(
+            "写入本机文本剪贴板失败 (impersonating={}): {last_err}",
+            imp.is_active()
+        );
+        false
+    }
+
+    pub(super) fn write_windows_image_with_retry(width: u32, height: u32, rgba: &[u8]) -> bool {
+        let imp = InteractiveUserImpersonationGuard::acquire();
+        let dibv5_bytes = match build_windows_dibv5_bytes(width, height, rgba) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("构造本机剪贴板 DIBV5 数据失败: {e:#}");
+                return false;
+            }
+        };
+        let png_bytes = encode_rgba_to_png_fast(width, height, rgba).ok();
+        let png_fmt = png_clipboard_format();
+
+        let mut last_err = String::new();
+        for attempt in 0..5 {
+            match ClipboardLock::open() {
+                Ok(_lock) => {
+                    let h_dib = match alloc_hglobal_bytes(&dibv5_bytes) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            last_err = format!("{e:#}");
+                            break;
+                        }
+                    };
+                    let res = unsafe {
+                        EmptyClipboard()
+                            .context("EmptyClipboard 失败")
+                            .and_then(|()| {
+                                SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(h_dib.0)))
+                                    .context("SetClipboardData(CF_DIBV5) 失败")
+                            })
+                    };
+                    match res {
+                        Ok(_) => {
+                            // 同一次剪贴板事务中附加 PNG 格式，兼顾微信/Chrome/Office 等应用的无损 Alpha 粘贴体验
+                            if png_fmt != 0 {
+                                if let Some(ref png) = png_bytes {
+                                    if let Ok(h_png) = alloc_hglobal_bytes(png) {
+                                        if unsafe {
+                                            SetClipboardData(png_fmt, Some(HANDLE(h_png.0)))
+                                        }
+                                        .is_err()
+                                        {
+                                            let _ = unsafe { GlobalFree(Some(h_png)) };
+                                        }
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                        Err(e) => {
+                            let _ = unsafe { GlobalFree(Some(h_dib)) };
+                            last_err = format!("{e:#}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("OpenClipboard 失败: {e}");
+                }
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        let owner = unsafe { GetOpenClipboardWindow() }
+            .ok()
+            .map(|h| h.0);
+        tracing::warn!(
+            "写入本机图片剪贴板失败 ({width}×{height}, impersonating={}, owner_hwnd={owner:?}): {last_err}",
+            imp.is_active()
+        );
+        false
+    }
+
+    pub(super) fn write_windows_files_with_retry(paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let imp = InteractiveUserImpersonationGuard::acquire();
+
+        // 构造 DROPFILES (20 bytes) + UTF-16 双 NUL 终止文件路径列表
+        let mut drop_buf = Vec::with_capacity(20 + paths.len() * 64);
+        drop_buf.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+        drop_buf.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+        drop_buf.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+        drop_buf.extend_from_slice(&0i32.to_le_bytes()); // fNC = FALSE
+        drop_buf.extend_from_slice(&1i32.to_le_bytes()); // fWide = TRUE
+        for p in paths {
+            for u in p.as_os_str().encode_wide() {
+                drop_buf.extend_from_slice(&u.to_le_bytes());
+            }
+            drop_buf.extend_from_slice(&0u16.to_le_bytes());
+        }
+        drop_buf.extend_from_slice(&0u16.to_le_bytes()); // 终止空串
+
+        const DROPEFFECT_COPY: u32 = 1;
+        let effect_bytes = DROPEFFECT_COPY.to_le_bytes();
+        let effect_fmt = preferred_drop_effect_format();
+
+        let mut last_err = String::new();
+        for attempt in 0..5 {
+            match ClipboardLock::open() {
+                Ok(_lock) => {
+                    let h_drop = match alloc_hglobal_bytes(&drop_buf) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            last_err = format!("{e:#}");
+                            break;
+                        }
+                    };
+                    let res = unsafe {
+                        EmptyClipboard()
+                            .context("EmptyClipboard 失败")
+                            .and_then(|()| {
+                                SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h_drop.0)))
+                                    .context("SetClipboardData(CF_HDROP) 失败")
+                            })
+                    };
+                    match res {
+                        Ok(_) => {
+                            if effect_fmt != 0 {
+                                if let Ok(h_eff) = alloc_hglobal_bytes(&effect_bytes) {
+                                    if unsafe {
+                                        SetClipboardData(effect_fmt, Some(HANDLE(h_eff.0)))
+                                    }
+                                    .is_err()
+                                    {
+                                        let _ = unsafe { GlobalFree(Some(h_eff)) };
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                        Err(e) => {
+                            let _ = unsafe { GlobalFree(Some(h_drop)) };
+                            last_err = format!("{e:#}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("OpenClipboard 失败: {e}");
+                }
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        let owner = unsafe { GetOpenClipboardWindow() }
+            .ok()
+            .map(|h| h.0);
+        tracing::warn!(
+            "写入本机文件剪贴板失败 ({} 项, impersonating={}, owner_hwnd={owner:?}): {last_err}",
+            paths.len(),
+            imp.is_active()
+        );
+        false
+    }
+}
+
 #[cfg(windows)]
 fn clipboard_seq_num() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
@@ -676,7 +1839,7 @@ fn with_clipboard_pool<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 #[inline]
 fn with_clipboard_pool<R>(f: impl FnOnce() -> R) -> R {
     f()
@@ -898,6 +2061,7 @@ impl ClipboardSyncHandle {
         W: AsyncWrite + Unpin + Send + 'static,
         R: AsyncRead + Unpin + Send + 'static,
     {
+        let role = self.role;
         let bulk_rx = self.bulk_rx.lock().ok().and_then(|mut g| g.take());
         let send_self = self.clone();
         let recv_self = self.clone();
@@ -912,8 +2076,20 @@ impl ClipboardSyncHandle {
         let recv_fut = run_bulk_receiver(recv_self, reader);
 
         tokio::select! {
-            res = send_fut => res,
-            res = recv_fut => res,
+            res = send_fut => {
+                match &res {
+                    Ok(()) => tracing::info!("剪贴板 Stream 3 发送协程正常结束 ({role})"),
+                    Err(e) => tracing::warn!("剪贴板 Stream 3 发送协程异常退出 ({role}): {e:#}"),
+                }
+                res
+            }
+            res = recv_fut => {
+                match &res {
+                    Ok(()) => tracing::info!("剪贴板 Stream 3 接收协程正常结束 ({role})"),
+                    Err(e) => tracing::warn!("剪贴板 Stream 3 接收协程异常退出 ({role}): {e:#}"),
+                }
+                res
+            }
         }
     }
 }
@@ -989,6 +2165,12 @@ where
                 }
 
                 let total_wire = compressed.len() as u64;
+                tracing::info!(
+                    "开始发送剪贴板图片 ({}, id={transfer_id}): {label}, raw={} KiB, zstd={} KiB",
+                    handle.role,
+                    raw_rgba_len / 1024,
+                    total_wire / 1024
+                );
                 handle.emit_progress(Some(ClipboardTransferProgress {
                     transfer_id,
                     direction: TransferDirection::Upload,
@@ -1056,6 +2238,10 @@ where
 
                 write_framed_msg(&mut writer, &ClipboardStreamMsg::ImageFinish { transfer_id })
                     .await?;
+                tracing::info!(
+                    "剪贴板图片发送完成 ({}, id={transfer_id}): {label}",
+                    handle.role
+                );
                 handle.emit_progress(Some(ClipboardTransferProgress {
                     transfer_id,
                     direction: TransferDirection::Upload,
@@ -1072,6 +2258,8 @@ where
                     continue;
                 }
                 let plan = match tokio::task::spawn_blocking(move || {
+                    #[cfg(windows)]
+                    let _imp = win_clip::InteractiveUserImpersonationGuard::acquire();
                     build_outbound_file_plan(&roots)
                 })
                 .await
@@ -1101,6 +2289,12 @@ where
 
                 let label = format_files_label(&plan.top_names);
                 let total_bytes = plan.total_bytes.max(1);
+                tracing::info!(
+                    "开始发送剪贴板文件 ({}, id={transfer_id}): {label} ({} 项, {} bytes)",
+                    handle.role,
+                    plan.entries.len(),
+                    plan.total_bytes
+                );
                 handle.emit_progress(Some(ClipboardTransferProgress {
                     transfer_id,
                     direction: TransferDirection::Upload,
@@ -1145,6 +2339,8 @@ where
                     let out_flag = handle.outbound_enabled.clone();
                     let expected_size = entry.size;
                     let reader_job = tokio::task::spawn_blocking(move || {
+                        #[cfg(windows)]
+                        let _imp = win_clip::InteractiveUserImpersonationGuard::acquire();
                         let mut f = File::open(&src_path).with_context(|| {
                             format!("打开文件 {} 失败", src_path.display())
                         })?;
@@ -1260,6 +2456,11 @@ where
 
                 write_framed_msg(&mut writer, &ClipboardStreamMsg::FilesFinish { transfer_id })
                     .await?;
+                tracing::info!(
+                    "剪贴板文件发送完成 ({}, id={transfer_id}): {label} ({} bytes)",
+                    handle.role,
+                    plan.total_bytes
+                );
                 handle.emit_progress(Some(ClipboardTransferProgress {
                     transfer_id,
                     direction: TransferDirection::Upload,
@@ -1321,16 +2522,21 @@ where
     let mut state = InboundState::None;
 
     loop {
-        let msg = match read_framed_msg_limited::<_, ClipboardStreamMsg>(
+        let msg = match read_framed_msg_limited_opt::<_, ClipboardStreamMsg>(
             &mut reader,
             CLIPBOARD_STREAM_MAX_FRAME_BYTES,
         )
         .await
         {
-            Ok(m) => m,
-            Err(_) => {
+            Ok(Some(m)) => m,
+            Ok(None) => {
                 staging.abort_incomplete();
                 break;
+            }
+            Err(e) => {
+                staging.abort_incomplete();
+                handle.emit_progress(None);
+                return Err(e.context("读取 Stream 3 剪贴板消息失败"));
             }
         };
 
@@ -1441,6 +2647,11 @@ where
 
                 match decoded {
                     Ok(Ok(rgba)) => {
+                        tracing::info!(
+                            "已接收远端剪贴板图片 ({}, id={transfer_id}): {width}×{height}, zstd={} KiB",
+                            handle.role,
+                            st.compressed_len / 1024
+                        );
                         handle.apply_remote_image(width, height, rgba, expected_sha);
                         handle.emit_progress(Some(ClipboardTransferProgress {
                             transfer_id,
@@ -1708,6 +2919,13 @@ where
                 }
 
                 staging.mark_completed(st.staging_dir, st.total_bytes);
+                tracing::info!(
+                    "已接收远端剪贴板文件 ({}, id={transfer_id}): {} ({} 项, {} bytes)",
+                    handle.role,
+                    st.label,
+                    top_paths.len(),
+                    st.total_bytes
+                );
                 handle.apply_remote_files(top_paths);
                 let denom = st.total_bytes.max(1);
                 handle.emit_progress(Some(ClipboardTransferProgress {
@@ -1753,140 +2971,185 @@ enum LocalClipboardItem {
     Text(String),
 }
 
-fn read_local_clipboard_with_retry(cb: &mut arboard::Clipboard) -> LocalClipboardItem {
-    for attempt in 0..3 {
-        let mut saw_occupied = false;
+#[cfg(windows)]
+struct LocalClipboardBackend {
+    role: &'static str,
+    err_throttle: win_clip::WinClipErrorThrottle,
+}
 
-        // 1. 最高优先级探测文件列表（CF_HDROP / NSPasteboardTypeFileURL / text/uri-list）
-        match cb.get().file_list() {
-            Ok(files) if !files.is_empty() => return LocalClipboardItem::Files(files),
-            Err(arboard::Error::ClipboardOccupied) => {
-                saw_occupied = true;
-            }
-            _ => {}
-        }
+#[cfg(windows)]
+impl LocalClipboardBackend {
+    fn new(role: &'static str) -> Result<Self> {
+        Ok(Self {
+            role,
+            err_throttle: win_clip::WinClipErrorThrottle::new(),
+        })
+    }
 
-        // 2. 次高优先级探测位图图像（CF_DIBV5 / PNG / TIFF）
-        if !saw_occupied {
-            match cb.get_image() {
-                Ok(img)
-                    if img.width > 0
-                        && img.height > 0
-                        && (img.bytes.len() as u64) <= MAX_CLIPBOARD_IMAGE_RAW_BYTES
-                        && img.bytes.len()
-                            == img.width.saturating_mul(img.height).saturating_mul(4) =>
-                {
-                    return LocalClipboardItem::Image {
-                        width: img.width as u32,
-                        height: img.height as u32,
-                        rgba: img.bytes.into_owned(),
-                    };
-                }
+    fn read_with_retry(&mut self) -> LocalClipboardItem {
+        win_clip::read_local_clipboard_windows(self.role, &mut self.err_throttle)
+    }
+
+    fn write_text_with_retry(&mut self, text: &str) -> bool {
+        win_clip::write_windows_text_with_retry(text)
+    }
+
+    fn write_image_with_retry(&mut self, width: u32, height: u32, rgba: &[u8]) -> bool {
+        win_clip::write_windows_image_with_retry(width, height, rgba)
+    }
+
+    fn readback_image_sha256(&mut self) -> Option<[u8; 32]> {
+        win_clip::readback_windows_image_sha256()
+    }
+
+    fn write_files_with_retry(&mut self, paths: &[PathBuf]) -> bool {
+        win_clip::write_windows_files_with_retry(paths)
+    }
+}
+
+#[cfg(not(windows))]
+struct LocalClipboardBackend {
+    cb: arboard::Clipboard,
+}
+
+#[cfg(not(windows))]
+impl LocalClipboardBackend {
+    fn new(_role: &'static str) -> Result<Self> {
+        let cb = arboard::Clipboard::new().map_err(|e| anyhow!("{e}"))?;
+        Ok(Self { cb })
+    }
+
+    fn read_with_retry(&mut self) -> LocalClipboardItem {
+        for attempt in 0..3 {
+            let mut saw_occupied = false;
+
+            // 1. 最高优先级探测文件列表（NSPasteboardTypeFileURL / text/uri-list）
+            match self.cb.get().file_list() {
+                Ok(files) if !files.is_empty() => return LocalClipboardItem::Files(files),
                 Err(arboard::Error::ClipboardOccupied) => {
                     saw_occupied = true;
                 }
                 _ => {}
             }
-        }
 
-        // 3. 普通 UTF-8 文本
-        if !saw_occupied {
-            match cb.get_text() {
-                Ok(text) if !text.is_empty() => return LocalClipboardItem::Text(text),
-                Err(arboard::Error::ClipboardOccupied) => {
-                    saw_occupied = true;
-                }
-                _ => return LocalClipboardItem::Empty,
-            }
-        }
-
-        if saw_occupied {
-            if attempt < 2 {
-                std::thread::sleep(Duration::from_millis(12));
-                continue;
-            }
-            return LocalClipboardItem::Occupied;
-        }
-    }
-    LocalClipboardItem::Empty
-}
-
-fn write_text_with_retry(cb: &mut arboard::Clipboard, text: &str) -> bool {
-    with_clipboard_pool(|| {
-        for attempt in 0..3 {
-            match cb.set_text(text.to_string()) {
-                Ok(()) => return true,
-                Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => {
-                    tracing::warn!("写入本机文本剪贴板失败: {e}");
-                    return false;
+            // 2. 次高优先级探测位图图像（PNG / TIFF）
+            if !saw_occupied {
+                match self.cb.get_image() {
+                    Ok(img)
+                        if img.width > 0
+                            && img.height > 0
+                            && (img.bytes.len() as u64) <= MAX_CLIPBOARD_IMAGE_RAW_BYTES
+                            && img.bytes.len()
+                                == img.width.saturating_mul(img.height).saturating_mul(4) =>
+                    {
+                        return LocalClipboardItem::Image {
+                            width: img.width as u32,
+                            height: img.height as u32,
+                            rgba: img.bytes.into_owned(),
+                        };
+                    }
+                    Err(arboard::Error::ClipboardOccupied) => {
+                        saw_occupied = true;
+                    }
+                    Err(arboard::Error::ContentNotAvailable) => {}
+                    Err(e) => {
+                        tracing::warn!("读取本机图片剪贴板失败: {e}");
+                    }
                 }
             }
-        }
-        false
-    })
-}
 
-fn write_image_with_retry(
-    cb: &mut arboard::Clipboard,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> bool {
-    with_clipboard_pool(|| {
-        for attempt in 0..3 {
-            let img = ImageData {
-                width: width as usize,
-                height: height as usize,
-                bytes: Cow::Borrowed(rgba),
-            };
-            match cb.set_image(img) {
-                Ok(()) => return true,
-                Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => {
-                    tracing::warn!("写入本机图片剪贴板失败: {e}");
-                    return false;
+            // 3. 普通 UTF-8 文本
+            if !saw_occupied {
+                match self.cb.get_text() {
+                    Ok(text) if !text.is_empty() => return LocalClipboardItem::Text(text),
+                    Err(arboard::Error::ClipboardOccupied) => {
+                        saw_occupied = true;
+                    }
+                    _ => return LocalClipboardItem::Empty,
                 }
             }
-        }
-        false
-    })
-}
 
-fn write_files_with_retry(cb: &mut arboard::Clipboard, paths: &[PathBuf]) -> bool {
-    with_clipboard_pool(|| {
-        for attempt in 0..3 {
-            // arboard 3.7 在 Windows 写入 CF_HDROP 时未先调用 EmptyClipboard，
-            // 若旧剪贴板仍残留文本或图片，粘贴到微信等应用可能误读旧格式，需先清空。
-            #[cfg(windows)]
-            match cb.clear() {
-                Ok(()) => {}
-                Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                    std::thread::sleep(Duration::from_millis(15));
+            if saw_occupied {
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(12));
                     continue;
                 }
-                Err(e) => {
-                    tracing::warn!("清空本机剪贴板以便写入文件失败: {e}");
-                    return false;
-                }
-            }
-            match cb.set().file_list(paths) {
-                Ok(()) => return true,
-                Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(e) => {
-                    tracing::warn!("写入本机文件剪贴板失败: {e}");
-                    return false;
-                }
+                return LocalClipboardItem::Occupied;
             }
         }
-        false
-    })
+        LocalClipboardItem::Empty
+    }
+
+    fn write_text_with_retry(&mut self, text: &str) -> bool {
+        with_clipboard_pool(|| {
+            for attempt in 0..3 {
+                match self.cb.set_text(text.to_string()) {
+                    Ok(()) => return true,
+                    Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => {
+                        tracing::warn!("写入本机文本剪贴板失败: {e}");
+                        return false;
+                    }
+                }
+            }
+            false
+        })
+    }
+
+    fn write_image_with_retry(&mut self, width: u32, height: u32, rgba: &[u8]) -> bool {
+        with_clipboard_pool(|| {
+            for attempt in 0..3 {
+                let img = ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: Cow::Borrowed(rgba),
+                };
+                match self.cb.set_image(img) {
+                    Ok(()) => return true,
+                    Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => {
+                        tracing::warn!("写入本机图片剪贴板失败: {e}");
+                        return false;
+                    }
+                }
+            }
+            false
+        })
+    }
+
+    fn readback_image_sha256(&mut self) -> Option<[u8; 32]> {
+        with_clipboard_pool(|| {
+            self.cb.get_image().ok().map(|readback| {
+                canonical_rgba_sha256(
+                    readback.width as u32,
+                    readback.height as u32,
+                    &readback.bytes,
+                )
+            })
+        })
+    }
+
+    fn write_files_with_retry(&mut self, paths: &[PathBuf]) -> bool {
+        with_clipboard_pool(|| {
+            for attempt in 0..3 {
+                match self.cb.set().file_list(paths) {
+                    Ok(()) => return true,
+                    Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => {
+                        tracing::warn!("写入本机文件剪贴板失败: {e}");
+                        return false;
+                    }
+                }
+            }
+            false
+        })
+    }
 }
 
 fn is_staged_by_lucidesk(paths: &[PathBuf], staging_root: &Path) -> bool {
@@ -1917,10 +3180,10 @@ fn run_clipboard_loop(
     push_initial: bool,
     role: &'static str,
 ) {
-    let mut cb = match arboard::Clipboard::new() {
+    let mut cb = match LocalClipboardBackend::new(role) {
         Ok(c) => c,
         Err(e) => {
-            tracing::debug!("剪贴板同步未启用 ({role}): 无法初始化系统剪贴板: {e}");
+            tracing::warn!("剪贴板同步未启用 ({role}): 无法初始化系统剪贴板: {e:#}");
             return;
         }
     };
@@ -1930,6 +3193,7 @@ fn run_clipboard_loop(
     let mut pending_local_retry = false;
     let mut pending_os_change = false;
     let mut occupied_retry_budget: u8 = 0;
+    let mut bulk_closed_warned = false;
     #[cfg(windows)]
     let mut last_seq = clipboard_seq_num();
     #[cfg(windows)]
@@ -1941,8 +3205,9 @@ fn run_clipboard_loop(
 
     // 初始化当前系统剪贴板基线：
     // - 文本与常规截图在 push_initial=true 时自动同步；
-    // - 连接前已存在于本机剪贴板的旧文件仅记录指纹基线，绝不在刚建连时静默上传历史大文件！
-    match read_local_clipboard_with_retry(&mut cb) {
+    // - 连接前已存在于本机剪贴板的旧文件/未推送图片仅记录基线，绝不在刚建连时静默上传历史大文件，
+    //   但用户连上后再次 Ctrl+C 时可借 os_changed 立即放行！
+    match cb.read_with_retry() {
         LocalClipboardItem::Text(initial) => {
             if push_initial && outbound_enabled.load(Ordering::Relaxed) {
                 if text_tracker.should_accept_local_with_change(&initial, false) {
@@ -1967,20 +3232,36 @@ fn run_clipboard_loop(
                 && rgba.len() <= INITIAL_PUSH_MAX_IMAGE_BYTES
             {
                 let ep = outbound_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                if bulk_tx
-                    .try_send(OutboundBulkJob::Image {
-                        epoch: ep,
-                        width,
-                        height,
-                        rgba,
-                        sha256: sha,
-                    })
-                    .is_ok()
-                {
-                    bulk_tracker.record_image(sha);
+                let now = Instant::now();
+                let raw_kib = rgba.len() / 1024;
+                match bulk_tx.try_send(OutboundBulkJob::Image {
+                    epoch: ep,
+                    width,
+                    height,
+                    rgba,
+                    sha256: sha,
+                }) {
+                    Ok(()) => {
+                        tracing::info!(
+                            "建连同步本机剪贴板图片 ({role})，已提交流式发送: {width}×{height} ({raw_kib} KiB RGBA)"
+                        );
+                        bulk_tracker.commit_local_image(sha, now);
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        pending_local_retry = true;
+                    }
+                    Err(TrySendError::Closed(_)) => {
+                        if !bulk_closed_warned {
+                            bulk_closed_warned = true;
+                            tracing::warn!(
+                                "剪贴板 Stream 3 发送通道已关闭 ({role})，初始剪贴板图片无法推送"
+                            );
+                        }
+                        bulk_tracker.seed_baseline_image(sha);
+                    }
                 }
             } else {
-                bulk_tracker.record_image(sha);
+                bulk_tracker.seed_baseline_image(sha);
             }
         }
         LocalClipboardItem::Files(files) => {
@@ -2041,10 +3322,11 @@ fn run_clipboard_loop(
             match remote_sig {
                 ClipSignal::RemoteText(remote_text) => {
                     if text_tracker.should_accept_remote(&remote_text)
-                        && write_text_with_retry(&mut cb, &remote_text)
+                        && cb.write_text_with_retry(&remote_text)
                     {
                         text_tracker.commit(&remote_text);
                         bulk_tracker.clear_local_files();
+                        bulk_tracker.clear_image();
                         pending_local_retry = false;
                         pending_os_change = false;
                         occupied_retry_budget = 0;
@@ -2064,21 +3346,17 @@ fn run_clipboard_loop(
                     rgba,
                     sha256,
                 } => {
-                    if !bulk_tracker.is_known_image(&sha256)
-                        && write_image_with_retry(&mut cb, width, height, &rgba)
+                    if bulk_tracker.should_accept_remote_image(&sha256)
+                        && cb.write_image_with_retry(width, height, &rgba)
                     {
-                        bulk_tracker.record_image(sha256);
+                        tracing::info!(
+                            "已将对端图片剪贴板写入本机 ({role}): {width}×{height}"
+                        );
+                        // 回读一次系统转换后的图像哈希（兼容 macOS TIFF / Windows DIB 微调），彻底杜绝回环重发
+                        let rb_sha = cb.readback_image_sha256();
+                        bulk_tracker.commit_remote_image(sha256, rb_sha, Instant::now());
                         text_tracker.clear();
                         bulk_tracker.clear_local_files();
-                        // 回读一次系统转换后的图像哈希（兼容 macOS TIFF 色彩空间微调），彻底杜绝回环重发
-                        if let Ok(readback) = cb.get_image() {
-                            let rb_sha = canonical_rgba_sha256(
-                                readback.width as u32,
-                                readback.height as u32,
-                                &readback.bytes,
-                            );
-                            bulk_tracker.record_image(rb_sha);
-                        }
                         pending_local_retry = false;
                         pending_os_change = false;
                         occupied_retry_budget = 0;
@@ -2093,13 +3371,14 @@ fn run_clipboard_loop(
                     }
                 }
                 ClipSignal::RemoteFiles { top_paths } => {
-                    if write_files_with_retry(&mut cb, &top_paths) {
+                    if cb.write_files_with_retry(&top_paths) {
                         tracing::info!(
                             "已将对端文件剪贴板写入本机 ({role}): {} 项",
                             top_paths.len()
                         );
                         text_tracker.clear();
                         bulk_tracker.clear_local_files();
+                        bulk_tracker.clear_image();
                         pending_local_retry = false;
                         pending_os_change = false;
                         occupied_retry_budget = 0;
@@ -2119,21 +3398,36 @@ fn run_clipboard_loop(
 
         // 2. 从只读切回控制时吸收本机当前剪贴板基线
         if refresh_baseline {
-            match read_local_clipboard_with_retry(&mut cb) {
-                LocalClipboardItem::Text(t) => text_tracker.seed_baseline(&t),
+            match cb.read_with_retry() {
+                LocalClipboardItem::Text(t) => {
+                    text_tracker.seed_baseline(&t);
+                    bulk_tracker.clear_local_files();
+                    bulk_tracker.clear_image();
+                }
                 LocalClipboardItem::Image {
                     width,
                     height,
                     rgba,
-                } => bulk_tracker.record_image(canonical_rgba_sha256(width, height, &rgba)),
+                } => {
+                    bulk_tracker.seed_baseline_image(canonical_rgba_sha256(width, height, &rgba));
+                    text_tracker.clear();
+                    bulk_tracker.clear_local_files();
+                }
                 LocalClipboardItem::Files(files) => {
                     if !is_staged_by_lucidesk(&files, &staging_root) {
                         if let Some(fp) = local_file_list_fingerprint(&files) {
                             bulk_tracker.seed_baseline_files(fp);
+                            text_tracker.clear();
+                            bulk_tracker.clear_image();
                         }
                     }
                 }
-                LocalClipboardItem::Empty | LocalClipboardItem::Occupied => {}
+                LocalClipboardItem::Empty => {
+                    text_tracker.clear();
+                    bulk_tracker.clear_local_files();
+                    bulk_tracker.clear_image();
+                }
+                LocalClipboardItem::Occupied => {}
             }
             pending_local_retry = false;
             pending_os_change = false;
@@ -2206,7 +3500,7 @@ fn run_clipboard_loop(
                 let allow_out = outbound_enabled.load(Ordering::Relaxed);
                 let os_changed = pending_os_change;
                 let now = Instant::now();
-                match read_local_clipboard_with_retry(&mut cb) {
+                match cb.read_with_retry() {
                     LocalClipboardItem::Occupied => {
                         if occupied_retry_budget > 0 {
                             occupied_retry_budget -= 1;
@@ -2224,6 +3518,8 @@ fn run_clipboard_loop(
                         } else if let Some(fp) = local_file_list_fingerprint(&files) {
                             if !allow_out {
                                 bulk_tracker.seed_baseline_files(fp);
+                                bulk_tracker.clear_image();
+                                text_tracker.clear();
                                 pending_local_retry = false;
                                 pending_os_change = false;
                             } else if bulk_tracker.should_send_local_files(&fp, os_changed, now) {
@@ -2238,6 +3534,7 @@ fn run_clipboard_loop(
                                             "检测到本机复制文件 ({role})，已提交流式发送: {count} 项"
                                         );
                                         bulk_tracker.commit_local_files(fp, now);
+                                        bulk_tracker.clear_image();
                                         text_tracker.clear();
                                         pending_local_retry = false;
                                         pending_os_change = false;
@@ -2246,7 +3543,12 @@ fn run_clipboard_loop(
                                         pending_local_retry = true;
                                     }
                                     Err(TrySendError::Closed(_)) => {
-                                        // Stream 3 未激活（如轻量 CLI 连接）：静默记录指纹防空转重试
+                                        if !bulk_closed_warned {
+                                            bulk_closed_warned = true;
+                                            tracing::warn!(
+                                                "剪贴板 Stream 3 发送通道已关闭 ({role})，无法推送本机复制的 {count} 个文件（请检查 Stream 3 退出日志）"
+                                            );
+                                        }
                                         bulk_tracker.seed_baseline_files(fp);
                                         pending_local_retry = false;
                                         pending_os_change = false;
@@ -2269,11 +3571,14 @@ fn run_clipboard_loop(
                         occupied_retry_budget = 0;
                         let sha = canonical_rgba_sha256(width, height, &rgba);
                         if !allow_out {
-                            bulk_tracker.record_image(sha);
+                            bulk_tracker.seed_baseline_image(sha);
+                            bulk_tracker.clear_local_files();
+                            text_tracker.clear();
                             pending_local_retry = false;
                             pending_os_change = false;
-                        } else if !bulk_tracker.is_known_image(&sha) {
+                        } else if bulk_tracker.should_send_local_image(&sha, os_changed, now) {
                             let ep = outbound_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                            let raw_kib = rgba.len() / 1024;
                             match bulk_tx.try_send(OutboundBulkJob::Image {
                                 epoch: ep,
                                 width,
@@ -2282,7 +3587,10 @@ fn run_clipboard_loop(
                                 sha256: sha,
                             }) {
                                 Ok(()) => {
-                                    bulk_tracker.record_image(sha);
+                                    tracing::info!(
+                                        "检测到本机复制图片 ({role})，已提交流式发送: {width}×{height} ({raw_kib} KiB RGBA)"
+                                    );
+                                    bulk_tracker.commit_local_image(sha, now);
                                     text_tracker.clear();
                                     bulk_tracker.clear_local_files();
                                     pending_local_retry = false;
@@ -2292,7 +3600,13 @@ fn run_clipboard_loop(
                                     pending_local_retry = true;
                                 }
                                 Err(TrySendError::Closed(_)) => {
-                                    bulk_tracker.record_image(sha);
+                                    if !bulk_closed_warned {
+                                        bulk_closed_warned = true;
+                                        tracing::warn!(
+                                            "剪贴板 Stream 3 发送通道已关闭 ({role})，无法推送本机复制的图片 {width}×{height}（请检查 Stream 3 退出日志）"
+                                        );
+                                    }
+                                    bulk_tracker.seed_baseline_image(sha);
                                     pending_local_retry = false;
                                     pending_os_change = false;
                                 }
@@ -2306,6 +3620,8 @@ fn run_clipboard_loop(
                         occupied_retry_budget = 0;
                         if !allow_out {
                             text_tracker.seed_baseline(&local_text);
+                            bulk_tracker.clear_local_files();
+                            bulk_tracker.clear_image();
                             pending_local_retry = false;
                             pending_os_change = false;
                         } else if text_tracker
@@ -2317,6 +3633,7 @@ fn run_clipboard_loop(
                                 Ok(()) => {
                                     text_tracker.commit(&local_text);
                                     bulk_tracker.clear_local_files();
+                                    bulk_tracker.clear_image();
                                     pending_local_retry = false;
                                     pending_os_change = false;
                                 }
@@ -2332,6 +3649,9 @@ fn run_clipboard_loop(
                     }
                     LocalClipboardItem::Empty => {
                         occupied_retry_budget = 0;
+                        text_tracker.clear();
+                        bulk_tracker.clear_local_files();
+                        bulk_tracker.clear_image();
                         pending_local_retry = false;
                         pending_os_change = false;
                     }
@@ -2344,6 +3664,7 @@ fn run_clipboard_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use my_remote_proto::read_framed_msg_limited;
 
     #[test]
     fn tracker_prevents_echo_loop_and_enforces_limit() {
@@ -2419,6 +3740,200 @@ mod tests {
             true,
             t0 + LOCAL_FILE_RESYNC_DEBOUNCE + Duration::from_millis(10)
         ));
+    }
+
+    #[test]
+    fn bulk_tracker_image_baseline_recopy_and_echo_prevention() {
+        let mut tracker = BulkSyncTracker::default();
+        let sha_a = [0xAAu8; 32];
+        let sha_a_readback = [0xABu8; 32];
+        let sha_b = [0xBBu8; 32];
+        let t0 = Instant::now();
+
+        // 1. 连接前剪贴板已有图片仅作为静默基线：不主动推送，但用户显式再复制 (os_changed=true) 立即放行
+        tracker.seed_baseline_image(sha_a);
+        assert!(!tracker.should_send_local_image(&sha_a, false, t0));
+        assert!(tracker.should_send_local_image(&sha_a, true, t0));
+        // 若对端推送同一图片，基线不拦截接收
+        assert!(tracker.should_accept_remote_image(&sha_a));
+
+        // 2. 本机推送后：未变化不重发；防抖窗口内即使 os_changed 也不重发；超过防抖窗口显式重复制放行
+        tracker.commit_local_image(sha_a, t0);
+        assert!(!tracker.should_send_local_image(&sha_a, false, t0 + Duration::from_secs(10)));
+        assert!(!tracker.should_send_local_image(&sha_a, true, t0 + Duration::from_millis(500)));
+        assert!(tracker.should_send_local_image(
+            &sha_a,
+            true,
+            t0 + LOCAL_IMAGE_RESYNC_DEBOUNCE + Duration::from_millis(10)
+        ));
+        // 换新图片立即发送
+        assert!(tracker.should_send_local_image(&sha_b, false, t0 + Duration::from_millis(100)));
+
+        // 3. 接收远端图片并记录系统回读哈希：原哈希与回读哈希均严防回环，绝不反向推回对端
+        tracker.commit_remote_image(sha_a, Some(sha_a_readback), t0);
+        assert!(!tracker.should_accept_remote_image(&sha_a));
+        assert!(!tracker.should_send_local_image(&sha_a, false, t0 + Duration::from_secs(10)));
+        assert!(!tracker.should_send_local_image(
+            &sha_a_readback,
+            false,
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!tracker.should_send_local_image(
+            &sha_a_readback,
+            true,
+            t0 + Duration::from_millis(200)
+        ));
+
+        // 4. 切换为文本/文件/空剪贴板后清空图片基线：再复制同一张图 A，收发两端均可正常同步
+        tracker.clear_image();
+        assert!(tracker.should_send_local_image(&sha_a, false, t0));
+        assert!(tracker.should_accept_remote_image(&sha_a));
+    }
+
+    #[test]
+    fn windows_dib_decoder_handles_32bpp_dibv5_bi_rgb_bitfields_24bpp_and_orientations() {
+        // 1. 复现 arboard 3.7.0 + image 0.25.10 线上硬 Bug：
+        //    124 字节 BITMAPV5HEADER + 32bpp + BI_RGB (0) + bV5AlphaMask = 0xFF000000（微信/Chrome/Edge/PixPin/Snipaste 格式）
+        //    像素紧跟 124 字节头，无额外 12 字节掩码偏移；测试 bottom-up (biHeight > 0) 且保留真实半透明 Alpha
+        let mut dibv5_bi_rgb = vec![0u8; 124 + 2 * 2 * 4];
+        dibv5_bi_rgb[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dibv5_bi_rgb[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dibv5_bi_rgb[8..12].copy_from_slice(&2i32.to_le_bytes()); // bottom-up
+        dibv5_bi_rgb[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dibv5_bi_rgb[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dibv5_bi_rgb[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dibv5_bi_rgb[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
+        // bottom row (y=1): (0,1)=BGRA(30,20,10,128), (1,1)=BGRA(60,50,40,255)
+        // top row    (y=0): (0,0)=BGRA(90,80,70,255), (1,0)=BGRA(120,110,100,0)
+        dibv5_bi_rgb[124..140].copy_from_slice(&[
+            30, 20, 10, 128, 60, 50, 40, 255, 90, 80, 70, 255, 120, 110, 100, 0,
+        ]);
+        let (w, h, rgba) = decode_windows_dib_to_rgba(&dibv5_bi_rgb).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba,
+            vec![
+                70, 80, 90, 255, 100, 110, 120, 0, // top row (y=0)
+                10, 20, 30, 128, 40, 50, 60, 255, // bottom row (y=1)
+            ]
+        );
+
+        // 2. 同为 32bpp BITMAPV5HEADER + BI_RGB + bV5AlphaMask=0xFF000000，但全图 Alpha 均为 0 (GDI BGRX 截屏)
+        //    且 top-down (biHeight = -2)：应自动修复全图不透明 Alpha=255
+        let mut dibv5_bgrx_topdown = dibv5_bi_rgb.clone();
+        dibv5_bgrx_topdown[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+        dibv5_bgrx_topdown[124..140].copy_from_slice(&[
+            3, 2, 1, 0, 6, 5, 4, 0, 9, 8, 7, 0, 12, 11, 10, 0,
+        ]);
+        let (w, h, rgba) = decode_windows_dib_to_rgba(&dibv5_bgrx_topdown).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba,
+            vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
+
+        // 3. build_windows_dibv5_bytes (BITMAPV5HEADER + BI_BITFIELDS 32bpp) 编解码无损往返
+        let orig = vec![
+            255, 0, 128, 255, 10, 20, 30, 64, 40, 50, 60, 200, 70, 80, 90, 0,
+        ];
+        let built = build_windows_dibv5_bytes(2, 2, &orig).unwrap();
+        assert_eq!(built.len(), 124 + 16);
+        let (bw, bh, decoded) = decode_windows_dib_to_rgba(&built).unwrap();
+        assert_eq!((bw, bh), (2, 2));
+        assert_eq!(decoded, orig);
+
+        // 4. 经典 40 字节 BITMAPINFOHEADER + 32bpp BI_BITFIELDS（头后附带 12 字节 RGB 掩码，像素位于偏移 52）
+        let mut dib40_bf = vec![0u8; 40 + 12 + 2 * 4];
+        dib40_bf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib40_bf[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dib40_bf[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down 2x1
+        dib40_bf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib40_bf[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib40_bf[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        // 非标准掩码顺序：R=0x000000FF, G=0x0000FF00, B=0x00FF0000
+        dib40_bf[40..44].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib40_bf[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib40_bf[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib40_bf[52..60].copy_from_slice(&[11, 22, 33, 0, 44, 55, 66, 0]);
+        let (w40, h40, rgba40) = decode_windows_dib_to_rgba(&dib40_bf).unwrap();
+        assert_eq!((w40, h40), (2, 1));
+        assert_eq!(rgba40, vec![11, 22, 33, 255, 44, 55, 66, 255]);
+
+        // 5. 24bpp BI_RGB + 4 字节行对齐填充（3×2 图像每行 9 字节补齐到 12 字节，bottom-up）
+        let mut dib24 = vec![0u8; 40 + 12 * 2];
+        dib24[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib24[4..8].copy_from_slice(&3i32.to_le_bytes());
+        dib24[8..12].copy_from_slice(&2i32.to_le_bytes()); // bottom-up
+        dib24[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib24[14..16].copy_from_slice(&24u16.to_le_bytes());
+        dib24[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        // bottom row (y=1): 3 BGR pixels + 3 padding bytes
+        dib24[40..52].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 0xAA, 0xBB, 0xCC]);
+        // top row (y=0): 3 BGR pixels + 3 padding bytes
+        dib24[52..64].copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 0xDD, 0xEE, 0xFF]);
+        let (w24, h24, rgba24) = decode_windows_dib_to_rgba(&dib24).unwrap();
+        assert_eq!((w24, h24), (3, 2));
+        assert_eq!(
+            rgba24,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255, 90, 80, 70, 255, // y=0
+                3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, // y=1
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream3_receiver_reports_error_on_truncated_or_corrupt_stream_and_ok_on_clean_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let test_base = std::env::temp_dir().join(format!(
+            "lucidesk_clip_err_{:08x}",
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&test_base).unwrap();
+
+        let make_handle = || {
+            Arc::new(ClipboardSyncHandle {
+                role: "err-test",
+                staging_root: test_base.clone(),
+                outbound_enabled: Arc::new(AtomicBool::new(true)),
+                outbound_epoch: Arc::new(AtomicU64::new(0)),
+                signal_tx: Mutex::new(None),
+                bulk_rx: Mutex::new(None),
+                progress_cb: None,
+                join: Mutex::new(None),
+            })
+        };
+
+        // 1. 干净 EOF（发完合法激活帧后正常关闭流）必须返回 Ok(())
+        {
+            let (mut tx, rx) = tokio::io::duplex(1024);
+            activate_bulk_stream(&mut tx).await.unwrap();
+            drop(tx);
+            let res = run_bulk_receiver(make_handle(), rx).await;
+            assert!(res.is_ok(), "clean EOF must return Ok(()), got {res:?}");
+        }
+
+        // 2. 帧长度头截断（仅写入 2/4 字节后断开）必须返回 Err，绝不静默返回 Ok(())
+        {
+            let (mut tx, rx) = tokio::io::duplex(1024);
+            tx.write_all(&[0x00, 0x00]).await.unwrap();
+            drop(tx);
+            let res = run_bulk_receiver(make_handle(), rx).await;
+            assert!(res.is_err(), "truncated header must return Err");
+        }
+
+        // 3. 帧体损坏/非法反序列化负载必须返回 Err
+        {
+            let (mut tx, rx) = tokio::io::duplex(1024);
+            tx.write_all(&4u32.to_be_bytes()).await.unwrap();
+            tx.write_all(&[0xFF, 0xFF, 0xFF, 0xFF]).await.unwrap();
+            drop(tx);
+            let res = run_bulk_receiver(make_handle(), rx).await;
+            assert!(res.is_err(), "corrupt payload must return Err");
+        }
+
+        let _ = fs::remove_dir_all(&test_base);
     }
 
     #[tokio::test]
@@ -2757,5 +4272,122 @@ mod tests {
         mgr.cleanup_all();
 
         let _ = fs::remove_dir_all(&test_base);
+    }
+
+    /// 真机端到端剪贴板验证（会临时读写本机 Windows 系统剪贴板，默认 `#[ignore]` 避免并行单测互相干扰）
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_live_clipboard_dibv5_and_hdrop_roundtrip() {
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+        };
+        use windows::Win32::System::Ole::CF_DIBV5;
+
+        let mut throttle = win_clip::WinClipErrorThrottle::new();
+
+        // 备份当前文本剪贴板（如有）以便测试结束恢复
+        let prev_text = match win_clip::read_local_clipboard_windows("live-test", &mut throttle) {
+            LocalClipboardItem::Text(t) => Some(t),
+            _ => None,
+        };
+
+        // 1. 构造真实触发 arboard 3.7.0 + image 0.25.10 ConversionFailure 的 32bpp BITMAPV5HEADER
+        //    (BI_RGB + bV5AlphaMask = 0xFF000000) 并直接写入真实 Windows 剪贴板
+        let mut dibv5_bug_payload = vec![0u8; 124 + 2 * 2 * 4];
+        dibv5_bug_payload[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dibv5_bug_payload[4..8].copy_from_slice(&2i32.to_le_bytes());
+        dibv5_bug_payload[8..12].copy_from_slice(&2i32.to_le_bytes()); // bottom-up
+        dibv5_bug_payload[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dibv5_bug_payload[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dibv5_bug_payload[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dibv5_bug_payload[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
+        // bottom (y=1): BGRA(30,20,10,128), (60,50,40,255); top (y=0): BGRA(90,80,70,255), (120,110,100,200)
+        dibv5_bug_payload[124..140].copy_from_slice(&[
+            30, 20, 10, 128, 60, 50, 40, 255, 90, 80, 70, 255, 120, 110, 100, 200,
+        ]);
+        unsafe {
+            OpenClipboard(None).expect("OpenClipboard failed");
+            EmptyClipboard().expect("EmptyClipboard failed");
+            let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, dibv5_bug_payload.len())
+                .expect("GlobalAlloc failed");
+            let ptr = GlobalLock(hmem);
+            assert!(!ptr.is_null());
+            std::ptr::copy_nonoverlapping(
+                dibv5_bug_payload.as_ptr(),
+                ptr.cast::<u8>(),
+                dibv5_bug_payload.len(),
+            );
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+                let _ = CloseClipboard();
+                panic!("SetClipboardData(CF_DIBV5) failed");
+            }
+            let _ = CloseClipboard();
+        }
+
+        // 验证 arboard 3.7.0 在此真实格式下确实报错（对照验证）
+        let arboard_res = arboard::Clipboard::new().and_then(|mut c| c.get_image());
+        println!("[Live Verify] arboard 3.7.0 on 32bpp DIBV5 BI_RGB+AlphaMask: {arboard_res:?}");
+
+        // 验证我们的原生 Windows 读取器像素级精确读出！
+        match win_clip::read_local_clipboard_windows("live-test", &mut throttle) {
+            LocalClipboardItem::Image {
+                width,
+                height,
+                rgba,
+            } => {
+                assert_eq!((width, height), (2, 2));
+                assert_eq!(
+                    rgba,
+                    vec![
+                        70, 80, 90, 255, 100, 110, 120, 200, // top
+                        10, 20, 30, 128, 40, 50, 60, 255, // bottom
+                    ]
+                );
+                println!("[Live Verify] native CF_DIBV5 readback OK: 2x2 exact RGBA match");
+            }
+            _ => panic!("expected Image from native Windows CF_DIBV5 reader"),
+        }
+
+        // 2. 验证 write_windows_image_with_retry (CF_DIBV5 + PNG) + readback_windows_image_sha256
+        let sample_rgba = vec![
+            12, 34, 56, 255, 78, 90, 123, 180, 200, 150, 100, 255, 5, 10, 15, 0,
+        ];
+        assert!(win_clip::write_windows_image_with_retry(2, 2, &sample_rgba));
+        let expected_sha = canonical_rgba_sha256(2, 2, &sample_rgba);
+        assert_eq!(win_clip::readback_windows_image_sha256(), Some(expected_sha));
+        println!("[Live Verify] native PNG+CF_DIBV5 write & SHA-256 readback OK");
+
+        // 3. 验证本地真实文件写入 CF_HDROP + Preferred DropEffect -> 原生读回 -> build_outbound_file_plan
+        let test_dir = std::env::temp_dir().join(format!(
+            "lucidesk_live_clip_{:08x}",
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&test_dir).unwrap();
+        let test_file = test_dir.join("真机测试文件.txt");
+        fs::write(&test_file, b"lucidesk live hdrop clipboard verification").unwrap();
+        assert!(win_clip::write_windows_files_with_retry(&[test_file.clone()]));
+        match win_clip::read_local_clipboard_windows("live-test", &mut throttle) {
+            LocalClipboardItem::Files(files) => {
+                assert_eq!(files, vec![test_file.clone()]);
+                let plan = build_outbound_file_plan(&files).expect("outbound file plan failed");
+                assert_eq!(plan.entries.len(), 1);
+                assert_eq!(plan.total_bytes, 42);
+                println!("[Live Verify] native CF_HDROP + Preferred DropEffect roundtrip OK: {:?}", files);
+            }
+            _ => panic!("expected Files from native Windows CF_HDROP reader"),
+        }
+        let _ = fs::remove_dir_all(&test_dir);
+
+        // 恢复原文本剪贴板
+        if let Some(t) = prev_text {
+            let _ = win_clip::write_windows_text_with_retry(&t);
+        }
     }
 }

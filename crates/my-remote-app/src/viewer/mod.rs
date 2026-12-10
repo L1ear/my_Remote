@@ -177,7 +177,7 @@ pub async fn connect(
             {
                 let _ = clip_tx.set_priority(-10);
                 if let Err(e) = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await {
-                    tracing::debug!("剪贴板流式通道结束 (cli-viewer): {e:#}");
+                    tracing::warn!("剪贴板流式通道异常结束 (cli-viewer): {e:#}");
                 }
             }
         }

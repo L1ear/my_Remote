@@ -374,7 +374,8 @@ struct DxgiCore {
     height: u32,
     rotation: DXGI_MODE_ROTATION,
     cursor_detector: BakedCursorDetector,
-    created_at: Instant,
+    /// 首次真正进入 `AcquireNextFrame` 轮询的时间点（避免把外层重建硬件编码器的耗时误计入首帧等待超时）
+    first_poll_started_at: Option<Instant>,
     first: bool,
 }
 
@@ -697,16 +698,45 @@ pub(crate) fn rank_primary_output_candidate(
     0
 }
 
-/// 纯逻辑判定：刚建立的 DXGI 主屏采集会话在长期未产出有效首帧（`first == true`）时是否应判定为过渡僵死，
-/// 立即切回 GDI 兜底出图并在短退避后重建 DXGI（根治锁屏解锁 `Winlogon -> Default` 后 DXGI 首帧 `WAIT_TIMEOUT`/`SkipBlank` 永久卡死）。
+/// 刚退出安全桌面（或切换显示模式）后，允许对首帧僵死 DXGI 执行“GDI 补图 + 重建 DXGI”的最大重试次数。
+/// 超过该上限后停止主动销毁 DXGI，确保纯静态桌面绝不出现无限 DXGI<->GDI 震荡与日志刷屏。
+pub(crate) const POST_UNLOCK_DXGI_MAX_RECOVERIES: u8 = 3;
+
+/// 解锁/切屏过渡态 DXGI 首帧超时恢复的阶梯退避间隔（ms）：600 -> 1200 -> 2000。
+pub(crate) fn post_unlock_dxgi_retry_backoff_ms(attempt_num: u8) -> u64 {
+    match attempt_num {
+        0 | 1 => 600,
+        2 => 1_200,
+        _ => 2_000,
+    }
+}
+
+/// 纯逻辑判定：安全桌面（锁屏/UAC）期间是否应主动提前挂载 Parsec 无头虚拟屏，
+/// 避免物理显示器处于熄屏/模拟屏状态导致解锁回到 Default 瞬间物理屏尚未激活而僵死。
+pub(crate) fn should_mount_vdd_on_secure_desktop(
+    has_real_primary_output: bool,
+    console_display_off: bool,
+) -> bool {
+    !has_real_primary_output || console_display_off
+}
+
+/// 纯逻辑判定：刚建立的 DXGI 主屏采集会话在长期未产出有效首帧（`dxgi_first == true`）时是否应判定为过渡僵死，
+/// 立即切回 GDI 兜底出图并在退避后重建 DXGI（根治锁屏解锁 `Winlogon -> Default` 后 DXGI 首帧 `WAIT_TIMEOUT`/`SkipBlank` 永久卡死）。
 ///
-/// 关键保护：若已持有有效桌面画面缓存（`has_valid_cache == true`，例如解锁 300ms GDI 宽限或上一次 GDI 补图已出图）
-/// 且未持续吐出全零黑帧，静态桌面下 DXGI 等待新帧属于正常行为，绝不可每 900ms 销毁并重建 DXGI 造成无限震荡。
+/// 关键区分：
+/// - 若尚无有效画面缓存（`!has_valid_cache`），轮询超时 `>= 900ms` 立即切回 GDI 补图；
+/// - 若处于解锁/显示模式切换过渡态（`awaiting_post_unlock_dxgi_frame == true`），即便 300ms GDI 宽限期已把
+///   `has_valid_cache` 置为 `true`，在未超过 `POST_UNLOCK_DXGI_MAX_RECOVERIES` 次重试前，轮询超时 `>= 900ms`
+///   仍必须触发 GDI 补图并重建 DXGI；
+/// - 若处于普通静态桌面（`has_valid_cache == true` 且非过渡态，或已用尽过渡重试预算）且未持续吐出全黑帧，
+///   静态桌面下 DXGI `WAIT_TIMEOUT` 属于正常行为，绝不销毁并重建 DXGI 造成无限震荡。
 pub(crate) fn should_recover_stalled_dxgi_first_frame(
     is_primary: bool,
     dxgi_first: bool,
     has_valid_cache: bool,
-    dxgi_age_ms: u64,
+    awaiting_post_unlock_dxgi_frame: bool,
+    post_unlock_dxgi_recoveries: u8,
+    dxgi_first_poll_ms: u64,
     consecutive_blank_frames: u32,
 ) -> bool {
     if !is_primary || !dxgi_first {
@@ -715,7 +745,12 @@ pub(crate) fn should_recover_stalled_dxgi_first_frame(
     if consecutive_blank_frames >= 4 {
         return true;
     }
-    !has_valid_cache && dxgi_age_ms >= 900
+    if !has_valid_cache {
+        return dxgi_first_poll_ms >= 900;
+    }
+    awaiting_post_unlock_dxgi_frame
+        && post_unlock_dxgi_recoveries < POST_UNLOCK_DXGI_MAX_RECOVERIES
+        && dxgi_first_poll_ms >= 900
 }
 
 /// 纯逻辑判定：主屏当前处于非安全桌面的 GDI 兜底时，是否应向用户弹出「DXGI 硬件采集暂不可用」告警。
@@ -766,6 +801,8 @@ struct WorkerCarryover {
     on_secure_desktop: bool,
     secure_desktop_exited_at: Option<Instant>,
     default_desktop_grace_until: Option<Instant>,
+    awaiting_post_unlock_dxgi_frame: bool,
+    post_unlock_dxgi_recoveries: u8,
     desktop_switched_pending: bool,
     no_output_since: Option<Instant>,
     dxgi_failed_on_default_since: Option<Instant>,
@@ -825,6 +862,10 @@ struct DxgiCaptureState {
     confirmed_default_desktop: bool,
     secure_desktop_exited_at: Option<Instant>,
     default_desktop_grace_until: Option<Instant>,
+    /// 刚离开安全桌面（或刚经历显示模式/拓扑切换），正在等待新建 DXGI 产出第一帧真实桌面画面（仅在 DXGI `Captured` 后清除）
+    awaiting_post_unlock_dxgi_frame: bool,
+    /// 本轮解锁/切屏过渡态内已触发的“DXGI 首帧超时 -> GDI 补图重建”次数
+    post_unlock_dxgi_recoveries: u8,
     desktop_switched_pending: bool,
     session_started_at: Instant,
     last_dxgi_retry: Instant,
@@ -1176,10 +1217,16 @@ impl DxgiCore {
                 cursor_detector: BakedCursorDetector::new(
                     is_virtual_output || is_software_adapter || is_simulated_headless,
                 ),
-                created_at: Instant::now(),
+                first_poll_started_at: None,
                 first: true,
             });
         }
+    }
+
+    fn first_poll_elapsed_ms(&self) -> u64 {
+        self.first_poll_started_at
+            .map(|t| t.elapsed().as_millis() as u64)
+            .unwrap_or(0)
     }
 
     fn update_pointer_baking_state(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) {
@@ -1849,6 +1896,8 @@ impl DxgiCaptureState {
             confirmed_default_desktop: confirmed_default,
             secure_desktop_exited_at: None,
             default_desktop_grace_until: None,
+            awaiting_post_unlock_dxgi_frame: false,
+            post_unlock_dxgi_recoveries: 0,
             desktop_switched_pending: false,
             session_started_at: now,
             last_dxgi_retry: now,
@@ -1897,6 +1946,8 @@ impl DxgiCaptureState {
             confirmed_default_desktop: true,
             secure_desktop_exited_at: None,
             default_desktop_grace_until: None,
+            awaiting_post_unlock_dxgi_frame: false,
+            post_unlock_dxgi_recoveries: 0,
             desktop_switched_pending: false,
             session_started_at: now,
             last_dxgi_retry: now,
@@ -1952,6 +2003,8 @@ impl DxgiCaptureState {
             confirmed_default_desktop: false,
             secure_desktop_exited_at: carry.secure_desktop_exited_at,
             default_desktop_grace_until: carry.default_desktop_grace_until,
+            awaiting_post_unlock_dxgi_frame: carry.awaiting_post_unlock_dxgi_frame,
+            post_unlock_dxgi_recoveries: carry.post_unlock_dxgi_recoveries,
             desktop_switched_pending: carry.desktop_switched_pending,
             session_started_at: carry.session_started_at,
             last_dxgi_retry: now,
@@ -1984,6 +2037,8 @@ impl DxgiCaptureState {
             on_secure_desktop: self.on_secure_desktop,
             secure_desktop_exited_at: self.secure_desktop_exited_at,
             default_desktop_grace_until: self.default_desktop_grace_until,
+            awaiting_post_unlock_dxgi_frame: self.awaiting_post_unlock_dxgi_frame,
+            post_unlock_dxgi_recoveries: self.post_unlock_dxgi_recoveries,
             desktop_switched_pending: self.desktop_switched_pending,
             no_output_since: self.no_output_since,
             dxgi_failed_on_default_since: self.dxgi_failed_on_default_since,
@@ -2150,7 +2205,8 @@ impl DxgiCaptureState {
             .dxgi
             .as_ref()
             .filter(|c| c.first)
-            .map(|c| c.created_at.elapsed().as_millis() as u64);
+            .and_then(|c| c.first_poll_started_at)
+            .map(|t| t.elapsed().as_millis() as u64);
         let already_on_parsec_vdd = self.dxgi.as_ref().is_some_and(|c| c.is_parsec_virtual);
         DisplayOffStallInput {
             is_primary: self.output_name.is_none(),
@@ -2233,6 +2289,8 @@ impl DxgiCaptureState {
                             self.dxgi = Some(fresh);
                             self.gdi = None;
                             self.last_dxgi_error = None;
+                            self.awaiting_post_unlock_dxgi_frame = true;
+                            self.post_unlock_dxgi_recoveries = 0;
                             tracing::info!(
                                 "Parsec 自动虚拟显示器已接管主屏 ({}×{})，已恢复 60fps DXGI 采集",
                                 self.width,
@@ -2272,12 +2330,16 @@ impl DxgiCaptureState {
                     self.has_valid_cache = false;
                     self.secure_desktop_exited_at = Some(now);
                     self.default_desktop_grace_until = Some(now + Duration::from_millis(300));
+                    self.awaiting_post_unlock_dxgi_frame = true;
+                    self.post_unlock_dxgi_recoveries = 0;
                     self.no_output_since = None;
                     self.dxgi_failed_on_default_since = None;
                     self.desktop_switched_pending = true;
                 } else if !was_secure && d.is_secure {
                     self.secure_desktop_exited_at = None;
                     self.default_desktop_grace_until = None;
+                    self.awaiting_post_unlock_dxgi_frame = false;
+                    self.post_unlock_dxgi_recoveries = 0;
                     self.desktop_switched_pending = true;
                 }
                 self.on_secure_desktop = d.is_secure;
@@ -2292,6 +2354,8 @@ impl DxgiCaptureState {
             self.has_valid_cache = false;
             self.secure_desktop_exited_at = Some(now);
             self.default_desktop_grace_until = Some(now + Duration::from_millis(300));
+            self.awaiting_post_unlock_dxgi_frame = true;
+            self.post_unlock_dxgi_recoveries = 0;
             self.no_output_since = None;
             self.dxgi_failed_on_default_since = None;
             self.desktop_switched_pending = true;
@@ -2299,6 +2363,8 @@ impl DxgiCaptureState {
         } else if !was_secure && now_secure {
             self.secure_desktop_exited_at = None;
             self.default_desktop_grace_until = None;
+            self.awaiting_post_unlock_dxgi_frame = false;
+            self.post_unlock_dxgi_recoveries = 0;
             self.desktop_switched_pending = true;
         }
         self.desktop_accessible = desk.is_some();
@@ -2329,11 +2395,17 @@ impl DxgiCaptureState {
             self.last_dxgi_error = None;
             self.dxgi_failed_on_default_since = None;
             if self.output_name.is_none() && !self.has_vdd_guard() {
-                if !has_real_attached_primary_output() {
-                    let _ = self.try_mount_auto_vdd_and_recover(
-                        "锁屏安全桌面期间检测到远端显示器已关闭或为模拟屏",
-                        bgra_cache,
-                    );
+                let display_off = win_vdd::is_console_display_off();
+                if should_mount_vdd_on_secure_desktop(
+                    has_real_attached_primary_output(),
+                    display_off,
+                ) {
+                    let reason = if display_off {
+                        "锁屏安全桌面期间检测到远端显示器处于熄屏/关闭态"
+                    } else {
+                        "锁屏安全桌面期间检测到远端显示器已关闭或为模拟屏"
+                    };
+                    let _ = self.try_mount_auto_vdd_and_recover(reason, bgra_cache);
                 } else if let Some(stall) = detect_display_off_stall(self.build_stall_input()) {
                     let _ =
                         self.try_mount_auto_vdd_and_recover(stall.log_description(), bgra_cache);
@@ -2345,11 +2417,13 @@ impl DxgiCaptureState {
                     let (gw, gh) = (g.width, g.height);
                     self.gdi = Some(g);
                     self.sync_dimensions_with_cache(gw, gh, bgra_cache);
-                    tracing::info!(
-                        "检测到进入安全桌面 (锁屏/UAC)，已无断连切换至 GDI 采集 ({}×{})",
-                        self.width,
-                        self.height
-                    );
+                    if !was_secure {
+                        tracing::info!(
+                            "检测到进入安全桌面 (锁屏/UAC)，已无断连切换至 GDI 采集 ({}×{})",
+                            self.width,
+                            self.height
+                        );
+                    }
                 }
             }
             return RecoverOutcome::FallbackGdi;
@@ -2400,9 +2474,9 @@ impl DxgiCaptureState {
                 self.blank_only_since = None;
                 self.consecutive_blank_frames = 0;
                 self.monitor_off_unhandled = false;
-                if self.secure_desktop_exited_at.take().is_some() {
-                    self.desktop_switched_pending = true;
-                }
+                // 离开安全桌面时已触发过一次 desktop_switched_pending 重建编码器，
+                // 此处仅清除安全桌面退出时间戳，不再重复触发第二次编码器重建（若分辨率变化会由 resolution_changed 独立处理）。
+                self.secure_desktop_exited_at = None;
                 self.last_parsec_activate_attempt = None;
                 self.dxgi_retry_backoff_ms = 250;
                 self.last_dxgi_error = None;
@@ -2633,30 +2707,56 @@ impl DxgiCaptureState {
             }
         }
 
-        // 无论是否为 Parsec 虚拟屏，若新建 DXGI 采集器尚未产出首帧且当前无有效缓存超过 900ms，
-        // 或连续 >=4 帧全黑，立即释放僵尸 DXGI 会话并切回 GDI 秒出真实桌面，防止解锁/拓扑切换后永久停在旧画面！
+        // 无论是否为 Parsec 虚拟屏，若新建 DXGI 采集器尚未产出首帧且：
+        // 1) 当前无有效缓存，或处于刚解锁/切屏过渡态（未超重试上限）且实际开始轮询已超过 900ms；
+        // 2) 或连续 >=4 帧全黑；
+        // 立即释放僵尸 DXGI 会话并切回 GDI 秒出真实桌面，退避后重建 DXGI。
         if let Some(core) = self.dxgi.as_ref() {
+            let first_poll_ms = core.first_poll_elapsed_ms();
             if should_recover_stalled_dxgi_first_frame(
                 self.output_name.is_none(),
                 core.first,
                 self.has_valid_cache,
-                core.created_at.elapsed().as_millis() as u64,
+                self.awaiting_post_unlock_dxgi_frame,
+                self.post_unlock_dxgi_recoveries,
+                first_poll_ms,
                 self.consecutive_blank_frames,
             ) {
+                let retry_backoff_ms = if self.awaiting_post_unlock_dxgi_frame
+                    && self.has_valid_cache
+                    && self.consecutive_blank_frames < 4
+                {
+                    self.post_unlock_dxgi_recoveries =
+                        self.post_unlock_dxgi_recoveries.saturating_add(1);
+                    post_unlock_dxgi_retry_backoff_ms(self.post_unlock_dxgi_recoveries)
+                } else {
+                    (self.dxgi_retry_backoff_ms.max(600)).min(2000)
+                };
                 tracing::warn!(
-                    "DXGI 主屏采集建立后 {}ms 仍未产出有效首帧 (valid_cache={}, blanks={}, parsec={})，临时切回 GDI 立即出图并延后重建 DXGI",
-                    core.created_at.elapsed().as_millis(),
+                    "DXGI 主屏采集轮询首帧 {}ms 仍未产出有效画面 (valid_cache={}, post_unlock={}, retry={}/{}, blanks={}, parsec={})，临时切回 GDI 立即出图并延后 {}ms 重建 DXGI",
+                    first_poll_ms,
                     self.has_valid_cache,
+                    self.awaiting_post_unlock_dxgi_frame,
+                    self.post_unlock_dxgi_recoveries,
+                    POST_UNLOCK_DXGI_MAX_RECOVERIES,
                     self.consecutive_blank_frames,
-                    core.is_parsec_virtual
+                    core.is_parsec_virtual,
+                    retry_backoff_ms
                 );
                 self.dxgi = None;
                 self.gdi = None;
                 self.blank_only_since = None;
                 self.consecutive_blank_frames = 0;
-                self.dxgi_retry_backoff_ms = (self.dxgi_retry_backoff_ms.max(600)).min(2000);
+                self.dxgi_retry_backoff_ms = retry_backoff_ms;
                 self.last_dxgi_retry = Instant::now();
                 return self.acquire_via_gdi(timeout_ms, bgra_cache);
+            }
+        }
+
+        // 仅在首次真正进入 AcquireNextFrame 轮询时开始计时，排除外层 create_video_encoder 的耗时
+        if let Some(core) = self.dxgi.as_mut() {
+            if core.first {
+                core.first_poll_started_at.get_or_insert_with(Instant::now);
             }
         }
 
@@ -2681,6 +2781,8 @@ impl DxgiCaptureState {
                 self.gdi = None;
                 let entering_secure = query_input_desktop_state().unwrap_or(false);
                 if !entering_secure {
+                    self.awaiting_post_unlock_dxgi_frame = true;
+                    self.post_unlock_dxgi_recoveries = 0;
                     std::thread::sleep(Duration::from_millis(60));
                 }
                 return match self.try_recover_dxgi(bgra_cache) {
@@ -2750,6 +2852,8 @@ impl DxgiCaptureState {
         };
 
         if got_real_frame {
+            self.awaiting_post_unlock_dxgi_frame = false;
+            self.post_unlock_dxgi_recoveries = 0;
             self.blank_only_since = None;
             self.consecutive_blank_frames = 0;
             self.monitor_off_unhandled = false;
@@ -2786,6 +2890,10 @@ impl DxgiCaptureState {
         if need_recover {
             self.dxgi = None;
             self.gdi = None;
+            if !self.on_secure_desktop {
+                self.awaiting_post_unlock_dxgi_frame = true;
+                self.post_unlock_dxgi_recoveries = 0;
+            }
             std::thread::sleep(Duration::from_millis(40));
             if self.try_recover_dxgi(bgra_cache) == RecoverOutcome::NeedRespawn {
                 return AcquireStep::NeedRespawn;
@@ -3406,15 +3514,71 @@ mod tests {
 
     #[test]
     fn stalled_dxgi_first_frame_watchdog_recovers_post_unlock_zombie_duplication() {
-        assert!(!should_recover_stalled_dxgi_first_frame(true, false, false, 5_000, 10));
-        assert!(!should_recover_stalled_dxgi_first_frame(false, true, false, 5_000, 10));
-        assert!(!should_recover_stalled_dxgi_first_frame(true, true, false, 500, 2));
+        // 非主屏 / 已产出过首帧的 DXGI 绝不误触发
+        assert!(!should_recover_stalled_dxgi_first_frame(
+            true, false, false, true, 0, 5_000, 10
+        ));
+        assert!(!should_recover_stalled_dxgi_first_frame(
+            false, true, false, true, 0, 5_000, 10
+        ));
+        assert!(!should_recover_stalled_dxgi_first_frame(
+            true, true, false, false, 0, 500, 2
+        ));
         // 无有效画面缓存时 900ms 未出首帧立即切回 GDI 补图
-        assert!(should_recover_stalled_dxgi_first_frame(true, true, false, 900, 0));
-        // 已有有效画面缓存且无全黑帧时，静态桌面 WAIT_TIMEOUT 不得销毁健康 DXGI 造成震荡
-        assert!(!should_recover_stalled_dxgi_first_frame(true, true, true, 5_000, 0));
-        // 即使已有缓存，若 DXGI 持续吐出 >=4 帧全黑仍需立即恢复
-        assert!(should_recover_stalled_dxgi_first_frame(true, true, true, 120, 4));
+        assert!(should_recover_stalled_dxgi_first_frame(
+            true, true, false, false, 0, 900, 0
+        ));
+
+        // 回归用例 1：解锁 300ms GDI 宽限已将 has_valid_cache 置为 true 后，
+        // 若新建 DXGI 首帧持续 WAIT_TIMEOUT（consecutive_blank_frames == 0）超时 >= 900ms，
+        // 必须触发 GDI 补图 + 重建 DXGI，防止画面死锁在解锁瞬间！
+        assert!(!should_recover_stalled_dxgi_first_frame(
+            true, true, true, true, 0, 899, 0
+        ));
+        assert!(should_recover_stalled_dxgi_first_frame(
+            true, true, true, true, 0, 900, 0
+        ));
+        assert!(should_recover_stalled_dxgi_first_frame(
+            true,
+            true,
+            true,
+            true,
+            POST_UNLOCK_DXGI_MAX_RECOVERIES - 1,
+            950,
+            0
+        ));
+        // 超过最大过渡重试次数后停止主动重建，避免纯静态桌面无限震荡
+        assert!(!should_recover_stalled_dxgi_first_frame(
+            true,
+            true,
+            true,
+            true,
+            POST_UNLOCK_DXGI_MAX_RECOVERIES,
+            5_000,
+            0
+        ));
+        assert_eq!(post_unlock_dxgi_retry_backoff_ms(1), 600);
+        assert_eq!(post_unlock_dxgi_retry_backoff_ms(2), 1_200);
+        assert_eq!(post_unlock_dxgi_retry_backoff_ms(3), 2_000);
+
+        // 回归用例 2：普通静态桌面（非解锁过渡态且 has_valid_cache == true，无全黑帧）
+        // 绝不可触发 DXGI<->GDI 震荡
+        assert!(!should_recover_stalled_dxgi_first_frame(
+            true, true, true, false, 0, 5_000, 0
+        ));
+
+        // 即使已有缓存且非过渡态，若 DXGI 持续吐出 >=4 帧全黑仍需立即恢复
+        assert!(should_recover_stalled_dxgi_first_frame(
+            true, true, true, false, 0, 120, 4
+        ));
+    }
+
+    #[test]
+    fn secure_desktop_vdd_check_includes_console_display_off() {
+        assert!(!should_mount_vdd_on_secure_desktop(true, false));
+        assert!(should_mount_vdd_on_secure_desktop(false, false));
+        assert!(should_mount_vdd_on_secure_desktop(true, true));
+        assert!(should_mount_vdd_on_secure_desktop(false, true));
     }
 
     #[test]

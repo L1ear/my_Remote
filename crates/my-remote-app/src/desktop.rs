@@ -698,10 +698,11 @@ async fn session_with_hello(
         tokio::spawn(async move {
             match clip_stream_conn.accept_bi().await {
                 Ok((clip_tx, clip_rx)) => {
+                    tracing::info!("剪贴板 Stream 3 双向通道已建立 (host)");
                     let _ = clip_tx.set_priority(-10);
                     let clipboard = async move {
                         if let Err(e) = sync.drive_bulk_io(clip_tx, clip_rx).await {
-                            tracing::debug!("剪贴板流式通道结束 (host): {e:#}");
+                            tracing::warn!("剪贴板流式通道异常结束 (host): {e:#}");
                         }
                     };
                     if !client_supports_v11 && file_server.is_none() {
