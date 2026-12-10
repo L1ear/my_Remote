@@ -22,6 +22,7 @@ final class RemoteView extends View {
     // Protected by frameLock because native frame callbacks run off the UI thread.
     private NativeSession session;
     private Bitmap bitmap;
+    private boolean fill = true;
     private float zoom = 1f;
     private float panX;
     private float panY;
@@ -66,6 +67,7 @@ final class RemoteView extends View {
         synchronized (frameLock) {
             session = next;
             bitmap = null;
+            fill = true;
             resetViewport();
         }
         invalidate();
@@ -111,14 +113,21 @@ final class RemoteView extends View {
     protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
         cancelGesture();
-        fit();
-    }
-
-    void fit() {
         synchronized (frameLock) {
             resetViewport();
         }
         invalidate();
+    }
+
+    boolean toggleFill() {
+        boolean filling;
+        synchronized (frameLock) {
+            fill = !fill;
+            filling = fill;
+            resetViewport();
+        }
+        invalidate();
+        return filling;
     }
 
     private void resetViewport() {
@@ -128,9 +137,11 @@ final class RemoteView extends View {
     }
 
     private RectF bounds() {
-        float fit = Math.min((float) getWidth() / bitmap.getWidth(), (float) getHeight() / bitmap.getHeight());
-        float width = bitmap.getWidth() * fit * zoom;
-        float height = bitmap.getHeight() * fit * zoom;
+        float widthScale = (float) getWidth() / bitmap.getWidth();
+        float heightScale = (float) getHeight() / bitmap.getHeight();
+        float baseScale = fill ? Math.max(widthScale, heightScale) : Math.min(widthScale, heightScale);
+        float width = bitmap.getWidth() * baseScale * zoom;
+        float height = bitmap.getHeight() * baseScale * zoom;
         float left = (getWidth() - width) / 2 + panX;
         float top = (getHeight() - height) / 2 + panY;
         return new RectF(left, top, left + width, top + height);

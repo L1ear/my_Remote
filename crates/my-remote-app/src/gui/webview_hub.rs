@@ -13,6 +13,7 @@
 //! 5. 状态推送内置 JSON 字符串去重与 `</` 安全转义，远控 60fps 串流期间零多余 IPC 开销。
 
 use super::ipc::{HubUiPayload, WebIpcCommand};
+use crate::assistance::QrGrid;
 use crate::config::AppConfig;
 use crate::engine::GuiWake;
 use anyhow::{Context, Result};
@@ -28,8 +29,8 @@ const ANDROID_RELEASES_URL: &str = "https://github.com/L1ear/my_Remote/releases"
 #[derive(serde::Serialize)]
 struct AndroidDownload {
     url: String,
-    size: usize,
-    modules: String,
+    #[serde(flatten)]
+    qr: QrGrid,
     releases_page: bool,
 }
 
@@ -43,24 +44,19 @@ fn android_download(configured_url: Option<&str>) -> AndroidDownload {
         {
             return None;
         }
-        let qr = qrcode::QrCode::new(url.as_str()).ok()?;
+        let qr = QrGrid::encode(url.as_str()).ok()?;
         Some((url.to_string(), qr, false))
     });
     let (url, qr, releases_page) = configured.unwrap_or_else(|| {
         (
             ANDROID_RELEASES_URL.to_owned(),
-            qrcode::QrCode::new(ANDROID_RELEASES_URL).expect("the release URL fits in a QR code"),
+            QrGrid::encode(ANDROID_RELEASES_URL).expect("the release URL fits in a QR code"),
             true,
         )
     });
     AndroidDownload {
         url,
-        size: qr.width(),
-        modules: qr
-            .to_colors()
-            .into_iter()
-            .map(|color| if color == qrcode::Color::Dark { '1' } else { '0' })
-            .collect(),
+        qr,
         releases_page,
     }
 }
@@ -116,9 +112,9 @@ fn android_download_uses_releases_unless_an_https_url_is_provided() {
     let download = android_download(Some(" https://example.com/app.apk "));
     assert_eq!(download.url, "https://example.com/app.apk");
     assert!(!download.releases_page);
-    assert_eq!(download.modules.len(), download.size * download.size);
-    assert!(download.modules.contains('1'));
-    assert!(download.modules.contains('0'));
+    assert_eq!(download.qr.modules.len(), download.qr.size * download.qr.size);
+    assert!(download.qr.modules.contains('1'));
+    assert!(download.qr.modules.contains('0'));
 }
 
 fn canvas_rgba(light: bool) -> (u8, u8, u8, u8) {

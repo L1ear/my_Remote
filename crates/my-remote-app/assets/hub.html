@@ -483,9 +483,16 @@ body.t-dark .code-box span{background:rgba(255,255,255,.08)}
 .code-box .gap{width:10px;background:none!important;box-shadow:none!important}
 .qr-frame{
   display:inline-block; padding:14px; border-radius:20px; background:#fff;
-  box-shadow:0 0 0 .5px rgba(0,0,0,.08),0 10px 28px rgba(0,0,0,.1); margin:6px 0 12px;
+  box-shadow:0 0 0 .5px rgba(0,0,0,.08),0 10px 28px rgba(0,0,0,.1); margin:10px 0 6px;
 }
-.phone-qr{display:block;width:184px;height:184px;image-rendering:pixelated}
+.phone-qr{display:block;width:196px;height:196px;image-rendering:pixelated}
+.phone-details{text-align:left}
+.phone-details>summary{list-style:none}
+.phone-details>summary::-webkit-details-marker{display:none}
+.phone-chev{color:var(--text3);font-size:12px;transition:transform .18s var(--ease);flex:none}
+.phone-details[open] .phone-chev{transform:rotate(180deg)}
+.phone-val{display:block;margin-top:2px;font-size:12px;color:var(--text2);overflow-wrap:anywhere}
+.phone-dl-body{padding:14px 16px 18px;text-align:center;border-top:.5px solid var(--sep)}
 
 /* 外观预览卡 & 强调色圆点 */
 .appear{display:flex;gap:16px;padding:10px 4px 4px;flex-wrap:wrap}
@@ -626,6 +633,7 @@ body.t-dark .dev-ic{background:#3A3A3C}
       <button class="nav" data-page="phone" id="navPhone" type="button">
         <span class="sq g-gray"><span data-ic="phone"></span></span>
         <span class="nt">手机远控</span>
+        <span class="bdg blue hidden" id="navPhoneBadge"></span>
       </button>
 
       <div class="s-group">设置</div>
@@ -792,28 +800,64 @@ body.t-dark .dev-ic{background:#3A3A3C}
 
     <!-- ================= 页面 3：手机远控 ================= -->
     <main class="view hidden" id="viewPhone">
-      <div class="set-wrap" style="max-width:540px;text-align:center;padding-top:10px">
-        <div class="qr-frame">
-          <canvas class="phone-qr" id="androidDownloadQr" role="img" aria-label="Android 下载二维码"></canvas>
+      <div class="set-wrap" style="max-width:560px">
+        <div class="assist-card">
+          <div class="set-hero" style="padding:0">
+            <div class="big g-gray"><span data-ic="phone"></span></div>
+            <h2 id="phoneCardTitle">手机扫码远控</h2>
+            <p id="phoneConnectHint" aria-live="polite"></p>
+          </div>
+          <div class="qr-frame hidden" id="phoneConnectQrFrame">
+            <canvas class="phone-qr" id="phoneConnectQr" role="img" aria-label="手机远控连接二维码"></canvas>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:16px">
+            <button class="btn pri pill" id="phoneLanAction" type="button"><span data-ic="zap" style="display:inline-flex"></span>生成局域网连接码</button>
+            <button class="btn sec pill" id="phoneRelayAction" type="button">临时协助</button>
+            <button class="btn pri pill hidden" id="phoneAllow" type="button"><span data-ic="check" style="display:inline-flex"></span>允许控制</button>
+            <button class="btn danger pill hidden" id="phoneStop" type="button">取消</button>
+          </div>
         </div>
-        <h2 style="margin:6px 0 4px;font-size:18px;font-weight:700">用手机扫码下载 Lucidesk</h2>
-        <p id="androidDownloadHint" style="margin:0 0 14px;color:var(--text2);font-size:12.5px"></p>
-        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:18px">
-          <button class="btn sec pill" id="copyAndroidDownload" type="button"><span data-ic="copy" style="display:inline-flex"></span>复制下载链接</button>
-          <button class="btn pri pill" id="phoneRemoteAction" type="button">生成远控码</button>
-        </div>
-        <div class="list" style="text-align:left">
+
+        <details class="list phone-details hidden" id="phoneManual">
+          <summary class="row clickable">
+            <div class="grow">
+              <div class="t">手动输入</div>
+              <div class="s">无法扫码时，可在手机端手动填入地址与配对码</div>
+            </div>
+            <span class="phone-chev">▾</span>
+          </summary>
+          <div class="row" style="border-top:.5px solid var(--sep)">
+            <div class="grow">
+              <div class="t" id="phoneAddressLabel">连接地址</div>
+              <code class="selectable mono phone-val" id="phoneAddress"></code>
+            </div>
+            <button class="btn sec xs pill" id="copyPhoneAddress" type="button">复制地址</button>
+          </div>
           <div class="row">
             <div class="grow">
-              <div class="t">连接说明</div>
-              <div class="s" id="phoneConnectHint"></div>
+              <div class="t" id="phoneCodeLabel">桌面配对码</div>
+              <code class="selectable mono phone-val" id="phoneCode"></code>
             </div>
+            <button class="btn sec xs pill" id="copyPhoneCode" type="button">复制桌面配对码</button>
           </div>
-          <div class="row hidden" id="phoneServerRow">
-            <div class="grow"><div class="t">协助服务器</div></div>
-            <code class="selectable mono" id="phoneAssistanceServer" style="font-size:12px;color:var(--text2)"></code>
+        </details>
+
+        <details class="list phone-details" id="phoneDownloadDetails">
+          <summary class="row clickable">
+            <div class="grow">
+              <div class="t">下载 Android App</div>
+              <div class="s">尚未安装 Lucidesk Android？展开扫码获取安装包</div>
+            </div>
+            <span class="phone-chev">▾</span>
+          </summary>
+          <div class="phone-dl-body">
+            <div class="qr-frame" style="margin:2px 0 10px">
+              <canvas class="phone-qr" id="androidDownloadQr" role="img" aria-label="Android 下载二维码"></canvas>
+            </div>
+            <p id="androidDownloadHint" style="margin:0 0 12px;color:var(--text2);font-size:12.5px"></p>
+            <button class="btn sec sm pill" id="copyAndroidDownload" type="button"><span data-ic="copy" style="display:inline-flex"></span>复制下载链接</button>
           </div>
-        </div>
+        </details>
       </div>
     </main>
 
@@ -1302,6 +1346,7 @@ body.t-dark .dev-ic{background:#3A3A3C}
     }
     clearTimeout(ui.copyTimers[key]);
     ui.copyTimers[key] = setTimeout(() => {
+      delete ui.copyTimers[key];
       if (btnEl.dataset.origHtml) btnEl.innerHTML = btnEl.dataset.origHtml;
       btnEl.style.color = "";
     }, 1400);
@@ -1810,12 +1855,11 @@ body.t-dark .dev-ic{background:#3A3A3C}
   $("assistConfigure").addEventListener("click", gotoAssistCfg);
   $("assistEditServerLink").addEventListener("click", gotoAssistCfg);
 
-  // Phone page (QR download + generate code)
+  // Phone page (LAN & relay QR scan-to-connect + Android APK download)
   const androidDownload = window.__ANDROID_DOWNLOAD__ || { url: "", size: 0, modules: "", releases_page: true };
-  function drawAndroidDownloadQr() {
-    const canvas = $("androidDownloadQr");
-    if (!canvas || !androidDownload.size) return;
-    const { size, modules } = androidDownload;
+  function drawQr(canvas, qr) {
+    if (!canvas || !qr || !qr.size) return;
+    const { size, modules } = qr;
     const qz = 4, px = 6;
     canvas.width = canvas.height = (size + qz * 2) * px;
     const ctx = canvas.getContext("2d");
@@ -1828,35 +1872,99 @@ body.t-dark .dev-ic{background:#3A3A3C}
       }
     }
   }
+  function drawAndroidDownloadQr() {
+    drawQr($("androidDownloadQr"), androidDownload);
+  }
+
+  let displayedConnectionQr = null;
   function renderPhoneConnect(snap) {
     $("androidDownloadHint").textContent = androidDownload.releases_page
-      ? "扫码打开 GitHub 官方发布页，下载并安装 Android APK。"
+      ? "扫码打开 GitHub 发布页，在 Assets 中下载 my-remote-android.apk。"
       : "用手机扫码直接打开 Android 客户端下载地址。";
-    const canShare = snap.platform !== "linux";
-    const server = canShare ? snap.config.assistance_endpoint : "";
-    const shareState = snap.share?.state || "idle";
-    $("phoneServerRow").classList.toggle("hidden", !server);
-    $("phoneAssistanceServer").textContent = server;
-    $("phoneConnectHint").textContent = canShare
-      ? "安装后，在手机端选择「临时协助」，填写协助服务器与远控码；收到申请后在电脑端点击「允许控制」。"
-      : "安装后，可在 Windows 或 macOS 被控端生成远控码供手机连接。";
-    const action = $("phoneRemoteAction");
-    action.classList.toggle("hidden", !canShare);
-    action.textContent = !server ? "配置协助服务器" : shareState === "idle" ? "生成远控码" : "查看协助状态";
+    const share = snap.share || { state: "idle" };
+    const idle = share.state === "idle";
+    const lan = share.state === "lan_waiting";
+    const relay = share.state === "waiting";
+    const req = share.state === "request";
+    const server = snap.config.assistance_endpoint;
+    const allowed = snap.local_node.allow_incoming;
+    const qr = lan || relay ? share.qr : null;
+    const canvas = $("phoneConnectQr");
+    if (qr && displayedConnectionQr !== qr.modules) drawQr(canvas, qr);
+    if (!qr && displayedConnectionQr) canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+    displayedConnectionQr = qr?.modules || null;
+    $("phoneConnectQrFrame").classList.toggle("hidden", !qr);
+
+    $("phoneManual").classList.toggle("hidden", !lan && !relay);
+    if (!lan && !relay) $("phoneManual").open = false;
+    $("phoneAddressLabel").textContent = lan ? "局域网地址" : "协助服务器";
+    $("phoneAddress").textContent = lan ? share.address : relay ? server : "";
+    $("phoneCodeLabel").textContent = lan ? "桌面配对码" : "远控码";
+    $("phoneCode").textContent = lan || relay ? share.code : "";
+    const copyCodeBtn = $("copyPhoneCode");
+    const wantCodeLabel = lan ? "复制桌面配对码" : "复制远控码";
+    if (!ui.copyTimers.phone_code && copyCodeBtn.textContent !== wantCodeLabel) {
+      copyCodeBtn.textContent = wantCodeLabel;
+      delete copyCodeBtn.dataset.origHtml;
+    }
+
+    const titles = {
+      idle: "手机扫码远控",
+      opening: "正在生成连接码…",
+      lan_waiting: "等待手机扫码连接（局域网）",
+      waiting: "等待手机扫码连接（临时协助）",
+      request: (share.name || "对方设备") + " 请求控制本机",
+      connecting: "正在建立加密会话…",
+      active: "正在共享屏幕给手机",
+    };
+    $("phoneCardTitle").textContent = titles[share.state] || "手机扫码远控";
+
+    const messages = {
+      idle: allowed ? "同一局域网可直接扫码直连；跨网络可使用临时协助。" : "先开启左下角「允许被控」，再生成局域网连接码。",
+      opening: "正在准备一次性配对连接码，请稍候…",
+      lan_waiting: "打开 Lucidesk Android 的「扫码连接」扫描下方二维码。连接码 5 分钟内有效，仅限连接一次。",
+      waiting: qr ? "打开 Lucidesk Android 的「扫码连接」扫描下方二维码，收到申请后在此确认。" : "请展开「手动输入」，在 Android 端填写协助服务器与远控码。",
+      request: "确认对方是你的手机或你联系的人，允许后将共享屏幕与键鼠控制。",
+      connecting: "正在完成端到端加密握手…",
+      active: "已连接，正在共享屏幕和键鼠控制。",
+    };
+    const error = idle && snap.toast?.is_error &&
+      /^(局域网配对|临时协助)结束/.test(snap.toast.message) ? snap.toast.message : "";
+    const hint = error || messages[share.state] || "";
+    if ($("phoneConnectHint").textContent !== hint) $("phoneConnectHint").textContent = hint;
+
+    const lanAction = $("phoneLanAction");
+    lanAction.classList.toggle("hidden", !idle);
+    lanAction.disabled = !allowed;
+    const relayAction = $("phoneRelayAction");
+    relayAction.classList.toggle("hidden", !idle || snap.platform === "linux");
+    relayAction.textContent = server ? "生成临时协助码" : "配置协助服务器";
+    $("phoneAllow").classList.toggle("hidden", !req);
+    $("phoneStop").classList.toggle("hidden", idle);
+    $("phoneStop").textContent = share.state === "active" ? "结束共享" : req ? "拒绝" : "取消";
   }
+
   $("copyAndroidDownload").addEventListener("click", () => {
     if (androidDownload.url) copyWithFeedback("android_download", $("copyAndroidDownload"), androidDownload.url);
   });
-  $("phoneRemoteAction").addEventListener("click", () => {
+  $("phoneLanAction").addEventListener("click", () => sendIpc({ cmd: "start_lan_pairing" }));
+  $("phoneAllow").addEventListener("click", () => sendIpc({ cmd: "allow_assistance" }));
+  $("phoneStop").addEventListener("click", () => sendIpc({ cmd: "stop_assistance" }));
+  $("copyPhoneAddress").addEventListener("click", () => {
+    const value = $("phoneAddress").textContent;
+    if (value) copyWithFeedback("phone_address", $("copyPhoneAddress"), value);
+  });
+  $("copyPhoneCode").addEventListener("click", () => {
+    const value = $("phoneCode").textContent;
+    if (value) copyWithFeedback("phone_code", $("copyPhoneCode"), value);
+  });
+  $("phoneRelayAction").addEventListener("click", () => {
     const snap = ui.snap;
     if (!snap || snap.platform === "linux") return;
     if (!snap.config.assistance_endpoint) {
       gotoAssistCfg();
-    } else if (!snap.share || snap.share.state === "idle") {
-      switchPage("assist");
-      sendIpc({ cmd: "start_assistance" });
     } else {
-      switchPage("assist");
+      sendIpc({ cmd: "start_assistance" });
     }
   });
 
@@ -1966,10 +2074,15 @@ body.t-dark .dev-ic{background:#3A3A3C}
     if (total > 0) { devB.classList.remove("hidden"); devB.textContent = String(total); }
     else devB.classList.add("hidden");
 
-    const shareActive = Boolean(snap.share && snap.share.state && snap.share.state !== "idle");
+    const shareState = snap.share?.state || "idle";
+    const lanWaiting = shareState === "lan_waiting";
+    const assistActive = shareState !== "idle" && !lanWaiting;
     const assistB = $("navAssistBadge");
-    assistB.classList.toggle("hidden", !shareActive);
-    if (shareActive) assistB.textContent = snap.share.state === "request" ? "!" : "●";
+    assistB.classList.toggle("hidden", !assistActive);
+    if (assistActive) assistB.textContent = shareState === "request" ? "!" : "●";
+    const phoneB = $("navPhoneBadge");
+    phoneB.classList.toggle("hidden", !lanWaiting);
+    if (lanWaiting) phoneB.textContent = "●";
 
     const netB = $("navNetworkBadge");
     if (!snap.config.has_credentials) { netB.classList.remove("hidden"); netB.textContent = "!"; }
@@ -2064,7 +2177,7 @@ body.t-dark .dev-ic{background:#3A3A3C}
     $("assistStatus").classList.toggle("hidden", idle);
     $("assistCopy").classList.toggle("hidden", share.state !== "waiting");
     $("assistAllow").classList.toggle("hidden", share.state !== "request");
-    const stopLbl = share.state === "active" ? "结束协助" : share.state === "request" ? "拒绝" : "取消";
+    const stopLbl = share.state === "active" ? "结束共享" : share.state === "request" ? "拒绝" : "取消";
     $("assistStop").textContent = stopLbl;
 
     // Dedicated Assist Page card
@@ -2085,11 +2198,12 @@ body.t-dark .dev-ic{background:#3A3A3C}
 
     let title = "", detail = "";
     switch (share.state) {
-      case "opening": title = "正在生成远控码…"; break;
+      case "opening": title = "正在生成连接码…"; break;
       case "waiting": title = "远控码 " + share.code.slice(0, 4) + " " + share.code.slice(4); detail = "5 分钟内有效，仅限单次协助使用。"; break;
+      case "lan_waiting": title = "等待手机配对"; detail = "在「手机远控」页查看二维码或桌面配对码。"; break;
       case "request": title = (share.name || "对方设备") + " 请求控制本机"; detail = "确认对方是与你联系的人。同意后会共享屏幕和键鼠控制。"; break;
       case "connecting": title = "正在建立加密协助会话…"; break;
-      case "active": title = "正在被控 · 临时协助"; detail = "通话全程端到端加密，可随时结束。"; break;
+      case "active": title = "正在被控"; detail = "会话全程端到端加密，可随时结束。"; break;
     }
     $("assistTitle").textContent = title;
     $("assistDetail").textContent = detail;

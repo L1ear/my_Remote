@@ -9,7 +9,7 @@ use my_remote_media::tile_codec::{coalesce_tiles_to_rects, Tile444Encoder, DEFAU
 use my_remote_media::video_codec::{create_video_encoder, VideoEncoderConfig};
 use my_remote_media::win_vdd::VirtualDisplaySessionController;
 use my_remote_media::ScreenCapturer;
-use my_remote_net::quic_transport::{QuicConnection, QuicHostServer, SendStream};
+use my_remote_net::quic_transport::{QuicConnection, QuicHostServer, RecvStream, SendStream};
 use my_remote_proto::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -179,25 +179,50 @@ pub async fn run_host_server(
 pub(crate) async fn serve_assistance(
     server: &QuicHostServer,
     token: String,
+    invitation_lifetime: Duration,
     shutdown: watch::Receiver<bool>,
     on_event: Arc<dyn Fn(HostStatusEvent) + Send + Sync>,
 ) -> Result<()> {
-    let conn = timeout(Duration::from_secs(30), async {
-        let incoming = server.accept().await.context("协助监听已关闭")?;
-        Ok::<_, anyhow::Error>(incoming.await?)
-    })
-    .await
-    .context("协助连接超时")??;
+    let auth = HostAuthPolicy::Assistance(token);
+    let (conn, hello) = accept_assistance_client(server, &auth, invitation_lifetime).await?;
     let announced = AtomicBool::new(false);
-    session(
+    session_with_hello(
         &conn,
-        &HostAuthPolicy::Assistance(token),
+        hello,
+        &auth,
         Arc::new(Semaphore::new(1)),
         shutdown,
         Some(on_event),
         &announced,
     )
     .await
+}
+
+async fn accept_assistance_client(
+    server: &QuicHostServer,
+    auth: &HostAuthPolicy,
+    lifetime: Duration,
+) -> Result<(QuicConnection, ClientHandshake)> {
+    timeout(lifetime, async {
+        loop {
+            let incoming = server.accept().await.context("共享已结束")?;
+            let attempt = timeout(Duration::from_secs(10), async {
+                let conn = incoming.await?;
+                let hello = read_client_hello(&conn).await?;
+                if let Err(error) = verify_auth(auth, &hello.2) {
+                    conn.close(1u32.into(), b"invalid pairing or protocol");
+                    return Err(error);
+                }
+                Ok::<_, anyhow::Error>((conn, hello))
+            })
+            .await;
+            if let Ok(Ok(client)) = attempt {
+                return Ok::<_, anyhow::Error>(client);
+            }
+        }
+    })
+    .await
+    .context("连接邀请已过期")?
 }
 
 async fn serve_with_server(
@@ -368,21 +393,38 @@ impl Drop for SessionStop {
     }
 }
 
+type ClientHandshake = (SendStream, RecvStream, ClientHello);
+
+async fn read_client_hello(conn: &QuicConnection) -> Result<ClientHandshake> {
+    timeout(Duration::from_secs(10), async {
+        let (tx, mut rx) = conn.accept_bi().await?;
+        let hello = read_framed_msg_limited(&mut rx, 4096).await?;
+        Ok((tx, rx, hello))
+    })
+    .await?
+}
+
 async fn session(
     conn: &QuicConnection,
+    auth: &HostAuthPolicy,
+    slot: Arc<Semaphore>,
+    session_shutdown: watch::Receiver<bool>,
+    on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
+    announced_connected: &AtomicBool,
+) -> Result<()> {
+    let hello = read_client_hello(conn).await?;
+    session_with_hello(conn, hello, auth, slot, session_shutdown, on_event, announced_connected).await
+}
+
+async fn session_with_hello(
+    conn: &QuicConnection,
+    (mut ctrl_tx, mut ctrl_rx, hello): ClientHandshake,
     auth: &HostAuthPolicy,
     slot: Arc<Semaphore>,
     mut session_shutdown: watch::Receiver<bool>,
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
     announced_connected: &AtomicBool,
 ) -> Result<()> {
-    let (mut ctrl_tx, mut ctrl_rx, hello) = timeout(Duration::from_secs(10), async {
-        let (tx, mut rx) = conn.accept_bi().await?;
-        let hello: ClientHello = read_framed_msg_limited(&mut rx, 4096).await?;
-        Ok::<_, anyhow::Error>((tx, rx, hello))
-    })
-    .await??;
-
     let keymap = match (
         hello.preferred_keymap,
         hello.client_os,
@@ -3474,6 +3516,45 @@ mod refine_sync_tests {
         assert_eq!(c2.len(), 2);
         assert!(rem2, "仍有未满 120ms 的瓦片待后续老化");
         assert!(!mature2, "仅剩未成熟瓦片时应恢复 16ms 常态节拍而非 1ms 空轮询");
+    }
+
+    #[tokio::test]
+    async fn wrong_pairing_token_does_not_consume_invitation() -> Result<()> {
+        use my_remote_net::quic_transport::QuicViewerClient;
+
+        let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr();
+        let client = QuicViewerClient::new_pinned(server.certificate_fingerprint())?;
+        let host = tokio::spawn(async move {
+            let auth = HostAuthPolicy::Assistance("expected-token".into());
+            let (_, (_, _, hello)) =
+                accept_assistance_client(&server, &auth, Duration::from_secs(5)).await?;
+            Ok::<_, anyhow::Error>(hello.auth_token)
+        });
+
+        let viewer = &client;
+        let send_hello = |token: &'static str| async move {
+            let conn = viewer.connect(addr).await?;
+            let (mut tx, _rx) = conn.open_bi().await?;
+            write_framed_msg(
+                &mut tx,
+                &ClientHello {
+                    protocol_version: LEGACY_DESKTOP_PROTOCOL_VERSION,
+                    client_name: "Android".into(),
+                    client_os: PlatformOs::Other,
+                    auth_token: token.into(),
+                    preferred_color_mode: ColorMode::Yuv444,
+                    preferred_keymap: KeymapProfile::Native,
+                },
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(conn)
+        };
+        let rejected = send_hello("wrong-token").await?;
+        timeout(Duration::from_secs(3), rejected.closed()).await?;
+        let _accepted = send_hello("expected-token").await?;
+        assert_eq!(host.await??, "expected-token");
+        Ok(())
     }
 
     #[tokio::test]

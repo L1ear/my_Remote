@@ -66,6 +66,7 @@ pub enum WebIpcCommand {
         access_password: Option<String>,
     },
     StartAssistance,
+    StartLanPairing,
     AllowAssistance,
     StopAssistance,
     ConnectAssistance { code: String },

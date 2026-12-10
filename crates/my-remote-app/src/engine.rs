@@ -336,6 +336,7 @@ pub enum EngineCommand {
         access_password: Option<String>,
     },
     StartAssistance,
+    StartLanPairing,
     AllowAssistance,
     StopAssistance,
     ConnectAssistance(String),
@@ -1187,9 +1188,13 @@ impl EngineRuntime {
         );
     }
 
-    fn start_assistance(&mut self) {
-        if !cfg!(any(windows, target_os = "macos")) {
+    fn start_assistance(&mut self, lan: bool) {
+        if !lan && !cfg!(any(windows, target_os = "macos")) {
             self.set_toast("临时协助的被控端支持 Windows 和 macOS", true);
+            return;
+        }
+        if lan && !self.config.allow_incoming {
+            self.set_toast("开启「允许被控」后可生成局域网配对码", true);
             return;
         }
         if self
@@ -1200,7 +1205,7 @@ impl EngineRuntime {
             return;
         }
         let endpoint = self.config.assistance_endpoint().to_owned();
-        if endpoint.is_empty() {
+        if !lan && endpoint.is_empty() {
             self.set_toast("请先在设置里填写临时协助服务器", true);
             return;
         }
@@ -1222,12 +1227,17 @@ impl EngineRuntime {
                 state_for_update.lock().unwrap().share_status = status;
                 (wake_for_update)(GuiWake::StateChanged);
             });
-            let result = assistance::share(&endpoint, stop_rx, allow_rx, update).await;
+            let result = if lan {
+                assistance::share_lan(stop_rx, update).await
+            } else {
+                assistance::share(&endpoint, stop_rx, allow_rx, update).await
+            };
             {
                 let mut snap = state.lock().unwrap();
                 snap.share_status = ShareStatus::Idle;
                 if let Err(err) = result {
-                    snap.toast = Some((format!("临时协助结束: {err:#}"), true));
+                    let mode = if lan { "局域网配对" } else { "临时协助" };
+                    snap.toast = Some((format!("{mode}结束: {err:#}"), true));
                 }
             }
             (wake)(GuiWake::StateChanged);
@@ -2752,6 +2762,9 @@ async fn engine_loop(
                     } => {
                         // The settings draft can be older than the engine's device preferences.
                         new_cfg.saved_peers = std::mem::take(&mut rt.config.saved_peers);
+                        if rt.config.allow_incoming && !new_cfg.allow_incoming {
+                            rt.stop_assistance().await;
+                        }
                         rt.config = new_cfg;
                         if let Err(e) = rt.config.save() {
                             rt.set_toast(format!("保存配置失败: {e:#}"), true);
@@ -2882,7 +2895,8 @@ async fn engine_loop(
                         )
                         .await;
                     }
-                    EngineCommand::StartAssistance => rt.start_assistance(),
+                    EngineCommand::StartAssistance => rt.start_assistance(false),
+                    EngineCommand::StartLanPairing => rt.start_assistance(true),
                     EngineCommand::AllowAssistance => {
                         if matches!(
                             rt.state.lock().unwrap().share_status,
@@ -3446,7 +3460,7 @@ async fn engine_loop(
                             rt.state.lock().unwrap().share_status,
                             ShareStatus::Connecting | ShareStatus::Active
                         ) {
-                            rt.set_toast("请先结束临时协助再安装更新", true);
+                            rt.set_toast("请先结束共享再安装更新", true);
                             continue;
                         }
                         rt.stop_assistance().await;

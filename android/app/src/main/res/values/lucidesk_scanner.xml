@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="LucideskScannerTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0D1527</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#A6C9FF</item>
+    </style>
+    <string name="scanner_back">返回</string>
+    <string name="scanner_title">扫码连接</string>
+    <string name="scanner_instruction">将连接二维码放入方框</string>
+    <string name="scanner_hint">在电脑上打开「设备 → 手机远控」</string>
+</resources>
