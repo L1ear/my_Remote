@@ -7,6 +7,8 @@
 //!   Windows 低级键盘钩子动态跟随），与主工作台窗口互不抢占层级、零性能折损。
 
 mod chrome;
+#[cfg(windows)]
+mod display_tab_drag;
 mod display_tabs;
 mod file_transfer;
 mod hud;
@@ -16,10 +18,10 @@ pub(crate) mod ipc;
 mod remote_drag;
 mod state;
 mod theme;
-mod webview_hub;
-mod widgets;
 #[cfg(test)]
 mod snapshot_test;
+mod webview_hub;
+mod widgets;
 
 use crate::config::ScaleMode;
 use crate::engine::{
@@ -30,7 +32,7 @@ use crate::tray::{acquire_single_instance_or_wake, SystemTrayHandle, TrayAction}
 use crate::viewer::renderer;
 use crate::win_kbd_hook::{HookLocalAction, WinKeyboardHook};
 use anyhow::Result;
-use display_tabs::{DisplayTabAction, PRIMARY_DISPLAY};
+use display_tabs::{DisplayTabAction, TabPlacement, PRIMARY_DISPLAY};
 use ipc::WebIpcCommand;
 use my_remote_proto::{InputEvent, MouseButton, VirtualDisplayAction, VirtualDisplayMode};
 use state::{AppearanceState, ThemeMode, UiLocalState, WindowCmd};
@@ -41,6 +43,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Event, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{Fullscreen, Icon as WinitIcon, Window, WindowBuilder, WindowId};
 
 const APP_ICON_128_RGBA: &[u8] = include_bytes!("../../assets/icon_128.rgba");
@@ -324,6 +327,32 @@ fn map_window_cursor_to_remote(
     )
 }
 
+fn monitor_contains(monitor: &MonitorHandle, point: PhysicalPosition<i32>) -> bool {
+    let origin = monitor.position();
+    let size = monitor.size();
+    let x = i64::from(point.x) - i64::from(origin.x);
+    let y = i64::from(point.y) - i64::from(origin.y);
+    (0..i64::from(size.width)).contains(&x) && (0..i64::from(size.height)).contains(&y)
+}
+
+fn clamp_window_origin(
+    wanted: PhysicalPosition<i32>,
+    origin: PhysicalPosition<i32>,
+    area: PhysicalSize<u32>,
+    size: PhysicalSize<u32>,
+) -> PhysicalPosition<i32> {
+    let max_x = origin
+        .x
+        .saturating_add(area.width.saturating_sub(size.width) as i32);
+    let max_y = origin
+        .y
+        .saturating_add(area.height.saturating_sub(size.height) as i32);
+    PhysicalPosition::new(
+        wanted.x.clamp(origin.x, max_x),
+        wanted.y.clamp(origin.y, max_y),
+    )
+}
+
 /// 独立原生 `wgpu + egui` 远控桌面会话窗口实例
 struct ActiveSessionWindow {
     window: Arc<Window>,
@@ -338,6 +367,8 @@ struct ActiveSessionWindow {
     modifiers: ModifiersState,
     last_title_update: Instant,
     next_repaint: Option<Instant>,
+    #[cfg(windows)]
+    tab_drag: display_tab_drag::TabDrag,
     #[cfg(windows)]
     restore_maximized_on_exit: bool,
 }
@@ -490,23 +521,26 @@ impl ActiveSessionWindow {
         info: &ConnectedSessionInfo,
         appearance: AppearanceState,
         display_id: Option<u32>,
-        drop: Option<PhysicalPosition<i32>>,
-        frames: Arc<Mutex<FrameBufferState>>,
+        placement: Option<TabPlacement>,
+        frames: Option<Arc<Mutex<FrameBufferState>>>,
     ) -> Result<Self> {
-        let desktop_size = frames.lock().unwrap().desktop_size;
+        let desktop_size = frames.as_ref().map_or_else(
+            || {
+                info.monitors
+                    .iter()
+                    .find(|monitor| Some(monitor.id) == display_id)
+                    .map_or(info.desktop_size, |monitor| (monitor.width, monitor.height))
+            },
+            |frames| frames.lock().unwrap().desktop_size,
+        );
         let anchor = anchor_window
             .current_monitor()
             .or_else(|| target.primary_monitor());
-        let monitor = drop
-            .and_then(|point| {
-                target.available_monitors().find(|monitor| {
-                    let pos = monitor.position();
-                    let size = monitor.size();
-                    let x = i64::from(point.x) - i64::from(pos.x);
-                    let y = i64::from(point.y) - i64::from(pos.y);
-                    (0..i64::from(size.width)).contains(&x)
-                        && (0..i64::from(size.height)).contains(&y)
-                })
+        let monitor = placement
+            .and_then(|placement| {
+                target
+                    .available_monitors()
+                    .find(|monitor| monitor_contains(monitor, placement.point))
             })
             .or_else(|| {
                 display_id.and_then(|id| {
@@ -523,9 +557,17 @@ impl ActiveSessionWindow {
             .or(anchor);
         let sf = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
         let bar_px = (chrome::SESSION_BAR_H as f64 * sf).round() as u32;
-        let avail_mon_px = monitor
-            .as_ref()
-            .map(|m| (m.size().width, m.size().height.saturating_sub(bar_px)));
+        let work_area = monitor.as_ref().map(|monitor| {
+            #[cfg(windows)]
+            if display_id.is_some() {
+                if let Some(area) = display_tab_drag::work_area(monitor.position()) {
+                    return area;
+                }
+            }
+            (monitor.position(), monitor.size())
+        });
+        let avail_mon_px =
+            work_area.map(|(_, size)| (size.width, size.height.saturating_sub(bar_px)));
         let comfort = crate::viewer::compute_comfortable_window_size(avail_mon_px, desktop_size);
         let win_w = comfort.width;
         let win_h = comfort.height.saturating_add(bar_px);
@@ -544,16 +586,51 @@ impl ActiveSessionWindow {
                 .with_inner_size(PhysicalSize::new(win_w, win_h)),
         );
 
-        if let Some(mon) = &monitor {
-            let ms = mon.size();
-            let clamped_w = win_w.min(((ms.width as f64) * 0.92) as u32).max(640);
-            let clamped_h = win_h.min(((ms.height as f64) * 0.90) as u32).max(420);
-            let pos = mon.position();
-            let cx = pos.x + ((ms.width.saturating_sub(clamped_w)) / 2) as i32;
-            let cy = pos.y + ((ms.height.saturating_sub(clamped_h)) / 2) as i32;
-            wb = wb
-                .with_inner_size(PhysicalSize::new(clamped_w, clamped_h))
-                .with_position(PhysicalPosition::new(cx, cy));
+        if let Some((origin, area)) = work_area {
+            let stagger = placement.is_some_and(|p| p.stagger);
+            let min_w = if display_id.is_some() && cfg!(windows) {
+                (640.0 * sf) as u32
+            } else {
+                640
+            };
+            let min_h = if display_id.is_some() && cfg!(windows) {
+                (420.0 * sf) as u32
+            } else {
+                420
+            };
+            let mut size = PhysicalSize::new(
+                win_w
+                    .min((f64::from(area.width) * 0.92) as u32)
+                    .max(min_w)
+                    .min(area.width),
+                win_h
+                    .min((f64::from(area.height) * 0.90) as u32)
+                    .max(min_h)
+                    .min(area.height),
+            );
+            let center = PhysicalPosition::new(
+                origin.x + (area.width.saturating_sub(size.width) / 2) as i32,
+                origin.y + (area.height.saturating_sub(size.height) / 2) as i32,
+            );
+            let wanted = if let Some(origin) = placement.and_then(|p| p.origin_at_scale(sf)) {
+                origin
+            } else if stagger {
+                let anchor = anchor_window.outer_position().unwrap_or(center);
+                let gap = (f64::from(chrome::SESSION_BAR_H) * sf).ceil() as i32;
+                size.height = size.height.min(area.height.saturating_sub(gap as u32));
+                let bottom = origin.y + area.height.saturating_sub(size.height) as i32;
+                let below = anchor.y.saturating_add(gap);
+                let y = if below <= bottom {
+                    below
+                } else {
+                    anchor.y.saturating_sub(gap)
+                };
+                PhysicalPosition::new(anchor.x.saturating_add(gap / 2), y)
+            } else {
+                center
+            };
+            let position = clamp_window_origin(wanted, origin, area, size);
+            wb = wb.with_inner_size(size).with_position(position);
         }
 
         let window = Arc::new(wb.build(target)?);
@@ -599,7 +676,7 @@ impl ActiveSessionWindow {
         Ok(Self {
             window,
             detached_display_id: display_id,
-            frames: Some(frames),
+            frames,
             renderer,
             primary_layer: renderer::DesktopLayer::default(),
             waiting_for_present: display_id.is_some(),
@@ -609,6 +686,8 @@ impl ActiveSessionWindow {
             modifiers: ModifiersState::empty(),
             last_title_update: Instant::now() - Duration::from_secs(2),
             next_repaint: None,
+            #[cfg(windows)]
+            tab_drag: display_tab_drag::TabDrag::default(),
             #[cfg(windows)]
             restore_maximized_on_exit: false,
         })
@@ -838,6 +917,10 @@ impl HybridGuiController {
             let hook_active = !request_close_session
                 && sess.can_send_input()
                 && sess.ui_state.captures_system_hotkeys(info.view_only);
+            #[cfg(windows)]
+            let hook_active = hook_active
+                && !sess.tab_drag.active()
+                && !display_tabs::is_menu_open(&sess.egui_ctx);
             if let Some(hook) = &self.kbd_hook {
                 hook.set_target_hwnd(window_native_hwnd(&sess.window));
                 hook.set_can_pan(can_pan);
@@ -921,7 +1004,7 @@ impl HybridGuiController {
         }
     }
 
-    fn close_session_window(&mut self, window_id: WindowId) {
+    fn close_session_window(&mut self, window_id: WindowId, hide_tab: bool) {
         let Some(index) = self
             .session_windows
             .iter()
@@ -941,8 +1024,14 @@ impl HybridGuiController {
         let main = &mut self.session_windows[0];
         if let Some(id) = closed.detached_display_id {
             if let Some(tabs) = main.ui_state.display_tabs.as_mut() {
+                #[cfg(windows)]
+                if let Some(monitor) = closed.window.current_monitor() {
+                    tabs.last_monitor.insert(id, monitor);
+                }
                 tabs.close_detached(id, &self.engine);
-                tabs.hide(id);
+                if hide_tab {
+                    tabs.hide(id);
+                }
             }
         } else if let Some(mut tabs) = closed.ui_state.display_tabs.take() {
             let closed_id = tabs.selected_id();
@@ -951,7 +1040,13 @@ impl HybridGuiController {
                 .take()
                 .expect("remaining display window");
             tabs.promote(id, &self.engine);
-            tabs.hide(closed_id);
+            #[cfg(windows)]
+            if let Some(monitor) = closed.window.current_monitor() {
+                tabs.last_monitor.insert(closed_id, monitor);
+            }
+            if hide_tab {
+                tabs.hide(closed_id);
+            }
             main.ui_state.display_tabs = Some(tabs);
             main.last_title_update = Instant::now() - Duration::from_secs(2);
         }
@@ -1015,19 +1110,28 @@ impl HybridGuiController {
             .flat_map(|tabs| &tabs.detached)
             .filter_map(|display| {
                 let frames = match display.request {
-                    Some(request) => request.stream(info)?.frames.as_ref().ok()?.clone(),
-                    None => self.engine.frames.clone(),
+                    Some(request) => request
+                        .stream(info)
+                        .and_then(|stream| stream.frames.as_ref().ok().cloned()),
+                    None => Some(self.engine.frames.clone()),
                 };
-                Some((display.id, display.drop, frames))
+                (cfg!(windows) || frames.is_some()).then_some((
+                    display.id,
+                    display.placement,
+                    frames,
+                ))
             })
             .collect();
-        self.session_windows.retain(|sess| {
+        self.session_windows.retain_mut(|sess| {
             let Some(id) = sess.detached_display_id else {
                 return true;
             };
-            detached.iter().any(|(display_id, _, frames)| {
-                id == *display_id && sess.frames.as_ref().is_some_and(|f| Arc::ptr_eq(f, frames))
-            })
+            let Some((_, _, frames)) = detached.iter().find(|(display_id, _, _)| id == *display_id)
+            else {
+                return false;
+            };
+            sess.show_tab((id != PRIMARY_DISPLAY).then_some(id), frames.clone());
+            true
         });
         if self
             .focused_session
@@ -1045,7 +1149,7 @@ impl HybridGuiController {
                 self.appearance,
                 None,
                 None,
-                self.engine.frames.clone(),
+                Some(self.engine.frames.clone()),
             ) {
                 Ok(sess) => {
                     let new_id = sess.window.id();
@@ -1060,7 +1164,7 @@ impl HybridGuiController {
                 }
             }
         }
-        for (id, drop, frames) in detached {
+        for (id, placement, frames) in detached {
             if self
                 .session_windows
                 .iter()
@@ -1068,6 +1172,8 @@ impl HybridGuiController {
             {
                 continue;
             }
+            #[cfg(windows)]
+            let placement = placement.or_else(|| self.menu_display_placement(target, id));
             match ActiveSessionWindow::create(
                 target,
                 &self.rt,
@@ -1076,7 +1182,7 @@ impl HybridGuiController {
                 info,
                 self.appearance,
                 Some(id),
-                drop,
+                placement,
                 frames,
             ) {
                 Ok(sess) => {
@@ -1087,11 +1193,48 @@ impl HybridGuiController {
                 Err(err) => {
                     tracing::error!("无法创建屏幕 {id} 的窗口: {err:#}");
                     if let Some(tabs) = self.session_windows[0].ui_state.display_tabs.as_mut() {
-                        tabs.close_detached(id, &self.engine);
+                        tabs.placement_failed(id, &self.engine);
                     }
                 }
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn menu_display_placement(
+        &self,
+        target: &EventLoopWindowTarget<GuiWake>,
+        id: u32,
+    ) -> Option<TabPlacement> {
+        let main = self.session_windows.first()?;
+        let requested = main.ui_state.display_tabs.as_ref()?.last_monitor.get(&id);
+        let occupied: Vec<_> = self
+            .session_windows
+            .iter()
+            .filter_map(|session| session.window.current_monitor())
+            .collect();
+        let available: Vec<_> = target
+            .available_monitors()
+            .filter(|monitor| !occupied.contains(monitor))
+            .collect();
+        let available_monitor = requested
+            .filter(|monitor| available.contains(monitor))
+            .or_else(|| available.first());
+        let (monitor, stagger) = if let Some(monitor) = available_monitor {
+            (monitor.clone(), false)
+        } else {
+            (
+                main.window
+                    .current_monitor()
+                    .or_else(|| target.primary_monitor())?,
+                true,
+            )
+        };
+        Some(TabPlacement {
+            point: monitor.position(),
+            grab_offset: None,
+            stagger,
+        })
     }
 
     fn apply_display_tab_action(&mut self, action: DisplayTabAction) {
@@ -1103,6 +1246,8 @@ impl HybridGuiController {
             DisplayTabAction::Select(id)
             | DisplayTabAction::Close(id)
             | DisplayTabAction::Detach { id, .. } => id,
+            #[cfg(windows)]
+            DisplayTabAction::Drop { id, .. } => id,
         };
         if info.assisted || (id != PRIMARY_DISPLAY && !info.monitors.iter().any(|m| m.id == id)) {
             return;
@@ -1113,7 +1258,7 @@ impl HybridGuiController {
             .find(|s| s.detached_display_id == Some(id))
         {
             if matches!(action, DisplayTabAction::Close(_)) {
-                self.close_session_window(sess.window.id());
+                self.close_session_window(sess.window.id(), true);
             } else {
                 sess.window.set_minimized(false);
                 sess.window.focus_window();
@@ -1136,6 +1281,37 @@ impl HybridGuiController {
             return;
         }
         let previous = tabs.selected_id();
+        let (detach, placement) = match action {
+            #[cfg(windows)]
+            DisplayTabAction::Drop { placement, .. } => (true, Some(placement)),
+            DisplayTabAction::Detach { drop, .. } => {
+                let placement = drop.and_then(|point| {
+                    let origin = main.window.inner_position().ok()?;
+                    Some(TabPlacement {
+                        point: PhysicalPosition::new(
+                            origin.x.saturating_add(point.x),
+                            origin.y.saturating_add(point.y),
+                        ),
+                        grab_offset: None,
+                        stagger: false,
+                    })
+                });
+                (true, placement)
+            }
+            _ => (false, None),
+        };
+        if detach {
+            let fallback = if id == previous {
+                let Some(fallback) = tabs.alternate_tab(id, info) else {
+                    return;
+                };
+                Some(fallback)
+            } else {
+                None
+            };
+            tabs.detach(id, placement, fallback, &self.engine);
+            (self.wake)(GuiWake::StateChanged);
+        }
         match action {
             DisplayTabAction::Select(id) => {
                 let failed = tabs
@@ -1147,31 +1323,16 @@ impl HybridGuiController {
                 }
                 tabs.select(id, &self.engine);
             }
-            DisplayTabAction::Detach { drop, .. } => {
-                if id == previous {
-                    let Some(fallback) = tabs.alternate_tab(id, info) else {
-                        return;
-                    };
-                    tabs.select(fallback, &self.engine);
-                }
-                let drop = drop.and_then(|point| {
-                    let origin = main.window.inner_position().ok()?;
-                    Some(PhysicalPosition::new(
-                        origin.x.saturating_add(point.x),
-                        origin.y.saturating_add(point.y),
-                    ))
-                });
-                tabs.detach(id, drop, &self.engine);
-                // Primary already has a frame buffer and needs no stream-open event.
-                (self.wake)(GuiWake::StateChanged);
-            }
+            DisplayTabAction::Detach { .. } => {}
+            #[cfg(windows)]
+            DisplayTabAction::Drop { .. } => {}
             DisplayTabAction::Close(_) => {
                 if id == previous {
                     if let Some(fallback) = tabs.alternate_tab(id, info) {
                         tabs.select(fallback, &self.engine);
                     } else if has_other_window {
                         let window_id = main.window.id();
-                        self.close_session_window(window_id);
+                        self.close_session_window(window_id, true);
                         return;
                     } else {
                         return;
@@ -1191,13 +1352,7 @@ impl HybridGuiController {
                 selected.is_none().then(|| self.engine.frames.clone()),
             );
         }
-        if matches!(
-            action,
-            DisplayTabAction::Detach {
-                id: PRIMARY_DISPLAY,
-                ..
-            }
-        ) {
+        if detach && id == PRIMARY_DISPLAY {
             main.primary_layer = renderer::DesktopLayer::default();
         }
         main.egui_ctx.memory_mut(|memory| {
@@ -1576,6 +1731,41 @@ impl HybridGuiController {
             }
         }
 
+        #[cfg(windows)]
+        if let Some(sess) = self
+            .session_windows
+            .iter_mut()
+            .find(|sess| sess.window.id() == window_id)
+        {
+            let was_dragging = sess.tab_drag.active();
+            let (consumed, action) = sess.tab_drag.handle(
+                &sess.window,
+                &sess.egui_ctx,
+                sess.ui_state.pointer_px,
+                &event,
+            );
+            let dragging = sess.tab_drag.active();
+            if consumed {
+                if let WindowEvent::CursorMoved { position, .. } = &event {
+                    sess.ui_state.pointer_px = Some((position.x, position.y));
+                } else if was_dragging && !dragging {
+                    sess.ui_state.pointer_px = None;
+                }
+                if dragging && !was_dragging {
+                    if let Some(hook) = &self.kbd_hook {
+                        hook.set_active(false);
+                    }
+                    self.engine.send_input(InputEvent::ReleaseAll);
+                } else if was_dragging && !dragging {
+                    self.sync_focused_session_hook();
+                }
+                if let Some(action) = action {
+                    self.apply_display_tab_action(action);
+                }
+                return;
+            }
+        }
+
         let mut request_close_session = false;
         let mut request_disconnect_all = false;
         let mut request_lock_and_disconnect_all = false;
@@ -1590,6 +1780,16 @@ impl HybridGuiController {
             .find(|s| s.window.id() == window_id)
         {
             let desktop_size = sess.desktop_size();
+            if display_tabs::is_menu_open(&sess.egui_ctx)
+                && matches!(&event, WindowEvent::KeyboardInput { event, .. }
+                    if matches!(event.physical_key, PhysicalKey::Code(
+                        KeyCode::Escape | KeyCode::Tab | KeyCode::Enter | KeyCode::Space
+                        | KeyCode::ArrowUp | KeyCode::ArrowDown)))
+            {
+                let _ = sess.egui_state.on_window_event(&sess.window, &event);
+                sess.window.request_redraw();
+                return;
+            }
             // 远控叠加层无任何文本输入框：禁止向 egui 派发键盘/IME 事件，
             // 防止 Tab 给 HUD 按钮上焦点或 Space/Enter 误触工具条按钮、Ctrl+± 误缩放叠加层。
             if !matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_))
@@ -1820,6 +2020,8 @@ impl HybridGuiController {
                     let engine_ref = &self.engine;
                     let ui_state_ref = &mut sess.ui_state;
                     let full_output = sess.egui_ctx.run(raw_input, |ctx| {
+                        #[cfg(windows)]
+                        display_tab_drag::reset_targets(ctx);
                         if waiting_for_tab {
                             display_tabs::render_waiting(ctx, info, ui_state_ref);
                         }
@@ -1834,15 +2036,15 @@ impl HybridGuiController {
                         );
                     });
                     tab_action = sess.ui_state.display_tab_action.take();
-                    sess.egui_ctx.memory_mut(|memory| {
-                        if let Some(id) = memory.focused() {
-                            memory.surrender_focus(id);
-                        }
-                    });
-                    sess.egui_state.handle_platform_output(
-                        &sess.window,
-                        full_output.platform_output.clone(),
-                    );
+                    if !display_tabs::is_menu_open(&sess.egui_ctx) {
+                        sess.egui_ctx.memory_mut(|memory| {
+                            if let Some(id) = memory.focused() {
+                                memory.surrender_focus(id);
+                            }
+                        });
+                    }
+                    sess.egui_state
+                        .handle_platform_output(&sess.window, full_output.platform_output.clone());
 
                     let repaint_delay = full_output
                         .viewport_output
@@ -2396,7 +2598,7 @@ impl HybridGuiController {
         } else if request_disconnect_all {
             self.drop_session_windows(true);
         } else if request_close_session {
-            self.close_session_window(window_id);
+            self.close_session_window(window_id, false);
         } else if let Some(action) = tab_action {
             self.apply_display_tab_action(action);
         }
@@ -2824,7 +3026,23 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
             Event::AboutToWait => {
                 app.process_web_ipc(target);
                 #[cfg(windows)]
-                app.reconcile_remote_drag_capture();
+                {
+                    app.reconcile_remote_drag_capture();
+                    let mut cleared = false;
+                    for sess in &mut app.session_windows {
+                        if sess.tab_drag.active() && !remote_drag::has_mouse_capture(&sess.window) {
+                            if is_primary_mouse_down() {
+                                sess.tab_drag.cancel();
+                            } else {
+                                sess.tab_drag.clear();
+                                cleared = true;
+                            }
+                        }
+                    }
+                    if cleared {
+                        app.sync_focused_session_hook();
+                    }
+                }
 
                 #[cfg(target_os = "linux")]
                 while gtk::events_pending() {
