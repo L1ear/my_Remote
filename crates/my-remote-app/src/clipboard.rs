@@ -3048,6 +3048,7 @@ impl LocalClipboardBackend {
                             rgba: img.bytes.into_owned(),
                         };
                     }
+                    Ok(_) => {}
                     Err(arboard::Error::ClipboardOccupied) => {
                         saw_occupied = true;
                     }
