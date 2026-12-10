@@ -17,8 +17,9 @@
 //!    - 会话收尾时先保持物理屏隐私遮罩不撤除，轮询确认系统进入 `WTSSessionInfoEx(WTS_SESSIONSTATE_LOCK)` 或 `Winlogon` 安全桌面后再销毁遮罩窗，
 //!      确保物理屏幕从隐私屏保无缝切入 Windows 锁屏，全程 0ms 桌面画面闪现。
 
+use my_remote_common::atomic_vk::AtomicVkBitset;
 use my_remote_proto::RemotePrivacyState;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -44,45 +45,6 @@ const VK_LMENU_CODE: u32 = 0xA4;
 const VK_RMENU_CODE: u32 = 0xA5;
 
 #[cfg_attr(not(windows), allow(dead_code))]
-struct AtomicVkSet([AtomicU64; 4]);
-
-#[cfg_attr(not(windows), allow(dead_code))]
-impl AtomicVkSet {
-    const fn new() -> Self {
-        Self([
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-        ])
-    }
-
-    fn insert(&self, vk: u32) -> bool {
-        if vk >= 256 {
-            return false;
-        }
-        let idx = (vk >> 6) as usize;
-        let bit = 1u64 << (vk & 63);
-        (self.0[idx].fetch_or(bit, Ordering::Relaxed) & bit) != 0
-    }
-
-    fn remove(&self, vk: u32) -> bool {
-        if vk >= 256 {
-            return false;
-        }
-        let idx = (vk >> 6) as usize;
-        let bit = 1u64 << (vk & 63);
-        (self.0[idx].fetch_and(!bit, Ordering::Relaxed) & bit) != 0
-    }
-
-    fn clear_all(&self) {
-        for w in &self.0 {
-            w.store(0, Ordering::Relaxed);
-        }
-    }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalInputDecision {
     PassThrough,
@@ -94,7 +56,7 @@ pub(crate) enum LocalInputDecision {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct PrivacyLocalInputGuard {
     phys_mods: AtomicU8,
-    swallowed_down: AtomicVkSet,
+    swallowed_down: AtomicVkBitset,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -102,7 +64,7 @@ impl PrivacyLocalInputGuard {
     pub(crate) const fn new() -> Self {
         Self {
             phys_mods: AtomicU8::new(0),
-            swallowed_down: AtomicVkSet::new(),
+            swallowed_down: AtomicVkBitset::new(),
         }
     }
 
@@ -147,7 +109,7 @@ impl PrivacyLocalInputGuard {
 
         if !pressed {
             // 若该物理按键在遮罩激活前已经按住，必须放行其 KEYUP 给系统，杜绝物理修饰键卡死
-            return if self.swallowed_down.remove(vk) {
+            return if self.swallowed_down.clear_and_get_prev(vk) {
                 LocalInputDecision::Swallow
             } else {
                 LocalInputDecision::PassThrough
@@ -161,7 +123,7 @@ impl PrivacyLocalInputGuard {
 
         // 现场物理快捷键 Ctrl+Alt+End：立即终止远控并锁定本机
         if ctrl_down && alt_down && vk == VK_END_CODE {
-            let already = self.swallowed_down.insert(vk);
+            let already = self.swallowed_down.set_and_get_prev(vk);
             return if !already {
                 LocalInputDecision::TriggerEmergencyExit
             } else {
@@ -169,7 +131,7 @@ impl PrivacyLocalInputGuard {
             };
         }
 
-        let _ = self.swallowed_down.insert(vk);
+        let _ = self.swallowed_down.set_and_get_prev(vk);
         LocalInputDecision::Swallow
     }
 
@@ -527,7 +489,7 @@ mod imp {
     use std::time::{Duration, Instant};
     use windows::core::{w, BOOL, PCWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+        COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
@@ -537,11 +499,11 @@ mod imp {
         HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
         TRANSPARENT,
     };
-    use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+    use my_remote_common::win_impersonate::WinSessionImpersonator;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::RemoteDesktop::{
         ProcessIdToSessionId, WTSDisconnectSession, WTSFreeMemory, WTSQuerySessionInformationW,
-        WTSQueryUserToken, WTSSessionInfoEx, WTS_CURRENT_SERVER_HANDLE, WTSINFOEXW,
+        WTSSessionInfoEx, WTS_CURRENT_SERVER_HANDLE, WTSINFOEXW,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenDesktopW, OpenInputDesktop, SetThreadDesktop,
@@ -1383,21 +1345,17 @@ mod imp {
             return Ok(true);
         }
 
-        // 在独立短生命周期系统线程内绑定 Default 桌面并（若为 SYSTEM 助手）模拟当前登录用户令牌调用 LockWorkStation，
+        // 在独立短生命周期系统线程内绑定 Default 桌面并（若为 SYSTEM 助手）使用统一安全模拟守卫调用 LockWorkStation，
         // 绝不污染 Tokio 工作线程池的安全上下文。
         let invoked = std::thread::spawn(move || unsafe {
             attach_current_thread_to_default_desktop();
-            let mut user_token = HANDLE::default();
-            let has_user_tok = WTSQueryUserToken(sid, &mut user_token).is_ok()
-                && !user_token.is_invalid();
+            let guard = WinSessionImpersonator::try_enter_same_session_user();
+            let has_user_tok = guard.is_some();
             let mut ok = false;
             if has_user_tok {
-                if ImpersonateLoggedOnUser(user_token).is_ok() {
-                    ok = LockWorkStation() != 0;
-                    let _ = RevertToSelf();
-                }
-                let _ = CloseHandle(user_token);
+                ok = LockWorkStation() != 0;
             }
+            drop(guard);
             if !ok {
                 ok = LockWorkStation() != 0;
             }

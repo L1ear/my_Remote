@@ -353,6 +353,8 @@ mod tests {
                         }).0,
                     ]),
                     baked_cursors: Arc::new(Mutex::new(HashMap::new())),
+                    stop: Arc::new(AtomicBool::new(false)),
+                    video_workers: tokio_util::task::TaskTracker::new(),
                 };
                 let stop = tokio_util::sync::CancellationToken::new();
                 let files = file_transfer::Server::for_test(stop.clone());

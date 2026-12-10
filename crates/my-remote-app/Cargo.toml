@@ -10,12 +10,12 @@ embedded-easytier = ["my-remote-net/embedded-easytier"]
 
 [dependencies]
 anyhow.workspace = true
-arboard = { version = "3.4", default-features = false, features = ["image-data"] }
 base64 = "0.22"
 clap.workspace = true
 egui = "0.27.2"
 egui-wgpu = { version = "0.27.2", default-features = false, features = ["winit"] }
 egui-winit = { version = "0.27.2", default-features = false, features = ["clipboard"] }
+my-remote-common = { path = "../my-remote-common" }
 my-remote-input = { path = "../my-remote-input" }
 my-remote-media = { path = "../my-remote-media" }
 my-remote-net = { path = "../my-remote-net" }
@@ -69,6 +69,9 @@ windows-core = "0.58"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[target.'cfg(not(windows))'.dependencies]
+arboard = { version = "3.4", default-features = false, features = ["image-data"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "0.19.4", default-features = false, features = ["metal", "wgsl"] }

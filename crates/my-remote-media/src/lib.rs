@@ -2,6 +2,7 @@
 
 pub mod cursor_capture;
 pub mod display_control;
+pub mod display_orchestrator;
 pub mod tile_codec;
 pub mod video_codec;
 pub mod win_vdd;
@@ -9,7 +10,7 @@ pub mod win_vdd;
 #[cfg(windows)]
 pub mod dxgi;
 #[cfg(windows)]
-pub mod win_desktop;
+pub use my_remote_common::win_desktop;
 #[cfg(target_os = "macos")]
 pub mod macos_capture;
 #[cfg(target_os = "linux")]

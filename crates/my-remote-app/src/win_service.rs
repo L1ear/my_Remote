@@ -602,10 +602,12 @@ mod unix_imp {
         let mut active_mesh: Option<(String, Arc<EmbeddedEasyTierMesh>)> = None;
         #[allow(unused_mut)]
         let mut last_error: Option<String> = None;
+        let mut last_valid_cfg: Option<AppConfig> = None;
 
         // 启动首拍立即落盘初始心跳（避免首次 STUN/引导节点测速耗时期间普通用户 GUI 读不到存活状态）
         {
-            let init_cfg = AppConfig::load_from(&AppConfig::service_config_path());
+            let init_cfg =
+                AppConfig::load_or_keep(&AppConfig::service_config_path(), &mut last_valid_cfg);
             ServiceLiveStatus {
                 updated_unix_secs: now_unix_secs(),
                 virtual_ipv4: None,
@@ -627,7 +629,8 @@ mod unix_imp {
         }
 
         loop {
-            let cfg = AppConfig::load_from(&AppConfig::service_config_path());
+            let cfg =
+                AppConfig::load_or_keep(&AppConfig::service_config_path(), &mut last_valid_cfg);
             let want_mesh = cfg.has_network_credentials();
 
             #[cfg(feature = "embedded-easytier")]
@@ -1657,10 +1660,12 @@ mod imp {
         let mut active_mesh: Option<(String, Arc<EmbeddedEasyTierMesh>)> = None;
         let mut worker: Option<ManagedWorker> = None;
         let mut last_error: Option<String> = None;
+        let mut last_valid_cfg: Option<AppConfig> = None;
         let mut last_worker_attempt = Instant::now() - Duration::from_secs(10);
 
         while !signals().stop_flag.load(Ordering::Relaxed) {
-            let cfg = AppConfig::load_from(&AppConfig::service_config_path());
+            let cfg =
+                AppConfig::load_or_keep(&AppConfig::service_config_path(), &mut last_valid_cfg);
             // 只要已配置私人网络凭据，守护服务即保持 EasyTier 组网就绪（常驻关闭时为 0 打洞 lazy_p2p 待机），
             // 确保即使关闭「允许被控」，普通桌面 GUI 仍可随时一键远控其他设备。
             let want_mesh = cfg.has_network_credentials();

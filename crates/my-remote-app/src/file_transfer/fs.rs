@@ -153,7 +153,7 @@ fn roots() -> Vec<String> {
 }
 
 fn filename(name: &str) -> Result<&str> {
-    crate::clipboard::sanitize_relative_path(name)?;
+    my_remote_common::path_guard::sanitize_relative_path(name)?;
     ensure!(
         !name.contains(['/', '<', '>', '"', '|', '?', '*']),
         "文件名包含不支持的字符: {name}"
@@ -161,27 +161,6 @@ fn filename(name: &str) -> Result<&str> {
     ensure!(
         !name.starts_with(".lucidesk-transfer-"),
         "该名称用于文件传输暂存"
-    );
-    // Windows also treats superscript 1, 2 and 3 as device-name digits.
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_uppercase();
-    ensure!(
-        !matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) && !["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|suffix| {
-                matches!(
-                    suffix,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                )
-            })
-        }),
-        "文件名是系统保留名称: {name}"
     );
     Ok(name)
 }

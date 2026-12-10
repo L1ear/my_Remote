@@ -8,6 +8,7 @@ on:
     paths:
       - "android/**"
       - "crates/my-remote-android/**"
+      - "crates/my-remote-common/**"
       - "crates/my-remote-media/**"
       - "crates/my-remote-net/**"
       - "crates/my-remote-proto/**"

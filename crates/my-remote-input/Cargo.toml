@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+my-remote-common = { path = "../my-remote-common" }
 my-remote-proto = { path = "../my-remote-proto" }
 tracing.workspace = true
 

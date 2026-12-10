@@ -15,7 +15,8 @@
 //!    并严格屏蔽长按自动连发（Auto-Repeat）；
 //! 6. 回调内零阻塞锁、微秒级返回，并持续记录回调/拦截/最近决策遥测供诊断日志排查。
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use my_remote_common::atomic_vk::AtomicVkBitset;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookLocalAction {
@@ -78,50 +79,6 @@ const LUCIDESK_INJECTED_EXTRA_INFO: usize = 0x4C55_4349;
 #[cfg_attr(not(windows), allow(dead_code))]
 fn should_ignore_ll_event(vk_code: u32, extra_info: usize) -> bool {
     extra_info == LUCIDESK_INJECTED_EXTRA_INFO || vk_code == VK_PACKET_CODE
-}
-
-/// 纯无锁 256-bit VK 状态位图（跨平台单元测试友好）
-#[cfg_attr(not(windows), allow(dead_code))]
-struct AtomicVkBitset([AtomicU64; 4]);
-
-#[cfg_attr(not(windows), allow(dead_code))]
-impl AtomicVkBitset {
-    const fn new() -> Self {
-        Self([
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-            AtomicU64::new(0),
-        ])
-    }
-
-    fn set_and_get_prev(&self, vk: u32) -> bool {
-        if vk >= 256 {
-            return false;
-        }
-        let idx = (vk >> 6) as usize;
-        let bit = 1u64 << (vk & 63);
-        (self.0[idx].fetch_or(bit, Ordering::Relaxed) & bit) != 0
-    }
-
-    fn clear_and_get_prev(&self, vk: u32) -> bool {
-        if vk >= 256 {
-            return false;
-        }
-        let idx = (vk >> 6) as usize;
-        let bit = 1u64 << (vk & 63);
-        (self.0[idx].fetch_and(!bit, Ordering::Relaxed) & bit) != 0
-    }
-
-    fn clear_all(&self) {
-        for word in &self.0 {
-            word.store(0, Ordering::Relaxed);
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.iter().all(|w| w.load(Ordering::Relaxed) == 0)
-    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

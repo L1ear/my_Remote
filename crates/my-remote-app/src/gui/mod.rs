@@ -1321,9 +1321,7 @@ impl HybridGuiController {
                     self.sync_hub_state(&snap, true);
                 }
                 WebIpcCommand::CopyText { text } => {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(text);
-                    }
+                    let _ = crate::clipboard::copy_text_to_local_clipboard(&text);
                 }
                 WebIpcCommand::FocusSessionWindow => {
                     if let Some(sess) = self.session_windows.first() {

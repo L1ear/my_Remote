@@ -1,15 +1,37 @@
 //! 本地持久化配置、设备记忆与同私人网络免密/短密码鉴权令牌派生
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use my_remote_common::atomic_file::{
+    read_to_string_atomic, write_atomic_preserving_acl, AtomicWriteOptions,
+};
 use my_remote_proto::{ColorMode, LinkMode, StreamQuality};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const NEED_PASSWORD_MARKER: &str = "NEED_PASSWORD";
 
-static ACTIVE_HOST_CONFIG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static ACTIVE_HOST_CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static LAST_GOOD_CONFIGS: OnceLock<Mutex<HashMap<PathBuf, AppConfig>>> = OnceLock::new();
+
+fn last_good_cache() -> &'static Mutex<HashMap<PathBuf, AppConfig>> {
+    LAST_GOOD_CONFIGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_last_good_config(path: &Path, cfg: &AppConfig) {
+    if let Ok(mut map) = last_good_cache().lock() {
+        map.insert(path.to_path_buf(), cfg.clone());
+    }
+}
+
+fn get_cached_last_good_config(path: &Path) -> Option<AppConfig> {
+    last_good_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(path).cloned())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScaleMode {
@@ -230,60 +252,87 @@ impl AppConfig {
         Self::service_data_dir().join("service.log")
     }
 
+    /// 严格区分「文件不存在 (`Ok(None)`)」与「I/O 失败或 JSON 损坏 (`Err`)」。
+    pub fn try_load_from_detailed(path: &Path) -> Result<Option<Self>> {
+        let Some(text) = read_to_string_atomic(path)? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_str::<Self>(&text)
+            .with_context(|| format!("解析配置 JSON 失败: {}", path.display()))?;
+        cache_last_good_config(path, &parsed);
+        Ok(Some(parsed))
+    }
+
     pub fn try_load_from(path: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str::<Self>(&text).ok()
+        match Self::try_load_from_detailed(path) {
+            Ok(Some(cfg)) => Some(cfg),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!("读取或解析配置文件失败，拒绝使用损坏数据 ({}): {e:#}", path.display());
+                None
+            }
+        }
+    }
+
+    /// 供守护服务主循环使用的抗损坏加载器：
+    /// - 正常读取时刷新 `last_good`；
+    /// - 文件确实不存在时清空 `last_good` 并返回默认空配置；
+    /// - 若文件解析失败或遇到瞬态读取异常，**保留上一次有效配置并打告警日志，绝不回退为空默认配置杀死运行中的远控会话！**
+    pub fn load_or_keep(path: &Path, last_good: &mut Option<Self>) -> Self {
+        match Self::try_load_from_detailed(path) {
+            Ok(Some(cfg)) => {
+                *last_good = Some(cfg.clone());
+                cfg
+            }
+            Ok(None) => {
+                *last_good = None;
+                Self::default()
+            }
+            Err(e) => {
+                if let Some(prev) = last_good.as_ref().cloned().or_else(|| get_cached_last_good_config(path)) {
+                    tracing::warn!(
+                        "配置文件读取/解析异常 ({})，继续保留上一次有效配置防止误杀远控会话: {e:#}",
+                        path.display()
+                    );
+                    *last_good = Some(prev.clone());
+                    prev
+                } else {
+                    tracing::warn!(
+                        "配置文件读取/解析异常且尚无历史有效缓存 ({}): {e:#}",
+                        path.display()
+                    );
+                    Self::default()
+                }
+            }
+        }
     }
 
     pub fn load_from(path: &Path) -> Self {
-        Self::try_load_from(path).unwrap_or_default()
+        match Self::try_load_from_detailed(path) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => Self::default(),
+            Err(e) => {
+                if let Some(prev) = get_cached_last_good_config(path) {
+                    tracing::warn!(
+                        "配置文件读取/解析异常 ({})，回退至上次有效缓存而非空默认配置: {e:#}",
+                        path.display()
+                    );
+                    prev
+                } else {
+                    tracing::warn!(
+                        "配置文件读取/解析异常 ({})，暂无有效缓存可用: {e:#}",
+                        path.display()
+                    );
+                    Self::default()
+                }
+            }
+        }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
         let json = serde_json::to_string_pretty(self)?;
-        let write_private = |target: &Path, data: &str| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(target)?;
-            file.write_all(data.as_bytes())?;
-            file.flush()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
-            }
-            Ok(())
-        };
-
-        // 机器级服务配置文件在已存在时原地覆写，避免 .tmp 重命名破坏已加固的属主 UID (Unix) 或最小化 DACL (Windows)
-        if path == Self::service_config_path() && path.exists() {
-            write_private(path, &json)?;
-            return Ok(());
-        }
-
-        let tmp = path.with_extension("json.tmp");
-        match write_private(&tmp, &json) {
-            Ok(()) => {
-                if std::fs::rename(&tmp, path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                    write_private(path, &json)?;
-                }
-            }
-            Err(_) => {
-                write_private(path, &json)?;
-            }
-        }
+        write_atomic_preserving_acl(path, json.as_bytes(), AtomicWriteOptions::config_private())?;
+        cache_last_good_config(path, self);
         Ok(())
     }
 
@@ -369,7 +418,17 @@ impl AppConfig {
             target_paths.push(usr_path);
         }
         for path in target_paths {
-            let mut cfg = Self::load_from(&path);
+            let mut cfg = match Self::try_load_from_detailed(&path) {
+                Ok(Some(c)) => c,
+                Ok(None) => Self::default(),
+                Err(e) => {
+                    tracing::warn!(
+                        "跳过写入隐私偏好：现有配置文件读取/解析失败，拒绝以默认空配置覆盖 ({}): {e:#}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
             let mut dirty = false;
             if let Some(curtain) = privacy_curtain {
                 if cfg.privacy_mode_default != curtain {
@@ -535,7 +594,7 @@ pub struct ServiceLiveStatus {
 
 impl ServiceLiveStatus {
     pub fn load_fresh(max_age_secs: u64) -> Option<Self> {
-        let text = std::fs::read_to_string(AppConfig::service_status_path()).ok()?;
+        let text = read_to_string_atomic(&AppConfig::service_status_path()).ok()??;
         let parsed: Self = serde_json::from_str(&text).ok()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -550,18 +609,11 @@ impl ServiceLiveStatus {
 
     pub fn save(&self) {
         let path = AppConfig::service_status_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string(self) {
-            if path.exists() {
-                let _ = std::fs::write(&path, json);
-                return;
-            }
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::write(&path, json);
+            if let Err(e) =
+                write_atomic_preserving_acl(&path, json.as_bytes(), AtomicWriteOptions::status_public())
+            {
+                tracing::debug!("原子写入 service_status.json 失败: {e:#}");
             }
         }
     }
@@ -579,7 +631,7 @@ pub struct WorkerLiveStatus {
 
 impl WorkerLiveStatus {
     pub fn load_fresh(max_age_secs: u64) -> Option<Self> {
-        let text = std::fs::read_to_string(AppConfig::service_worker_status_path()).ok()?;
+        let text = read_to_string_atomic(&AppConfig::service_worker_status_path()).ok()??;
         let parsed: Self = serde_json::from_str(&text).ok()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -594,19 +646,101 @@ impl WorkerLiveStatus {
 
     pub fn save(&self) {
         let path = AppConfig::service_worker_status_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string(self) {
-            if path.exists() {
-                let _ = std::fs::write(&path, json);
-                return;
-            }
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = std::fs::write(&path, json);
+            if let Err(e) =
+                write_atomic_preserving_acl(&path, json.as_bytes(), AtomicWriteOptions::status_public())
+            {
+                tracing::debug!("原子写入 worker_status.json 失败: {e:#}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_config_keeps_last_good_instead_of_wiping_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+
+        let mut valid = AppConfig::default();
+        valid.network_name = "team-prod".to_string();
+        valid.network_secret = "top-secret-42".to_string();
+        valid.allow_incoming = true;
+        valid.save_to(&path).unwrap();
+
+        let mut last_good: Option<AppConfig> = None;
+        let first = AppConfig::load_or_keep(&path, &mut last_good);
+        assert!(first.has_network_credentials());
+        assert_eq!(first.network_name, "team-prod");
+
+        // 模拟磁盘半写或外部损坏：绝不能回退到 AppConfig::default()（凭据为空）！
+        std::fs::write(&path, r#"{"network_name": "truncated"#).unwrap();
+        let kept = AppConfig::load_or_keep(&path, &mut last_good);
+        assert!(kept.has_network_credentials());
+        assert_eq!(kept.network_name, "team-prod");
+        assert_eq!(kept.network_secret, "top-secret-42");
+
+        // 即便直接调用 load_from，也命中该路径的历史有效缓存
+        let kept_direct = AppConfig::load_from(&path);
+        assert!(kept_direct.has_network_credentials());
+        assert_eq!(kept_direct.network_name, "team-prod");
+
+        // 恢复合法配置后立即可热重载最新值
+        valid.network_name = "team-prod-v2".to_string();
+        valid.save_to(&path).unwrap();
+        let reloaded = AppConfig::load_or_keep(&path, &mut last_good);
+        assert_eq!(reloaded.network_name, "team-prod-v2");
+
+        // 明确删除文件时才返回默认配置
+        std::fs::remove_file(&path).unwrap();
+        let after_delete = AppConfig::load_or_keep(&path, &mut last_good);
+        assert!(!after_delete.has_network_credentials());
+    }
+
+    #[test]
+    fn concurrent_app_config_save_and_load_never_drops_credentials() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join("config.json"));
+        let mut base = AppConfig::default();
+        base.network_name = "concurrent-net".to_string();
+        base.network_secret = "concurrent-sec".to_string();
+        base.save_to(&path).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let p_w = path.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..50u16 {
+                let mut c = base.clone();
+                c.desktop_port = 21180 + (i % 10);
+                c.save_to(&p_w).expect("atomic AppConfig::save_to failed");
+            }
+        });
+
+        let p_r = path.clone();
+        let done_r = done.clone();
+        let reader = std::thread::spawn(move || {
+            let mut last_good = None;
+            let mut count = 0usize;
+            while !done_r.load(Ordering::Acquire) {
+                let c = AppConfig::load_or_keep(&p_r, &mut last_good);
+                assert!(
+                    c.has_network_credentials(),
+                    "credentials disappeared during concurrent save_to!"
+                );
+                assert_eq!(c.network_name, "concurrent-net");
+                count += 1;
+            }
+            assert!(count > 0);
+        });
+
+        writer.join().unwrap();
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
     }
 }

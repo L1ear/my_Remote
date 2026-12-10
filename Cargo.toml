@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/my-remote-common",
     "crates/my-remote-proto",
     "crates/my-remote-net",
     "crates/my-remote-media",
@@ -12,7 +13,7 @@ members = [
 exclude = ["vendor/easytier"]
 
 [workspace.package]
-version = "0.14.5"
+version = "0.15.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 

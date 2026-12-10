@@ -1,6 +1,8 @@
 //! macOS 被控端隐私屏保（多显示器顶层黑幕 + `ScreenCaptureKit` 过滤同步）、
 //! 本地物理外设防误触守卫（`CGEventTap`）与断开连接自动锁屏引擎。
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 与 `my_remote_input::macos::LUCIDESK_MACOS_INJECTED_USER_DATA` 完全一致的事件签名常量

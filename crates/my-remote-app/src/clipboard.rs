@@ -148,83 +148,20 @@ fn local_file_list_fingerprint(paths: &[PathBuf]) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
-/// 校验并转换网络收到的相对路径分段，彻底阻断目录穿越（`..`）、绝对路径、盘符、ADS 与保留设备名
-pub fn sanitize_relative_path(rel_path: &str) -> Result<PathBuf> {
-    ensure!(
-        !rel_path.is_empty() && rel_path.len() <= 1024,
-        "非法相对路径长度"
-    );
-    ensure!(
-        !rel_path.starts_with('/')
-            && !rel_path.starts_with('\\')
-            && !rel_path.contains('\0')
-            && !rel_path.contains('\\')
-            && !rel_path.contains(':'),
-        "拒绝包含越界字符的相对路径: {rel_path}"
-    );
+pub use my_remote_common::path_guard::{sanitize_relative_path, validate_single_filename};
 
-    let mut clean = PathBuf::new();
-    let mut depth = 0usize;
-    for seg in rel_path.split('/') {
-        validate_single_filename(seg)?;
-        clean.push(seg);
-        depth += 1;
-        ensure!(depth <= 32, "目录嵌套层级过深");
+/// 一次性将文本写入本机剪贴板（Windows 使用原生 Win32 实现，macOS/Linux 使用 arboard）
+pub fn copy_text_to_local_clipboard(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win_clip::write_windows_text_with_retry(text)
     }
-    ensure!(depth > 0, "空相对路径");
-    Ok(clean)
-}
-
-fn validate_single_filename(name: &str) -> Result<()> {
-    let trimmed_dots_spaces = name.trim_end_matches(['.', ' ']);
-    ensure!(
-        !name.is_empty()
-            && !trimmed_dots_spaces.is_empty()
-            && name == trimmed_dots_spaces
-            && name != "."
-            && name != ".."
-            && name.len() <= 255
-            && !name.contains('/')
-            && !name.contains('\\')
-            && !name.contains(':')
-            && !name.contains('\0')
-            && !name.chars().any(char::is_control),
-        "非法文件名分段: {name}"
-    );
-
-    // 拦截 Windows 保留设备名（如 CON, NUL, COM1, LPT1 等，无论是否带扩展名）
-    let stem_upper = trimmed_dots_spaces
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let reserved = matches!(
-        stem_upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    );
-    ensure!(!reserved, "拒绝系统保留设备文件名: {name}");
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(text.to_string()))
+            .is_ok()
+    }
 }
 
 /// 解析本机剪贴板接收缓存根目录：
@@ -1101,20 +1038,17 @@ pub(crate) fn build_windows_dibv5_bytes(width: u32, height: u32, rgba: &[u8]) ->
 #[cfg(windows)]
 mod win_clip {
     use super::*;
+    use my_remote_common::win_impersonate::{ImpersonationGuard, WinSessionImpersonator};
     use std::ffi::OsString;
     use std::io::Cursor;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::sync::OnceLock;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, GlobalFree, ERROR_NO_TOKEN, ERROR_PRIVILEGE_NOT_HELD, HANDLE,
-        HGLOBAL,
-    };
+    use windows::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::Graphics::Gdi::{
         GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
-    use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetOpenClipboardWindow,
         IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -1123,89 +1057,24 @@ mod win_clip {
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
     use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
-    use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
-    /// 普通用户进程无 `SE_TCB_NAME` 权限时记录一次，避免后续轮询重复触发 `WTSQueryUserToken` 系统调用
-    static NO_TCB_PRIVILEGE: AtomicBool = AtomicBool::new(false);
-
     /// RAII 交互用户令牌模拟守卫：
-    /// 当被控端 `service-host-worker` 以 `NT AUTHORITY\SYSTEM` 身份运行时，临时模拟当前控制台登录用户，
-    /// 使 Explorer `OleSetClipboard` 延迟渲染 (`WM_RENDERFORMAT`)、用户映射盘与云盘路径均对剪贴板读取和文件打开可见；
-    /// 离开作用域时立即 `RevertToSelf` + `CloseHandle`；在普通用户进程或锁屏无用户令牌时优雅降级不报错。
+    /// 复用公共底座 `WinSessionImpersonator`（严格同 Session 绑定 + 管理员令牌自动降权 + `RevertToSelf` 失败中止保护），
+    /// 使 `SYSTEM` 服务助手在剪贴板读取/落盘时安全模拟本会话登录用户。
     pub(super) struct InteractiveUserImpersonationGuard {
-        token: Option<HANDLE>,
-        impersonating: bool,
+        guard: Option<ImpersonationGuard>,
     }
 
     impl InteractiveUserImpersonationGuard {
         pub(super) fn acquire() -> Self {
-            if NO_TCB_PRIVILEGE.load(Ordering::Relaxed) {
-                return Self {
-                    token: None,
-                    impersonating: false,
-                };
-            }
-            unsafe {
-                let session_id = WTSGetActiveConsoleSessionId();
-                if session_id == 0xFFFF_FFFF {
-                    return Self {
-                        token: None,
-                        impersonating: false,
-                    };
-                }
-                let mut token = HANDLE::default();
-                match WTSQueryUserToken(session_id, &mut token) {
-                    Ok(()) => match ImpersonateLoggedOnUser(token) {
-                        Ok(()) => Self {
-                            token: Some(token),
-                            impersonating: true,
-                        },
-                        Err(e) => {
-                            let _ = CloseHandle(token);
-                            tracing::debug!(
-                                "ImpersonateLoggedOnUser(session={session_id}) 失败，降级使用当前令牌: {e}"
-                            );
-                            Self {
-                                token: None,
-                                impersonating: false,
-                            }
-                        }
-                    },
-                    Err(e) => {
-                        if e.code() == ERROR_PRIVILEGE_NOT_HELD.to_hresult() {
-                            NO_TCB_PRIVILEGE.store(true, Ordering::Relaxed);
-                        } else if e.code() != ERROR_NO_TOKEN.to_hresult() {
-                            tracing::debug!(
-                                "WTSQueryUserToken(session={session_id}) 未获取到登录用户令牌: {e}"
-                            );
-                        }
-                        Self {
-                            token: None,
-                            impersonating: false,
-                        }
-                    }
-                }
+            Self {
+                guard: WinSessionImpersonator::try_enter_same_session_user(),
             }
         }
 
         pub(super) fn is_active(&self) -> bool {
-            self.impersonating
-        }
-    }
-
-    impl Drop for InteractiveUserImpersonationGuard {
-        fn drop(&mut self) {
-            unsafe {
-                if self.impersonating {
-                    let _ = RevertToSelf();
-                }
-                if let Some(tok) = self.token.take() {
-                    if !tok.is_invalid() {
-                        let _ = CloseHandle(tok);
-                    }
-                }
-            }
+            self.guard.is_some()
         }
     }
 
@@ -4331,10 +4200,6 @@ mod tests {
             }
             let _ = CloseClipboard();
         }
-
-        // 验证 arboard 3.7.0 在此真实格式下确实报错（对照验证）
-        let arboard_res = arboard::Clipboard::new().and_then(|mut c| c.get_image());
-        println!("[Live Verify] arboard 3.7.0 on 32bpp DIBV5 BI_RGB+AlphaMask: {arboard_res:?}");
 
         // 验证我们的原生 Windows 读取器像素级精确读出！
         match win_clip::read_local_clipboard_windows("live-test", &mut throttle) {

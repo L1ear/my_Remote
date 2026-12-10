@@ -1,46 +1,18 @@
 use crate::{keymap::CoderKeymapTranslator, InputInjector};
 use anyhow::{bail, ensure, Result};
+use my_remote_common::win_desktop::{sync_thread_to_input_desktop_with, SyncDesktopOptions};
 use my_remote_proto::{DisplayInputArea, InputEvent, KeymapProfile, LogicalKey, MouseButton};
-use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::{s, w};
-use windows::Win32::Foundation::{FreeLibrary, HANDLE};
+use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
-use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop,
-    DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, HDESK, UOI_NAME,
-};
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
-const DESKTOP_INTERACTIVE_ACCESS: u32 = 0x01FF;
 /// 远控注入输入专属签名（`"LUCI"`），供被控端隐私屏保低级钩子精确放行远程输入并拦截本地物理误触
 pub const LUCIDESK_INJECTED_EXTRA_INFO: usize = 0x4C55_4349;
-
-fn desktop_name(hdesk: HDESK) -> Option<String> {
-    if hdesk.is_invalid() {
-        return None;
-    }
-    let mut buf = [0u16; 128];
-    let mut needed = 0u32;
-    let ok = unsafe {
-        GetUserObjectInformationW(
-            HANDLE(hdesk.0),
-            UOI_NAME,
-            Some(buf.as_mut_ptr().cast::<c_void>()),
-            (buf.len() * std::mem::size_of::<u16>()) as u32,
-            Some(&mut needed),
-        )
-    };
-    if ok.is_err() {
-        return None;
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..len]))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InputDesktopSync {
@@ -50,35 +22,16 @@ enum InputDesktopSync {
 }
 
 fn sync_input_thread_desktop_detailed() -> Option<InputDesktopSync> {
-    unsafe {
-        let input_desk = OpenInputDesktop(
-            DESKTOP_CONTROL_FLAGS(0),
-            false,
-            DESKTOP_ACCESS_FLAGS(DESKTOP_INTERACTIVE_ACCESS),
-        )
-        .ok()?;
-        let input_name = desktop_name(input_desk).unwrap_or_default();
-        let cur_name = GetThreadDesktop(GetCurrentThreadId())
-            .ok()
-            .and_then(desktop_name)
-            .unwrap_or_default();
-        let result = if input_name.is_empty() || input_name.eq_ignore_ascii_case(&cur_name) {
-            InputDesktopSync::Matched
-        } else {
-            match SetThreadDesktop(input_desk) {
-                Ok(()) => InputDesktopSync::Switched,
-                Err(e) => {
-                    tracing::warn!(
-                        "输入线程 SetThreadDesktop('{}' -> '{}') 失败 ({e:?})，需重建纯净输入线程",
-                        if cur_name.is_empty() { "?" } else { &cur_name },
-                        input_name
-                    );
-                    InputDesktopSync::ThreadBusy
-                }
-            }
-        };
-        let _ = CloseDesktop(input_desk);
-        Some(result)
+    let res = sync_thread_to_input_desktop_with(SyncDesktopOptions {
+        allow_read_fallback: false,
+        log_switch: false,
+    })?;
+    if !res.thread_matched {
+        Some(InputDesktopSync::ThreadBusy)
+    } else if res.switched {
+        Some(InputDesktopSync::Switched)
+    } else {
+        Some(InputDesktopSync::Matched)
     }
 }
 
