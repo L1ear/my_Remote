@@ -9,6 +9,51 @@
 
 use my_remote_proto::{DisplayModeInfo, RemoteDisplayState};
 
+/// 纯逻辑判定：根据显示器当前像素尺寸、逻辑尺寸、是否内置屏及原生物理面板分辨率，
+/// 计算最适合远控「适配本机」的目标像素分辨率：
+/// - 外接屏开启虚拟超采 HiDPI（如物理 2K 面板开 macOS 5K HiDPI：`backing = 5120×2880`，原生物理面板 `2560×1440`）时，
+///   优先返回原生物理面板像素 `2560×1440`，避免被控端白白渲染 4 倍虚拟像素，并配合客户端 Sharp-Bilinear 整数倍直采实现物理 1:1 零模糊；
+/// - MacBook 内置 Retina 屏或真 4K/5K 物理外接屏保持当前物理/Retina 像素不变。
+pub fn resolve_optimal_local_remote_px(
+    cur_pixel: (u32, u32),
+    cur_logical: (u32, u32),
+    is_builtin: bool,
+    native_panel_px: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if cur_pixel.0 == 0 || cur_pixel.1 == 0 || is_builtin {
+        return cur_pixel;
+    }
+    let is_scaled_hidpi = cur_logical.0 > 0
+        && cur_logical.1 > 0
+        && (cur_pixel.0 > cur_logical.0 || cur_pixel.1 > cur_logical.1);
+    if !is_scaled_hidpi {
+        return cur_pixel;
+    }
+    if let Some((nw, nh)) = native_panel_px {
+        if nw >= 800 && nh >= 600 && (cur_pixel.0 > nw || cur_pixel.1 > nh) {
+            let cur_aspect = f64::from(cur_pixel.0) / f64::from(cur_pixel.1);
+            let nat_aspect = f64::from(nw) / f64::from(nh);
+            if (cur_aspect - nat_aspect).abs() <= 0.15 {
+                return (nw, nh);
+            }
+        }
+    }
+    cur_pixel
+}
+
+/// 查询本机指定显示器最适合用于远控「适配本机」的目标像素分辨率：
+/// - macOS：识别外接显示器虚拟超采 HiDPI（如物理 2K 屏开 5K HiDPI）并返回真实物理面板分辨率；
+/// - Windows / Linux：直接返回显示器物理像素 `fallback_px`。
+#[cfg(target_os = "macos")]
+pub fn resolve_local_monitor_remote_px(display_id: u32, fallback_px: (u32, u32)) -> (u32, u32) {
+    macos_disp::resolve_optimal_remote_px_for_display(display_id, fallback_px)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn resolve_local_monitor_remote_px(_display_id: u32, fallback_px: (u32, u32)) -> (u32, u32) {
+    fallback_px
+}
+
 /// 在可用分辨率列表中匹配目标宽高：精确匹配优先，否则按纵横比与像素面积综合最优匹配
 pub fn pick_best_mode(
     modes: &[DisplayModeInfo],
@@ -1149,6 +1194,7 @@ mod macos_disp {
     extern "C" {
         static kCGDisplayShowDuplicateLowResolutionModes: CFStringRef;
         pub fn CGMainDisplayID() -> CGDirectDisplayID;
+        fn CGDisplayIsBuiltin(display: CGDirectDisplayID) -> u32;
         pub fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
         fn CGDisplayCopyAllDisplayModes(
             display: CGDirectDisplayID,
@@ -1160,11 +1206,11 @@ mod macos_disp {
             options: CFDictionaryRef,
         ) -> i32;
         fn CGDisplayModeGetWidth(mode: CGDisplayModeRef) -> usize;
-        #[allow(dead_code)]
         fn CGDisplayModeGetHeight(mode: CGDisplayModeRef) -> usize;
         fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
         fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
         fn CGDisplayModeGetRefreshRate(mode: CGDisplayModeRef) -> f64;
+        fn CGDisplayModeGetIOFlags(mode: CGDisplayModeRef) -> u32;
         fn CGDisplayModeIsUsableForDesktopGUI(mode: CGDisplayModeRef) -> bool;
         pub fn CGDisplayModeRelease(mode: CGDisplayModeRef);
     }
@@ -1218,6 +1264,107 @@ mod macos_disp {
             arr
         } else {
             CGDisplayCopyAllDisplayModes(did, ptr::null())
+        }
+    }
+
+    /// `IOGraphicsTypes.h` 中的 `kDisplayModeNativeFlag`（面板 EDID 原生物理时序标志）
+    const DISPLAY_MODE_NATIVE_FLAG: u32 = 0x0200_0000;
+
+    /// 查询指定 macOS 显示器（按 `CGDirectDisplayID`）的原生物理面板像素，
+    /// 并据此计算最适合用于远控「适配本机」的目标像素分辨率。
+    pub fn resolve_optimal_remote_px_for_display(
+        did: CGDirectDisplayID,
+        fallback_px: (u32, u32),
+    ) -> (u32, u32) {
+        if did == 0 {
+            return fallback_px;
+        }
+        unsafe {
+            let cur = CGDisplayCopyDisplayMode(did);
+            if cur.is_null() {
+                return fallback_px;
+            }
+            let cur_pw = CGDisplayModeGetPixelWidth(cur) as u32;
+            let cur_ph = CGDisplayModeGetPixelHeight(cur) as u32;
+            let cur_lw = CGDisplayModeGetWidth(cur) as u32;
+            let cur_lh = CGDisplayModeGetHeight(cur) as u32;
+            CGDisplayModeRelease(cur);
+            if cur_pw == 0 || cur_ph == 0 {
+                return fallback_px;
+            }
+            let is_builtin = CGDisplayIsBuiltin(did) != 0;
+            if is_builtin {
+                return (cur_pw, cur_ph);
+            }
+
+            let mut best_native_1x: Option<(u32, u32)> = None;
+            let mut best_native_any: Option<(u32, u32)> = None;
+            let mut best_1x: Option<(u32, u32)> = None;
+            let arr = copy_all_display_modes_including_hidpi(did);
+            if !arr.is_null() {
+                let count = CFArrayGetCount(arr);
+                for i in 0..count {
+                    let m = CFArrayGetValueAtIndex(arr, i) as CGDisplayModeRef;
+                    if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                        continue;
+                    }
+                    let pw = CGDisplayModeGetPixelWidth(m) as u32;
+                    let ph = CGDisplayModeGetPixelHeight(m) as u32;
+                    let lw = CGDisplayModeGetWidth(m) as u32;
+                    let lh = CGDisplayModeGetHeight(m) as u32;
+                    if pw < 800 || ph < 600 || pw > 7680 || ph > 4320 {
+                        continue;
+                    }
+                    let area = u64::from(pw) * u64::from(ph);
+                    let is_1x = pw == lw && ph == lh;
+                    let is_native = (CGDisplayModeGetIOFlags(m) & DISPLAY_MODE_NATIVE_FLAG) != 0;
+                    if is_native {
+                        if best_native_any
+                            .map(|(bw, bh)| area > u64::from(bw) * u64::from(bh))
+                            .unwrap_or(true)
+                        {
+                            best_native_any = Some((pw, ph));
+                        }
+                        if is_1x
+                            && best_native_1x
+                                .map(|(bw, bh)| area > u64::from(bw) * u64::from(bh))
+                                .unwrap_or(true)
+                        {
+                            best_native_1x = Some((pw, ph));
+                        }
+                    }
+                    if is_1x
+                        && best_1x
+                            .map(|(bw, bh)| area > u64::from(bw) * u64::from(bh))
+                            .unwrap_or(true)
+                    {
+                        best_1x = Some((pw, ph));
+                    }
+                }
+                CFRelease(arr);
+            }
+
+            let native_panel_px = best_native_1x.or(best_native_any).or(best_1x);
+            let resolved = super::resolve_optimal_local_remote_px(
+                (cur_pw, cur_ph),
+                (cur_lw, cur_lh),
+                is_builtin,
+                native_panel_px,
+            );
+            if resolved != (cur_pw, cur_ph) {
+                tracing::info!(
+                    "检测到 macOS 外接屏处于虚拟超采 HiDPI (display_id={}, backing={}×{}, logical={}×{}, native={:?})，远控本机适配采用真实物理像素 {}×{}",
+                    did,
+                    cur_pw,
+                    cur_ph,
+                    cur_lw,
+                    cur_lh,
+                    native_panel_px,
+                    resolved.0,
+                    resolved.1
+                );
+            }
+            resolved
         }
     }
 
@@ -1689,20 +1836,68 @@ mod tests {
         assert_eq!((m2.width, m2.height), (2560, 1440));
     }
 
+    #[test]
+    fn resolve_optimal_local_remote_px_unwraps_virtual_external_hidpi_to_physical_panel() {
+        // 物理 2K 外接屏开启 macOS 5K HiDPI (2560x1440 @ 2x -> backing 5120x2880)：应还原真实物理 2560x1440
+        assert_eq!(
+            resolve_optimal_local_remote_px((5120, 2880), (2560, 1440), false, Some((2560, 1440))),
+            (2560, 1440)
+        );
+        // 物理 2K 外接屏开启 4K HiDPI (1920x1080 @ 2x -> backing 3840x2160)：同样还原物理 2560x1440
+        assert_eq!(
+            resolve_optimal_local_remote_px((3840, 2160), (1920, 1080), false, Some((2560, 1440))),
+            (2560, 1440)
+        );
+        // 真 4K 外接屏跑 1080p@2x (backing 3840x2160)：保持原生 4K
+        assert_eq!(
+            resolve_optimal_local_remote_px((3840, 2160), (1920, 1080), false, Some((3840, 2160))),
+            (3840, 2160)
+        );
+        // 真 4K 外接屏跑缩放 2K@2x (backing 5120x2880)：回落至物理原生 4K
+        assert_eq!(
+            resolve_optimal_local_remote_px((5120, 2880), (2560, 1440), false, Some((3840, 2160))),
+            (3840, 2160)
+        );
+        // 真 5K Studio Display (native 5120x2880)：保持原生 5K
+        assert_eq!(
+            resolve_optimal_local_remote_px((5120, 2880), (2560, 1440), false, Some((5120, 2880))),
+            (5120, 2880)
+        );
+        // MacBook 内置 Retina 屏（更多空间 3420x2214）：保持当前 Retina 缓冲分辨率
+        assert_eq!(
+            resolve_optimal_local_remote_px((3420, 2214), (1710, 1107), true, Some((2880, 1864))),
+            (3420, 2214)
+        );
+        // 非 HiDPI 普通外接屏：原样返回
+        assert_eq!(
+            resolve_optimal_local_remote_px((2560, 1440), (2560, 1440), false, Some((2560, 1440))),
+            (2560, 1440)
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_read_only_display_modes_include_hidpi_native_mode() {
         let ctrl = DisplaySessionController::new((1920, 1080));
         let snap = ctrl.snapshot((1920, 1080));
+        let main_id = unsafe { macos_disp::CGMainDisplayID() };
+        let resolved = resolve_local_monitor_remote_px(
+            main_id,
+            (snap.current_width, snap.current_height),
+        );
         println!(
-            "[macOS Display Control Verified] current={}x{} @ {}Hz | scale={}% | avail_scales={:?} | avail_modes={}",
+            "[macOS Display Control Verified] main_id={} current={}x{} @ {}Hz | scale={}% | resolved_remote={}x{} | avail_scales={:?} | avail_modes={}",
+            main_id,
             snap.current_width,
             snap.current_height,
             snap.current_refresh_hz,
             snap.current_scale_percent,
+            resolved.0,
+            resolved.1,
             snap.available_scales,
             snap.available_modes.len(),
         );
+        assert!(resolved.0 >= 800 && resolved.1 >= 600);
         assert!(snap.current_width >= 800 && snap.current_height >= 600);
         assert!(
             snap.available_modes

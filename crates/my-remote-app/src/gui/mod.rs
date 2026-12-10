@@ -50,6 +50,36 @@ pub fn is_light_theme() -> bool {
     theme::is_light()
 }
 
+/// 查询当前远控窗口所在显示器的最优本机适配分辨率（带缓存，避免每帧触发系统显示枚举）：
+/// - macOS 外接 2K 屏开 5K HiDPI 时，自动解析为真实物理面板像素 `2560×1440`；
+/// - MacBook 内置 Retina 屏及 Windows / Linux 保持当前物理/Retina 像素。
+fn resolve_session_local_monitor_px(
+    window: &Window,
+    cache: &mut Option<(u32, (u32, u32), (u32, u32))>,
+) -> Option<(u32, u32)> {
+    let monitor = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())?;
+    let backing_px = (monitor.size().width, monitor.size().height);
+    #[cfg(target_os = "macos")]
+    let display_id = {
+        use winit::platform::macos::MonitorHandleExtMacOS;
+        monitor.native_id()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let display_id = 0u32;
+
+    if let Some((cid, cback, cresolved)) = *cache {
+        if cid == display_id && cback == backing_px {
+            return Some(cresolved);
+        }
+    }
+    let resolved =
+        my_remote_media::display_control::resolve_local_monitor_remote_px(display_id, backing_px);
+    *cache = Some((display_id, backing_px, resolved));
+    Some(resolved)
+}
+
 /// 纯逻辑判定：连入远端设备且收到虚拟显示器状态后，是否应自动启用/适配高分虚拟屏并匹配主控端当前显示器物理像素分辨率：
 /// 1. 若用户为该设备开启了「连接自动仅用虚拟屏」：物理屏在线 (`Off`) 时自动切入独占高分虚拟屏；
 /// 2. 若远端无实体屏/物理关屏触发了无头自动虚拟屏 (`AutoFallback`，Parsec VDD 出厂默认 1080p)：
@@ -1590,11 +1620,10 @@ impl HybridGuiController {
 
                     let raw_input = sess.egui_state.take_egui_input(&sess.window);
                     let is_fullscreen = sess.window.fullscreen().is_some();
-                    let local_monitor_px = sess
-                        .window
-                        .current_monitor()
-                        .or_else(|| sess.window.primary_monitor())
-                        .map(|m| (m.size().width, m.size().height));
+                    let local_monitor_px = resolve_session_local_monitor_px(
+                        &sess.window,
+                        &mut sess.ui_state.cached_local_monitor_px,
+                    );
                     if !sess.ui_state.auto_vdd_triggered
                         && sess.ui_state.remote_monitor_id.is_none()
                         && local_monitor_px.is_some()

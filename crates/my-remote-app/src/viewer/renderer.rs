@@ -899,4 +899,43 @@ mod tests {
         };
         let _shader = device.create_shader_module(wgpu::include_wgsl!("pixels.wgsl"));
     }
+
+    #[test]
+    fn sharp_bilinear_formula_is_exact_at_integer_hidpi_scales_and_smooth_on_downscale() {
+        fn sharp_bilinear_1d(px: f32, scale: f32) -> f32 {
+            let eff = scale.max(1.0);
+            let rel = px - 0.5;
+            let base = rel.floor();
+            let f = rel - base;
+            let sharp_f = ((f - 0.5) * eff + 0.5).clamp(0.0, 1.0);
+            base + sharp_f + 0.5
+        }
+
+        // 2x HiDPI (2560x1440 -> 5120x2880): 每个源像素的 2 个子像素必须精确命中源像素中心 k + 0.5，零串色！
+        for k in 0..16 {
+            let left_sub = ((2 * k) as f32 + 0.5) / 2.0;
+            let right_sub = ((2 * k + 1) as f32 + 0.5) / 2.0;
+            assert!((sharp_bilinear_1d(left_sub, 2.0) - (k as f32 + 0.5)).abs() < 1e-6);
+            assert!((sharp_bilinear_1d(right_sub, 2.0) - (k as f32 + 0.5)).abs() < 1e-6);
+        }
+
+        // 3x HiDPI: 3 个子像素全部精确命中源像素中心 k + 0.5
+        for k in 0..8 {
+            for sub in 0..3 {
+                let p = ((3 * k + sub) as f32 + 0.5) / 3.0;
+                assert!((sharp_bilinear_1d(p, 3.0) - (k as f32 + 0.5)).abs() < 1e-5);
+            }
+        }
+
+        // 缩小 (0.5x): 退回恒等映射（标准双线性，不产生下采样锯齿）
+        for &p in &[0.25f32, 0.75, 1.33, 5.8] {
+            assert!((sharp_bilinear_1d(p, 0.5) - p).abs() < 1e-6);
+        }
+
+        // 窗口化非整数放大 (1.95x): 像素内部中心保持无串色，边界保留平滑过渡
+        let interior = sharp_bilinear_1d(5.6, 1.95);
+        assert!((interior - 5.5).abs() < 1e-6);
+        let boundary = sharp_bilinear_1d(6.0, 1.95);
+        assert!((boundary - 6.0).abs() < 1e-6);
+    }
 }

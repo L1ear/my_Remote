@@ -44,14 +44,32 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
     );
 }
 
+/// HiDPI 锐利像素缩放（Sharp-Bilinear / Texel-Edge AA）：
+/// - 放大（scale > 1.0）时仅在相邻源像素交界的 1 个目标像素宽内做抗锯齿，像素内部 100% 保持锐利无串色；
+///   * 在 2× / 3× 等整数倍放大（如物理 2K 屏开 macOS 5K HiDPI 跑 2K 远端）数学等价于精确像素复制，彻底根除双线性二次发糊；
+///   * 在 1.33× / 1.85× / 1.95× 等窗口化小数倍放大时文字边缘依然锐利清晰；
+/// - 缩小（scale <= 1.0）时 `eff_scale = 1.0`，自动退回标准双线性采样避免下采样锯齿。
+fn sharp_bilinear_px(px: vec2<f32>, scale: vec2<f32>) -> vec2<f32> {
+    let eff_scale = max(scale, vec2<f32>(1.0, 1.0));
+    let rel = px - vec2<f32>(0.5, 0.5);
+    let base = floor(rel);
+    let f = rel - base;
+    let sharp_f = clamp(
+        (f - vec2<f32>(0.5, 0.5)) * eff_scale + vec2<f32>(0.5, 0.5),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+    );
+    return base + sharp_f + vec2<f32>(0.5, 0.5);
+}
+
 @fragment fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let desk_dims = max(vp.desktop_size, vec2<f32>(1.0, 1.0));
     let lossless_dims = vec2<i32>(textureDimensions(desktop_lossless));
     let mask_dims = vec2<i32>(textureDimensions(tile_mask));
+    let y_dims = max(vec2<f32>(textureDimensions(video_y)), vec2<f32>(1.0, 1.0));
 
     var in_bounds = true;
     var desktop_px = vec2<f32>(0.0, 0.0);
-    var exact_1to1 = false;
 
     // 统一视口映射公式：同时支持 Fit / Stretch / 1:1 / 任意自由倍率缩放 + 居中 + 超屏平移
     let local = position.xy - vp.dst_origin + vp.pan_origin;
@@ -60,12 +78,18 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
     {
         in_bounds = false;
     }
-    let uv_fit = local / max(vp.dst_size, vec2<f32>(1.0, 1.0));
+    let safe_dst = max(vp.dst_size, vec2<f32>(1.0, 1.0));
+    let scale = safe_dst / desk_dims;
+    let nearest_int_scale = max(round(scale), vec2<f32>(1.0, 1.0));
+    // 1:1 或严格整数倍放大（如 2K 画面全屏渲染到 macOS 5K HiDPI 2× 画布）：
+    // 直接走无损像素直采 textureLoad，规避采样器双线性插值与系统缩回物理屏叠加导致的二次糊化。
+    let exact_int_scale = vp.mode == 1u
+        || (abs(vp.dst_size.x - desk_dims.x * nearest_int_scale.x) < 0.5
+            && abs(vp.dst_size.y - desk_dims.y * nearest_int_scale.y) < 0.5);
+
+    let uv_fit = local / safe_dst;
     desktop_px = uv_fit * desk_dims;
-    if vp.mode == 1u
-        || (abs(vp.dst_size.x - desk_dims.x) < 0.5 && abs(vp.dst_size.y - desk_dims.y) < 0.5)
-    {
-        exact_1to1 = true;
+    if vp.mode == 1u {
         desktop_px = local;
     }
 
@@ -123,9 +147,12 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
     // 注意：WGSL @builtin(position) 本身已处于像素中心 (x + 0.5, y + 0.5)，绝不可再叠加 +0.5，
     // 否则会造成 0.5px 偏移并对 NV12 动态层强行施加 2×2 双线性模糊！
     let uv = clamp(desktop_px / desk_dims, vec2<f32>(0.0), vec2<f32>(1.0));
-    let lossless_uv = clamp(lossless_px / desk_dims, vec2<f32>(0.0), vec2<f32>(1.0));
+    let sharp_lossless_px = sharp_bilinear_px(lossless_px, scale);
+    let lossless_uv = clamp(sharp_lossless_px / desk_dims, vec2<f32>(0.0), vec2<f32>(1.0));
+    let y_scale = safe_dst / y_dims;
+    let sharp_y_uv = clamp(sharp_bilinear_px(uv * y_dims, y_scale) / y_dims, vec2<f32>(0.0), vec2<f32>(1.0));
     let sampled_lossless = textureSample(desktop_lossless, linear_sampler, lossless_uv);
-    let y_raw = textureSample(video_y, linear_sampler, uv).r;
+    let y_raw = textureSample(video_y, linear_sampler, sharp_y_uv).r;
     let uv_raw = textureSample(video_uv, linear_sampler, uv).rg;
 
     if !in_bounds {
@@ -135,7 +162,7 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
     }
 
     if mask > 0.5 || vp.has_video == 0u {
-        if exact_1to1 {
+        if exact_int_scale {
             let px = clamp(
                 vec2<i32>(floor(desktop_px)),
                 vec2<i32>(0, 0),

@@ -374,6 +374,8 @@ pub struct UiLocalState {
     /// 已同步到悬浮提示气泡的最新远端显示/虚拟屏通知（避免重复弹出）
     pub last_seen_display_notice: Option<String>,
     pub last_seen_vdd_notice: Option<String>,
+    /// 缓存当前所在本机显示器的最优远控匹配分辨率：`(native_display_id, backing_px, resolved_px)`
+    pub cached_local_monitor_px: Option<(u32, (u32, u32), (u32, u32))>,
 }
 
 impl UiLocalState {
@@ -431,6 +433,7 @@ impl UiLocalState {
             session_toast: None,
             last_seen_display_notice: None,
             last_seen_vdd_notice: None,
+            cached_local_monitor_px: None,
         }
     }
 
