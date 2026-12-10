@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d1421">
+  <title>Lucidesk · 手机远控二维码预览</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #edf3ff;
+      background: #0d1421;
+      --muted: #a4b4cc;
+      --edge: #2a3952;
+      --panel: #152033;
+      --blue: #4585ff;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(ellipse at 19% 0%, #1a2e50, transparent 49%), #0d1421;
+    }
+    h1, h2, p, figure { margin: 0; }
+    button, a { font: inherit; }
+    button { cursor: pointer; }
+    :focus-visible { outline: 3px solid #93c1ff; outline-offset: 3px; }
+    [hidden] { display: none !important; }
+    .layout { max-width: 1200px; margin-inline: auto; padding: 33px 30px 46px; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 21px; }
+    .brand { display: flex; align-items: center; gap: 11px; font-size: 24px; font-weight: 700; letter-spacing: -.055em; }
+    .brand img { width: 36px; height: 36px; }
+    .location { color: var(--muted); font-size: 13px; }
+    .workspace { display: grid; grid-template-columns: minmax(0, 1fr) 282px; gap: 19px; align-items: start; }
+    .desktop {
+      padding: 25px;
+      border: 1px solid #314260;
+      border-radius: 23px;
+      background: linear-gradient(165deg, #18253a, #141e30 68%);
+      box-shadow: 0 20px 52px #030a175f, inset 0 1px 0 #ffffff0d;
+    }
+    h1 { font-size: clamp(25px, 4vw, 33px); font-weight: 730; letter-spacing: -.055em; }
+    .intro { margin-top: 7px; color: var(--muted); font-size: 14px; line-height: 1.6; }
+    .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 24px; }
+    .card {
+      display: grid;
+      grid-template-rows: auto auto 1fr auto auto;
+      min-width: 0;
+      padding: 15px;
+      border: 1px solid var(--edge);
+      border-radius: 16px;
+      background: #111b2b;
+    }
+    .card-p2p {
+      border-color: #4879cd;
+      background: radial-gradient(ellipse at 50% 22%, #214276, transparent 85%), #15243e;
+    }
+    .card-heading { font-size: 16px; font-weight: 700; letter-spacing: -.025em; }
+    .card-note { margin-top: 5px; min-height: 20px; color: var(--muted); font-size: 11px; line-height: 1.45; }
+    .qr-bay {
+      display: grid;
+      place-items: center;
+      justify-self: center;
+      width: min(100%, 144px);
+      aspect-ratio: 1;
+      margin: 15px 0 12px;
+      border: 1px dashed #536b8c;
+      border-radius: 12px;
+      color: #b9c8df;
+      background: #0d1625;
+      position: relative;
+    }
+    .qr-bay:has(img:not([hidden])) { background: #fff; border: 1px solid #fff; }
+    .qr-bay img { width: 100%; height: 100%; object-fit: contain; border-radius: 11px; }
+    .bay-empty { display: grid; justify-items: center; gap: 12px; padding-inline: 7px; text-align: center; font-size: 12px; }
+    .scan-icon {
+      width: 37px;
+      height: 37px;
+      --arm: 10px;
+      --stroke: 2px;
+      background:
+        linear-gradient(currentColor,currentColor) 0 0 / var(--arm) var(--stroke),
+        linear-gradient(currentColor,currentColor) 0 0 / var(--stroke) var(--arm),
+        linear-gradient(currentColor,currentColor) 100% 0 / var(--arm) var(--stroke),
+        linear-gradient(currentColor,currentColor) 100% 0 / var(--stroke) var(--arm),
+        linear-gradient(currentColor,currentColor) 0 100% / var(--arm) var(--stroke),
+        linear-gradient(currentColor,currentColor) 0 100% / var(--stroke) var(--arm),
+        linear-gradient(currentColor,currentColor) 100% 100% / var(--arm) var(--stroke),
+        linear-gradient(currentColor,currentColor) 100% 100% / var(--stroke) var(--arm);
+      background-repeat: no-repeat;
+    }
+    .scan-icon::after {
+      content: "";
+      display: block;
+      width: 19px;
+      height: 2px;
+      margin: 17px auto 0;
+      background: currentColor;
+    }
+    .card-caption { min-height: 36px; margin: 0 0 11px; color: #c2cfe1; font-size: 12px; line-height: 1.5; }
+    .actions { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
+    .button {
+      display: inline-flex;
+      min-height: 36px;
+      justify-content: center;
+      align-items: center;
+      padding: 7px 10px;
+      border: 1px solid #3a4d6a;
+      border-radius: 9px;
+      background: #1f2d43;
+      color: #edf3ff;
+      text-decoration: none;
+      font-size: 12px;
+      font-weight: 630;
+      line-height: 1.4;
+      white-space: nowrap;
+    }
+    .button:hover { background: #2b405f; }
+    .button:disabled { opacity: .45; cursor: not-allowed; }
+    .button.primary { background: #3670e2; border-color: #5a91f4; color: #fff; }
+    .button.primary:hover { background: #275fc9; }
+    .actions .button { flex: 1; }
+    .consent, .bound {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 14px;
+      padding: 12px 13px;
+      border: 1px solid var(--edge);
+      border-radius: 11px;
+      background: #17263b;
+      font-size: 13px;
+    }
+    .consent p, .bound p { line-height: 1.5; }
+    .desktop-status { margin-top: 14px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+    .phone {
+      color-scheme: light;
+      padding: 14px;
+      border: 1px solid #465879;
+      border-radius: 25px;
+      background: linear-gradient(155deg, #23344e, #19243a);
+    }
+    .phone h2 { margin: 0 2px 12px; font-size: 13px; font-weight: 600; color: #d2dff1; }
+    .phone-screen {
+      padding: 16px 12px;
+      min-height: 333px;
+      border: 1px solid #fff;
+      border-radius: 16px;
+      background: linear-gradient(145deg, #edf4ff, #f7f9fc 64%);
+      color: #172941;
+    }
+    .phone-brand { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 710; letter-spacing: -.05em; }
+    .phone-brand img { width: 33px; height: 33px; }
+    .phone-card {
+      margin-top: 17px;
+      padding: 15px 12px;
+      border: 1px solid #dbe6f7;
+      border-radius: 12px;
+      background: #fff;
+      min-height: 181px;
+    }
+    .phone-card .scan-icon { color: #346cdf; margin: 1px 0 12px; }
+    .phone-title { font-size: 17px; font-weight: 740; letter-spacing: -.04em; }
+    .phone-detail { margin-top: 7px; color: #475e7a; font-size: 12px; line-height: 1.65; }
+    .phone-controls { display: grid; gap: 7px; margin-top: 13px; }
+    .phone-controls .button { background: #ecf3ff; color: #234ca1; border-color: #dce8fa; }
+    .phone-controls .button:hover { background: #e1ebff; }
+    .phone-controls .button.primary { background: #245bc9; border-color: #245bc9; color: white; }
+    .phone-card[data-state="punching"] .scan-icon { color: #3372f3; }
+    .phone-card[data-state="direct"] .scan-icon, .phone-card[data-state="relay"] .scan-icon { color: #247458; }
+    .outcome-label { margin-top: 13px; color: #475e7a; font-size: 11px; }
+    .footnote { margin: 12px 2px 0; color: #bbc8de; font-size: 11px; line-height: 1.6; }
+    @media (max-width: 1010px) {
+      .layout { padding: 23px 19px 30px; }
+      .workspace { grid-template-columns: 1fr; }
+      .phone { max-width: 360px; width: 100%; justify-self: center; }
+    }
+    @media (max-width: 580px) {
+      .layout { padding: 16px 11px 26px; }
+      .desktop { padding: 16px; }
+      .brand { font-size: 21px; }
+      .brand img { width: 30px; height: 30px; }
+      .location { font-size: 11px; }
+      .cards { grid-template-columns: 1fr; gap: 10px; margin-top: 16px; }
+      .card { grid-template: repeat(3, auto) / minmax(0, 1fr) 110px; column-gap: 10px; }
+      .card-heading, .card-note, .card-caption, .actions { grid-column: 1; }
+      .qr-bay { grid-column: 2; grid-row: 1 / span 4; margin: 0; align-self: center; }
+      .card-caption { min-height: 0; margin: 5px 0 8px; }
+      .actions { grid-row: 4; }
+    }
+    @media (max-width: 350px) {
+      .card { grid-template-columns: minmax(0, 1fr) 83px; padding: 10px; }
+      .bay-empty { font-size: 10px; }
+      .bay-empty .scan-icon { width: 29px; height: 29px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="layout">
+    <header class="topbar">
+      <div class="brand"><img src="data:image/png;base64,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" alt="" width="36" height="36">Lucidesk</div>
+      <p class="location">设备 / 手机远控</p>
+    </header>
+    <div class="workspace">
+      <section class="desktop" aria-labelledby="title">
+        <h1 id="title">手机远控</h1>
+        <p class="intro">在 Lucidesk App 首页选「扫码连接」，扫描绑定或临时远控二维码。</p>
+        <div class="cards">
+          <section class="card">
+            <h2 class="card-heading">下载 Android App</h2>
+            <p class="card-note">用手机系统相机扫一扫</p>
+            <figure class="qr-bay"><img src="data:image/png;base64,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" alt="Lucidesk v0.11.0 Android APK 下载二维码"></figure>
+            <p class="card-caption">官方 APK · v0.11.0</p>
+            <div class="actions">
+              <a class="button" href="https://github.com/L1ear/my_Remote/releases/download/v0.11.0/my-remote-android.apk" target="_blank" rel="noopener">下载 APK</a>
+              <button class="button" id="copy-apk" type="button">复制链接</button>
+            </div>
+          </section>
+          <section class="card card-p2p" aria-labelledby="bind-heading">
+            <h2 class="card-heading" id="bind-heading">P2P 远控</h2>
+            <p class="card-note">首次授权绑定这台电脑</p>
+            <figure class="qr-bay">
+              <div class="bay-empty" id="bind-empty"><span class="scan-icon" aria-hidden="true"></span><span id="bind-empty-label">等待生成</span></div>
+              <img id="bind-qr" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAUgAAAFICAIAAAC9dvBkAAAFf0lEQVR42u3dwY0dNxBF0TeGt1o6A+cfkTPw0gG0UnADLFQV+5y1MGr9+RdsoETy53meAHf5w0cAwgaEDQgbEDYgbBA2IGxA2ICwAWGDsAFhA8IGhA0IGxA2CBsQNiBsQNiAsEHYgLABYQPCBoQNCBuEDQgbEDZQ58/qv+DXX3+v+CD++/efV8//9s9Pe863v6+3P+fU9+TU82/5vlmxAWGDsAFhA8IGhA0IG6ifY6dpjpdDc87qufHb5zw1V582365+/i3fNys2IGwQNiBsQNiAsAFhA31z7BTP/arnltX7sd/+/Op949X7orfPmbue34oNXsUBYQPCBoQNCBsQNsQc+3O6ztlO8Xy7eh5763ngVmxA2ICwAWGDsAFhA8IGYo6du+fbXfu3q/+9288Dt2IDwgaEDQgbEDYIGxA2EHPsfHNueWoO3HUP9vZ59a3fNys2CBsQNiBsQNiAsEHYQMyx03UvcT42f+6aM3ftY5+2792KDQgbEDYgbBA2IGxA2EC5n+d5fAqZN/+8da576vxz541bsUHYgLABYQPCBoQNCBtiP3Z675Gu3t+b5fPbrvO93z5/9b932jnkXfvhrdjgVRwQNiBsQNiAsEHYQOzHTvW+3+q535a56JbPefv56lu+t1Zs8CoOCBsQNiBsQNiAsCH2Y6drf3LXPt6ue6er5+rb79Ounidvv3/big1exQFhA8IGhA0IG4QNxBw7W84DPzWP7Zrrbt8/3DXv/dr921Zs8CoOCBsQNiBsQNggbCDm2Jm2L/prc93q+Xb1Pm3nh1uxAWGDsAFhA8IGhA0IG0jz/dhdc8hpc+lT51dvv2d7+/3Y5tiAsAFhA8IGYQPCBoQNZM0cO8POLU/xHHLa/uotc/tpP2fafnUrNiBsEDYgbEDYgLABYUPMseMe7Dv2J0/73KadB+5+bEDYgLABYQPCBmEDwgbifuzccc/zqefc8jzb5/NWbEDYgLABYQPCBoQNwgZiP3Z69+t27btO0/8L2HKfc/X54dXfny2fsxUbvIoDwgaEDQgbEDYIG4j92OmaD087X3raPclb5rpdv8dpvy8rNiBsEDYgbEDYgLABYQN954p37X9++zzT5py37ks/dY76177PVmzwKg4IGxA2IGxA2ICwIebYqZ6Ldt3PvP0c9bd/vvrv3bLfPpfu97Zig1dxQNiAsAFhA8IGYQNxP3aq55DTzveedp75tPuos/x+7Gn3t1uxAWGDsAFhA8IGhA0IG2KO3Wb7fuxT+5ar59hbnnP7PeHm2ICwAWGDsAFhA8IGhA3kc3PsDJsDuwd71+/FHBvwKg4IGxA2IGwQNiBsIO7Hzsw5+dt7pKvnmV37paftb6++X33a982KDQgbhA0IGxA2IGxA2MC8/djTVN/nPG2ePG2O/bV93VZsQNggbEDYgLABYQPCBr63HzvFc9Fb7w8/9flUz8mnzZOt2ICwAWGDsAFhA8IGhA1k3Bw7w+bGXfurp537/fYcdf8f4ez3xLnigLABYYOwAWEDwgaEDWTcHDvDzsc+NQc+9ee3z2ndu27FBoQNCBuEDQgbEDYgbCCXzLGzZH/vqfOuUzxXn3bf9an9yV3/j2DLueVWbPAqDggbEDYgbEDYIGwg5tgx307rXLd6Ply9X716/nzrve5WbPAqDggbEDYgbEDYgLAh5ti59X7jXHrudPU57dXnpU/7OVZsQNiAsAFhg7ABYQPCBnLtHHvLftfqOfCp/cld+6i337NdPa/uOofcig1exQFhA8IGhA0IG4QNLPbzPI9PAazYgLABYQPCBoQNwgaEDQgbEDYgbBA2IGxA2ICwAWEDwgZhA8IGhA0IGxA2CBsQNiBsQNiAsAFhg7ABYQPCBoQN/F+/AT927NvECPe0AAAAAElFTkSuQmCC" alt="设备绑定演示二维码" hidden>
+            </figure>
+            <p class="card-caption" id="bind-caption">以后可从已绑定设备列表直接重连。</p>
+            <div class="actions">
+              <button class="button primary" id="bind-generate" type="button">生成绑定二维码</button>
+              <button class="button primary" id="bind-scan" type="button" hidden>模拟手机扫码</button>
+              <button class="button" id="bind-cancel" type="button" hidden>取消</button>
+            </div>
+          </section>
+          <section class="card" aria-labelledby="once-heading">
+            <h2 class="card-heading" id="once-heading">临时远控</h2>
+            <p class="card-note">授权一次，结束后失效</p>
+            <figure class="qr-bay">
+              <div class="bay-empty" id="once-empty"><span class="scan-icon" aria-hidden="true"></span><span id="once-empty-label">等待生成</span></div>
+              <img id="once-qr" src="data:image/png;base64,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" alt="一次性远控演示二维码" hidden>
+            </figure>
+            <p class="card-caption" id="once-caption">电脑确认后开始本次会话。</p>
+            <div class="actions">
+              <button class="button" id="once-generate" type="button">生成临时二维码</button>
+              <button class="button primary" id="once-scan" type="button" hidden>模拟手机扫码</button>
+              <button class="button" id="once-cancel" type="button" hidden>取消</button>
+            </div>
+          </section>
+        </div>
+        <div class="consent" id="consent" hidden>
+          <p id="consent-text"></p>
+          <div class="actions">
+            <button class="button" type="button" id="deny">拒绝</button>
+            <button class="button primary" type="button" id="approve">允许并连接</button>
+          </div>
+        </div>
+        <div class="bound" id="bound" hidden>
+          <p>已绑定手机 · 可在此撤销授权</p>
+          <button class="button" type="button" id="revoke">解除绑定</button>
+        </div>
+        <p class="desktop-status" id="desktop-status" role="status">两个远控二维码均为一次性邀请。手机扫码后，由这台电脑确认授权。</p>
+      </section>
+
+      <aside class="phone" aria-labelledby="phone-heading">
+        <h2 id="phone-heading">手机端流程预览</h2>
+        <div class="phone-screen">
+          <div class="phone-brand"><img src="data:image/png;base64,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" alt="" width="33" height="33">Lucidesk</div>
+          <section class="phone-card" id="phone-card" aria-live="polite">
+            <div class="scan-icon" aria-hidden="true"></div>
+            <p class="phone-title" id="phone-title"></p>
+            <p class="phone-detail" id="phone-detail"></p>
+            <p class="outcome-label" id="outcome-label" hidden>选择要预览的连接结果</p>
+            <div class="phone-controls">
+              <button class="button primary" id="direct" type="button" hidden>模拟 P2P 成功</button>
+              <button class="button" id="failed" type="button" hidden>模拟打洞失败</button>
+              <button class="button primary" id="retry" type="button" hidden>重试 P2P</button>
+              <button class="button" id="relay" type="button" hidden>模拟改用中继</button>
+              <button class="button" id="disconnect" type="button" hidden>断开</button>
+              <button class="button primary" id="reconnect" type="button" hidden>连接已绑定电脑</button>
+            </div>
+          </section>
+        </div>
+        <p class="footnote">远控和授权流程为演示。下载二维码可用。</p>
+      </aside>
+    </div>
+  </main>
+  <script>
+    const byId = id => document.getElementById(id);
+    const states = {
+      ready: ["扫码连接", "生成远控二维码，再点「模拟手机扫码」。"],
+      approval: ["等待电脑确认", "电脑确认后，App 会自动完成配置并尝试跨网 P2P。"],
+      punching: ["正在尝试 P2P 直连", "正在与电脑交换连接信息，尝试穿过两端 NAT。"],
+      direct: ["已连接 · P2P 直连", "远控画面会自动横屏铺满。"],
+      failed: ["P2P 未连通", "可以重试直连，或在有可用中继时继续连接。"],
+      relay: ["已连接 · 中继", "远控画面会自动横屏铺满。"],
+      denied: ["电脑拒绝了连接", "重新生成二维码后可以再次发起。"],
+      saved: ["已绑定设备", "以后在设备列表选中这台电脑，即可再次发起连接。"]
+    };
+    const invite = {
+      bind: {expires: 0, consumed: false, note: "以后可从已绑定设备列表直接重连。"},
+      once: {expires: 0, consumed: false, note: "电脑确认后开始本次会话。"}
+    };
+    let pending = null;
+    let session = null;
+    let bound = false;
+    let stage = "ready";
+    const defaultStatus = "两个远控二维码均为一次性邀请。手机扫码后，由这台电脑确认授权。";
+    const setStatus = text => { byId("desktop-status").textContent = text; };
+
+    function showStage(next) {
+      stage = next;
+      byId("phone-card").dataset.state = stage;
+      byId("phone-title").textContent = states[stage][0];
+      byId("phone-detail").textContent = states[stage][1];
+      const probing = stage === "punching";
+      const failing = stage === "failed";
+      byId("outcome-label").hidden = !probing;
+      byId("direct").hidden = !probing;
+      byId("failed").hidden = !probing;
+      byId("retry").hidden = !failing;
+      byId("relay").hidden = !failing;
+      byId("disconnect").hidden = !["direct", "relay", "failed", "punching"].includes(stage);
+      byId("reconnect").hidden = stage !== "saved";
+    }
+
+    function renderCodes() {
+      for (const [type, code] of Object.entries(invite)) {
+        const seconds = Math.max(0, Math.ceil((code.expires - Date.now()) / 1000));
+        const visible = seconds > 0 && !code.consumed;
+        const remaining = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" +
+          String(seconds % 60).padStart(2, "0");
+        const label = code.consumed ? "已使用" : code.expires ? "已过期" : "等待生成";
+        byId(type + "-qr").hidden = !visible;
+        byId(type + "-empty").hidden = visible;
+        byId(type + "-empty-label").textContent = label;
+        byId(type + "-caption").textContent = visible ? "App 内扫码 · " + remaining + " 内有效" : code.note;
+        byId(type + "-generate").hidden = visible;
+        byId(type + "-generate").disabled = Boolean(pending || session);
+        byId(type + "-scan").hidden = !visible;
+        byId(type + "-scan").disabled = Boolean(pending || session);
+        byId(type + "-cancel").hidden = !visible;
+      }
+      byId("consent").hidden = !pending;
+      byId("bound").hidden = !bound;
+    }
+
+    for (const [type, code] of Object.entries(invite)) {
+      byId(type + "-generate").addEventListener("click", () => {
+        code.expires = Date.now() + 5 * 60 * 1000;
+        code.consumed = false;
+        setStatus(type === "bind" ? "绑定二维码已生成。用 Lucidesk App 扫描。" : "临时远控二维码已生成。仅用于本次邀请。");
+        renderCodes();
+      });
+      byId(type + "-cancel").addEventListener("click", () => {
+        code.expires = 0;
+        setStatus(defaultStatus);
+        renderCodes();
+      });
+      byId(type + "-scan").addEventListener("click", () => {
+        if (pending || session || code.expires <= Date.now() || code.consumed) return;
+        code.consumed = true;
+        pending = type;
+        byId("consent-text").textContent = type === "bind"
+          ? "Lucidesk Android 请求绑定并控制这台电脑"
+          : "Lucidesk Android 请求临时控制这台电脑";
+        setStatus("扫码请求已收到。");
+        showStage("approval");
+        renderCodes();
+      });
+    }
+
+    byId("approve").addEventListener("click", () => {
+      if (!pending) return;
+      session = pending;
+      if (session === "bind") bound = true;
+      pending = null;
+      setStatus("已确认授权。正在尝试跨网连接。");
+      showStage("punching");
+      renderCodes();
+    });
+    byId("deny").addEventListener("click", () => {
+      pending = null;
+      setStatus("已拒绝本次连接请求。");
+      showStage("denied");
+      renderCodes();
+    });
+    byId("direct").addEventListener("click", () => {
+      setStatus("已建立加密 P2P 直连。");
+      showStage("direct");
+    });
+    byId("failed").addEventListener("click", () => {
+      setStatus("未建立 P2P 直连，等待手机选择下一步。");
+      showStage("failed");
+    });
+    byId("retry").addEventListener("click", () => showStage("punching"));
+    byId("relay").addEventListener("click", () => {
+      setStatus("已通过中继连接。");
+      showStage("relay");
+    });
+    byId("disconnect").addEventListener("click", () => {
+      session = null;
+      setStatus("本次远控已断开。");
+      showStage(bound ? "saved" : "ready");
+      renderCodes();
+    });
+    byId("reconnect").addEventListener("click", () => {
+      if (!bound) return;
+      session = "bind";
+      setStatus("已绑定手机正在重新连接。");
+      showStage("punching");
+      renderCodes();
+    });
+    byId("revoke").addEventListener("click", () => {
+      bound = false;
+      if (session === "bind") session = null;
+      setStatus("已解除手机绑定。");
+      if (!session) showStage(pending ? "approval" : "ready");
+      renderCodes();
+    });
+    byId("copy-apk").addEventListener("click", async event => {
+      const url = event.currentTarget.previousElementSibling.href;
+      try {
+        await navigator.clipboard.writeText(url);
+        setStatus("已复制官方 APK 下载地址。");
+      } catch {
+        setStatus("允许访问剪贴板后可复制，也可点击下载 APK。");
+      }
+    });
+
+    showStage("ready");
+    renderCodes();
+    setInterval(renderCodes, 1000);
+  </script>
+</body>
+</html>
