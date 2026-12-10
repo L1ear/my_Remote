@@ -504,7 +504,6 @@ impl ActiveSessionWindow {
         }
 
         let window = Arc::new(wb.build(target)?);
-        webview_hub::configure_macos_unified_titlebar(&window, true);
         sync_window_theme(&window, appearance.theme_mode, appearance.effective_light());
 
         let mut renderer = rt.block_on(renderer::Renderer::new_shell(window.clone()))?;
@@ -2601,6 +2600,10 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                             }
                         }
                         WindowEvent::Resized(_) => {
+                            webview_hub::set_macos_toolbar_visible(
+                                &app.hub_window,
+                                app.hub_window.fullscreen().is_none(),
+                            );
                             app.webview_hub.sync_window_metrics(&app.hub_window);
                             let now_max = app.hub_window.is_maximized();
                             if now_max != app.hub_maximized {

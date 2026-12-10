@@ -494,14 +494,18 @@ impl PlatformDisplayBackend {
             }
 
             // 动态切换（不写入永久注册表，系统异常重启自动恢复原分辨率；且立即生效于物理屏与虚拟屏）
+            const CDS_RESET_FLAG: CDS_TYPE = CDS_TYPE(0x4000_0000);
             let mut res = ChangeDisplaySettingsExW(dev, Some(&target), None, CDS_TYPE(0), None);
             if res != DISP_CHANGE_SUCCESSFUL && (target.dmFields.0 & DM_DISPLAYFREQUENCY.0) != 0 {
                 target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
                 res = ChangeDisplaySettingsExW(dev, Some(&target), None, CDS_TYPE(0), None);
             }
             if res != DISP_CHANGE_SUCCESSFUL {
+                res = ChangeDisplaySettingsExW(dev, Some(&target), None, CDS_RESET_FLAG, None);
+            }
+            if res != DISP_CHANGE_SUCCESSFUL {
                 // 兜底：使用完全零初始化的干净 DEVMODEW，消除旧非原生分辨率残留的 dmDisplayFixedOutput (GPU 拉伸/居中) 冲突
-                let mut clean_dm = DEVMODEW {
+                let clean_dm = DEVMODEW {
                     dmSize: std::mem::size_of::<DEVMODEW>() as u16,
                     dmPelsWidth: width,
                     dmPelsHeight: height,
@@ -509,12 +513,25 @@ impl PlatformDisplayBackend {
                     ..Default::default()
                 };
                 res = ChangeDisplaySettingsExW(dev, Some(&clean_dm), None, CDS_TYPE(0), None);
-                let _ = &mut clean_dm;
+                if res != DISP_CHANGE_SUCCESSFUL {
+                    res = ChangeDisplaySettingsExW(dev, Some(&clean_dm), None, CDS_RESET_FLAG, None);
+                }
+                if res != DISP_CHANGE_SUCCESSFUL && active_dev.is_some() {
+                    // 最终兜底：针对主屏传 NULL 设备名，兼容部分 IddCx 虚拟屏刚切换拓扑时的设备名过渡态
+                    res = ChangeDisplaySettingsExW(
+                        windows::core::PCWSTR::null(),
+                        Some(&clean_dm),
+                        None,
+                        CDS_RESET_FLAG,
+                        None,
+                    );
+                }
             }
             anyhow::ensure!(
                 res == DISP_CHANGE_SUCCESSFUL,
-                "ChangeDisplaySettingsExW 返回错误码 {}",
-                res.0
+                "ChangeDisplaySettingsExW 返回错误码 {} (desktop={:?})",
+                res.0,
+                crate::win_desktop::query_input_desktop_name()
             );
             tracing::info!(
                 "已实时切换 Windows 主显示器分辨率 -> {}×{} @ {}Hz",

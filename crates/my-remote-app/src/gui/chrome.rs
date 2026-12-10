@@ -16,7 +16,10 @@ use egui::{
 use my_remote_proto::LinkMode;
 use winit::window::ResizeDirection;
 
-/// 窗口化远控时的统一状态标题栏高度（对齐 Apple 40px toolbar）
+/// 窗口化远控时的统一状态标题栏高度（macOS 无 NSToolbar 原生 32pt 标题栏配 34pt 居中对齐红绿灯，避免全屏白条；Win/Linux 40pt）
+#[cfg(target_os = "macos")]
+pub const SESSION_BAR_H: f32 = 34.0;
+#[cfg(not(target_os = "macos"))]
 pub const SESSION_BAR_H: f32 = 40.0;
 
 #[allow(dead_code)]
@@ -145,7 +148,7 @@ pub fn render_session_bar(
             drag_region(ui, bar_rect, "session_bar", ui_state);
 
             let cy = snap(bar_rect.center().y, ppp);
-            let left_pad = if CHROME == Chrome::Mac { 84.0 } else { 14.0 };
+            let left_pad = if CHROME == Chrome::Mac { 78.0 } else { 14.0 };
             let right_pad = match CHROME {
                 Chrome::Windows => WIN_BTN_W * 3.0 + 10.0,
                 Chrome::Linux => GNOME_SESSION_BTN * 3.0 + GNOME_GAP * 2.0 + GNOME_PAD + 12.0,

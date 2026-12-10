@@ -27,6 +27,134 @@ use my_remote_proto::{
     VirtualDisplayAction, VirtualDisplayMode,
 };
 
+/// 分辨率列表中可选择的条目（包含远端当前显示器原生模式 + 虚拟屏自动适配预设）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectableDisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    /// 当前显示器原生列表不支持该分辨率；点击后自动切换至虚拟屏并适配
+    pub via_virtual_display: bool,
+}
+
+/// 远端是否具备「遇到不支持分辨率时自动切至虚拟屏」的能力
+pub(crate) fn can_auto_switch_via_vdd(info: &ConnectedSessionInfo) -> bool {
+    !info.assisted
+        && !info.view_only
+        && info
+            .virtual_display_state
+            .as_ref()
+            .is_some_and(|v| v.supported && v.driver_ready && !v.driver_installing)
+}
+
+/// 组装 HUD 分辨率面板的可选条目：
+/// - 保留远端当前显示器原生模式；
+/// - 当远端虚拟屏驱动就绪时，自动补充本机分辨率与常用 4K / 2.5K(16:10) / 2K / 1200p / 1080p 预设，
+///   标记 `via_virtual_display = true`，用户点击任意当前屏不支持的分辨率即可自动切虚拟屏适配并弹窗提示。
+pub(crate) fn build_selectable_display_modes(
+    ds: &RemoteDisplayState,
+    local_monitor_px: Option<(u32, u32)>,
+    vdd_can_auto_switch: bool,
+) -> Vec<SelectableDisplayMode> {
+    let mut modes: Vec<SelectableDisplayMode> = Vec::with_capacity(ds.available_modes.len() + 6);
+    for m in &ds.available_modes {
+        if let Some(existing) = modes
+            .iter_mut()
+            .find(|x| x.width == m.width && x.height == m.height)
+        {
+            if m.refresh_hz > existing.refresh_hz {
+                existing.refresh_hz = m.refresh_hz;
+            }
+        } else {
+            modes.push(SelectableDisplayMode {
+                width: m.width,
+                height: m.height,
+                refresh_hz: m.refresh_hz,
+                via_virtual_display: false,
+            });
+        }
+    }
+
+    if vdd_can_auto_switch {
+        let mut virtual_presets: Vec<(u32, u32)> = Vec::with_capacity(6);
+        if let Some((mw, mh)) = local_monitor_px {
+            if (800..=7680).contains(&mw) && (600..=4320).contains(&mh) {
+                virtual_presets.push((mw, mh));
+            }
+        }
+        virtual_presets.extend_from_slice(&[
+            (3840, 2160),
+            (2560, 1600),
+            (2560, 1440),
+            (1920, 1200),
+            (1920, 1080),
+        ]);
+        for (pw, ph) in virtual_presets {
+            if !modes.iter().any(|m| m.width == pw && m.height == ph) {
+                modes.push(SelectableDisplayMode {
+                    width: pw,
+                    height: ph,
+                    refresh_hz: 60,
+                    via_virtual_display: true,
+                });
+            }
+        }
+    }
+
+    modes.sort_by(|a, b| {
+        let area_a = u64::from(a.width) * u64::from(a.height);
+        let area_b = u64::from(b.width) * u64::from(b.height);
+        area_b
+            .cmp(&area_a)
+            .then_with(|| b.width.cmp(&a.width))
+            .then_with(|| b.height.cmp(&a.height))
+    });
+    modes
+}
+
+fn is_warning_notice(msg: &str) -> bool {
+    msg.starts_with('⚠')
+        || msg.contains("失败")
+        || msg.contains("无法")
+        || msg.contains("单一分辨率")
+        || msg.contains("未安装")
+        || (msg.contains("不支持") && !msg.contains("已自动切换至虚拟屏"))
+}
+
+/// 将远端下发的最新分辨率/虚拟屏状态提示同步为会话悬浮弹窗，确保用户第一时间获知自动切虚拟屏或失败原因
+pub(crate) fn sync_session_notices(ui_state: &mut UiLocalState, info: &ConnectedSessionInfo) {
+    let cur_disp = info
+        .display_state
+        .as_ref()
+        .and_then(|d| d.last_notice.clone())
+        .filter(|s| !s.trim().is_empty());
+    let cur_vdd = info
+        .virtual_display_state
+        .as_ref()
+        .and_then(|v| v.last_notice.clone())
+        .filter(|s| !s.trim().is_empty());
+
+    if cur_disp != ui_state.last_seen_display_notice {
+        ui_state.last_seen_display_notice = cur_disp.clone();
+        if let Some(msg) = cur_disp {
+            let warn = is_warning_notice(&msg);
+            ui_state.push_session_toast(msg, warn);
+            if cur_vdd != ui_state.last_seen_vdd_notice {
+                ui_state.last_seen_vdd_notice = cur_vdd;
+            }
+            return;
+        }
+    }
+
+    if cur_vdd != ui_state.last_seen_vdd_notice {
+        ui_state.last_seen_vdd_notice = cur_vdd.clone();
+        if let Some(msg) = cur_vdd {
+            let warn = is_warning_notice(&msg);
+            ui_state.push_session_toast(msg, warn);
+        }
+    }
+}
+
 /// 纯逻辑判定：在悬浮窗点击「适配本机 {mw}×{mh}」时，若远端当前显示器不支持该分辨率
 /// 且远端虚拟显示器驱动已就绪，则直接路由至「仅用虚拟屏」精确适配，避免物理屏降级模糊。
 pub(crate) fn should_route_match_local_via_vdd(
@@ -34,7 +162,7 @@ pub(crate) fn should_route_match_local_via_vdd(
     ds: &RemoteDisplayState,
     local_px: (u32, u32),
 ) -> bool {
-    if info.assisted || info.view_only {
+    if !can_auto_switch_via_vdd(info) {
         return false;
     }
     let (mw, mh) = local_px;
@@ -45,12 +173,7 @@ pub(crate) fn should_route_match_local_via_vdd(
         .available_modes
         .iter()
         .any(|m| m.width == mw && m.height == mh);
-    if exact_supported {
-        return false;
-    }
-    info.virtual_display_state
-        .as_ref()
-        .is_some_and(|v| v.supported && v.driver_ready && !v.driver_installing)
+    !exact_supported
 }
 use std::time::Duration;
 
@@ -722,7 +845,150 @@ pub fn render_remote_hud(
         render_clipboard_progress_pill(ctx, work_screen, hud_rect, prog, popover_open, ppp);
     }
 
+    sync_session_notices(ui_state, info);
+    render_session_toast_pill(
+        ctx,
+        work_screen,
+        hud_rect,
+        ui_state,
+        ui_state.hud.any_popover_open(),
+        info.clipboard_transfer.is_some(),
+        ppp,
+    );
+
     apply_remote_cursor(ctx, info, ui_state);
+}
+
+const SESSION_TOAST_DURATION: Duration = Duration::from_millis(5500);
+const SESSION_TOAST_FADE: Duration = Duration::from_millis(500);
+
+fn render_session_toast_pill(
+    ctx: &egui::Context,
+    screen: Rect,
+    hud_rect: Rect,
+    ui_state: &mut UiLocalState,
+    popover_open: bool,
+    has_clipboard_pill: bool,
+    ppp: f32,
+) {
+    let Some((msg, is_warning, created_at)) = ui_state.session_toast.clone() else {
+        return;
+    };
+    let elapsed = created_at.elapsed();
+    if elapsed >= SESSION_TOAST_DURATION {
+        ui_state.session_toast = None;
+        return;
+    }
+    let remaining = SESSION_TOAST_DURATION.saturating_sub(elapsed);
+    let opacity = if remaining < SESSION_TOAST_FADE {
+        ctx.request_repaint_after(Duration::from_millis(33));
+        (remaining.as_secs_f32() / SESSION_TOAST_FADE.as_secs_f32()).clamp(0.0, 1.0)
+    } else {
+        // 小于 2s 以确保主事件循环的 next_repaint 定时器持续刷新直至自动淡出
+        ctx.request_repaint_after(Duration::from_millis(250));
+        1.0
+    };
+
+    let max_pill_w = 500.0_f32.min((screen.width() - 28.0).max(220.0));
+    let toast_id = Id::new("remote_hud_session_toast");
+    let prev_size = ctx
+        .data(|d| d.get_temp::<Vec2>(toast_id.with("size")))
+        .unwrap_or(vec2(max_pill_w.min(380.0), 40.0));
+    let est_w = prev_size.x.min(max_pill_w);
+    let est_h = prev_size.y.max(36.0);
+
+    let px = snap_px(
+        (screen.center().x - est_w * 0.5).clamp(
+            screen.left() + 12.0,
+            (screen.right() - est_w - 12.0).max(screen.left() + 12.0),
+        ),
+        ppp,
+    );
+    let bottom_offset = if has_clipboard_pill { 62.0 } else { 20.0 };
+    let py = snap_px(
+        if popover_open {
+            (screen.bottom() - est_h - bottom_offset).max(screen.top() + 12.0)
+        } else if hud_rect.bottom() + 10.0 + est_h <= screen.bottom() - 16.0
+            && hud_rect.top() <= screen.top() + 96.0
+        {
+            hud_rect.bottom() + 10.0
+        } else {
+            (screen.top() + 18.0).min((screen.bottom() - est_h - 16.0).max(screen.top() + 10.0))
+        },
+        ppp,
+    );
+
+    let (lead_icon, tint) = if is_warning {
+        (Icon::Alert, AMBER())
+    } else if msg.contains("已自动切换") || msg.contains("已将") || msg.contains("已切换") {
+        (Icon::Check, GREEN())
+    } else {
+        (Icon::Monitor, CYAN())
+    };
+
+    let mut dismiss = false;
+    let mut measured_size = prev_size;
+    egui::Area::new(toast_id)
+        .order(Order::Tooltip)
+        .fixed_pos(pos2(px, py))
+        .show(ctx, |ui| {
+            let fill = glass(if is_light() { 244 } else { 238 });
+            let stroke = Stroke::new(1.0_f32, alpha(tint, 145));
+            let shadow = Shadow {
+                offset: vec2(0.0, 8.0),
+                blur: 20.0,
+                spread: 0.0,
+                color: Color32::from_black_alpha(shadow_alpha((118.0 * opacity) as u8)),
+            };
+            let mut prep = Frame::none()
+                .fill(fill)
+                .stroke(stroke)
+                .rounding(Rounding::same(13.0))
+                .shadow(shadow)
+                .multiply_with_opacity(opacity)
+                .inner_margin(Margin::symmetric(12.0, 8.0))
+                .begin(ui);
+
+            prep.content_ui.set_opacity(opacity);
+            prep.content_ui.set_max_width((max_pill_w - 24.0).max(180.0));
+            prep.content_ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                widgets::icon_at(ui, lead_icon, 14.0, tint);
+                let text_max_w = (max_pill_w - 24.0 - 14.0 - 20.0 - 16.0).max(120.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(text_max_w);
+                    let lbl = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&msg)
+                                .font(semibold(12.0))
+                                .color(TEXT()),
+                        )
+                        .wrap(true)
+                        .sense(Sense::click()),
+                    );
+                    if lbl.clicked() {
+                        dismiss = true;
+                    }
+                });
+                if widgets::icon_button(ui, Icon::Close, 18.0, TEXT_3(), false).clicked() {
+                    dismiss = true;
+                }
+            });
+
+            let resp = prep.end(ui);
+            measured_size = resp.rect.size();
+            if resp.clicked() {
+                dismiss = true;
+            }
+        });
+
+    if (measured_size - prev_size).length() > 1.5 {
+        ctx.data_mut(|d| d.insert_temp(toast_id.with("size"), measured_size));
+        ctx.request_repaint();
+    }
+    if dismiss {
+        ui_state.session_toast = None;
+    }
 }
 
 fn format_short_bytes(bytes: u64) -> String {
@@ -2498,6 +2764,12 @@ fn render_display_popover(
                                 let btn = compact_pill_btn(ui, &label, already, ACCENT_TEXT());
                                 if btn.clicked() {
                                     if route_via_vdd {
+                                        ui_state.push_session_toast(
+                                            format!(
+                                                "当前显示器不支持 {mw}×{mh}，正在自动切换至虚拟屏..."
+                                            ),
+                                            false,
+                                        );
                                         engine.send(EngineCommand::VirtualDisplayCommand(
                                             VirtualDisplayAction::EnableExclusive {
                                                 width: Some(mw),
@@ -2533,6 +2805,9 @@ fn render_display_popover(
                         .virtual_display_state
                         .as_ref()
                         .is_some_and(|v| v.supported);
+                    let vdd_can_auto_switch = can_auto_switch_via_vdd(info);
+                    let selectable_modes =
+                        build_selectable_display_modes(ds, local_monitor_px, vdd_can_auto_switch);
                     let inner_w = ui.available_width();
                     let col_w = ((inner_w - 14.0) * 0.5).max(120.0);
                     egui::ScrollArea::vertical()
@@ -2541,17 +2816,36 @@ fn render_display_popover(
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 5.0;
-                            for pair in ds.available_modes.chunks(2) {
+                            for pair in selectable_modes.chunks(2) {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     for m in pair {
                                         let active = m.width == ds.current_width
                                             && m.height == ds.current_height;
                                         let label = format!("{}×{}", m.width, m.height);
-                                        let sub = format!("{}Hz", m.refresh_hz);
-                                        if res_mode_tile(ui, col_w, &label, &sub, active).clicked()
-                                            && !active
-                                        {
+                                        let sub = if m.via_virtual_display && !active {
+                                            "虚拟屏".to_string()
+                                        } else {
+                                            format!("{}Hz", m.refresh_hz)
+                                        };
+                                        let tile_resp = res_mode_tile(
+                                            ui,
+                                            col_w,
+                                            &label,
+                                            &sub,
+                                            active,
+                                            m.via_virtual_display && !active,
+                                        );
+                                        if tile_resp.clicked() && !active {
+                                            if m.via_virtual_display {
+                                                ui_state.push_session_toast(
+                                                    format!(
+                                                        "当前显示器不支持 {}×{}，正在自动切换至虚拟屏...",
+                                                        m.width, m.height
+                                                    ),
+                                                    false,
+                                                );
+                                            }
                                             engine.send(EngineCommand::SetRemoteDisplayConfig {
                                                 width: Some(m.width),
                                                 height: Some(m.height),
@@ -2559,6 +2853,13 @@ fn render_display_popover(
                                                 restore_on_disconnect: None,
                                                 drag_wireframe: None,
                                             });
+                                        }
+                                        if m.via_virtual_display && !active {
+                                            let tip = format!(
+                                                "当前显示器不支持 {}×{}，点击将自动切换至虚拟屏并适配（断开自动恢复原显示器）",
+                                                m.width, m.height
+                                            );
+                                            widgets::tip(tile_resp, &tip, None);
                                         }
                                     }
                                 });
@@ -3248,6 +3549,7 @@ fn res_mode_tile(
     res_label: &str,
     hz_label: &str,
     active: bool,
+    via_vdd: bool,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
     let hovered = resp.hovered();
@@ -3261,9 +3563,19 @@ fn res_mode_tile(
                 CYAN(),
             )
         } else if hovered {
-            (RAISED(), Stroke::new(1.0_f32, BORDER_STRONG()), TEXT(), TEXT_2())
+            (
+                RAISED(),
+                Stroke::new(1.0_f32, if via_vdd { alpha(CYAN(), 120) } else { BORDER_STRONG() }),
+                TEXT(),
+                if via_vdd { CYAN() } else { TEXT_2() },
+            )
         } else {
-            (INSET(), Stroke::new(1.0_f32, BORDER()), TEXT_2(), TEXT_3())
+            (
+                INSET(),
+                Stroke::new(1.0_f32, BORDER()),
+                TEXT_2(),
+                if via_vdd { alpha(CYAN(), 210) } else { TEXT_3() },
+            )
         };
         p.rect(rect, Rounding::same(8.0), fill, stroke);
         let cy = rect.center().y;
@@ -3280,7 +3592,8 @@ fn res_mode_tile(
         };
         let main_g = p.layout_no_wrap(res_label.to_string(), mono(11.5), fg);
         p.galley(pos2(x0, cy - main_g.size().y * 0.5), main_g, fg);
-        let sub_g = p.layout_no_wrap(hz_label.to_string(), mono(10.0), sub_c);
+        let sub_font = if via_vdd { font(10.0) } else { mono(10.0) };
+        let sub_g = p.layout_no_wrap(hz_label.to_string(), sub_font, sub_c);
         p.galley(
             pos2(rect.right() - sub_g.size().x - 9.0, cy - sub_g.size().y * 0.5),
             sub_g,

@@ -540,6 +540,12 @@ async fn session(
     let primary_capture_warning_for_video = primary_capture_warning.clone();
     let primary_capture_warning_for_ctrl = primary_capture_warning.clone();
     let primary_capture_warning_for_watcher = primary_capture_warning.clone();
+    let default_desktop_frame_ready = Arc::new(AtomicBool::new(!capture.is_on_secure_desktop()));
+    let default_frame_ready_for_video = default_desktop_frame_ready.clone();
+    #[cfg(windows)]
+    let default_frame_ready_for_watcher = default_desktop_frame_ready.clone();
+    #[cfg(windows)]
+    let rt_handle_for_watcher = tokio::runtime::Handle::current();
     let vdd_ctrl = Arc::new(std::sync::Mutex::new(VirtualDisplaySessionController::new()));
     let vdd_ctrl_for_ctrl = vdd_ctrl.clone();
     let vdd_ctrl_for_watcher = vdd_ctrl.clone();
@@ -842,6 +848,8 @@ async fn session(
                                         tracing::info!(
                                             "远端当前显示器不支持 {tw}×{th} 且虚拟显示器驱动已就绪，自动切入「仅用虚拟屏」精确适配..."
                                         );
+                                        let was_on_vdd =
+                                            vdd_ref.lock().unwrap().is_exclusive() || auto_flag;
                                         let (enabled, deferred) = {
                                             let mut guard = vdd_ref.lock().unwrap();
                                             match guard.enable_exclusive(auto_flag, Some((tw, th))) {
@@ -849,9 +857,15 @@ async fn session(
                                                     let is_deferred =
                                                         guard.is_deferred_for_secure_desktop();
                                                     if !is_deferred {
-                                                        guard.set_notice(Some(format!(
-                                                            "当前物理屏不支持 {tw}×{th}，已自动切入「仅用虚拟屏」精确适配（断开自动恢复原显示器）"
-                                                        )));
+                                                        guard.set_notice(Some(if was_on_vdd {
+                                                            format!(
+                                                                "已自动刷新虚拟屏预置并切换至 {tw}×{th}"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "当前显示器不支持 {tw}×{th}，已自动切换至虚拟屏并适配（断开自动恢复原显示器）"
+                                                            )
+                                                        }));
                                                     }
                                                     (true, is_deferred)
                                                 }
@@ -865,7 +879,11 @@ async fn session(
                                         };
                                         if enabled {
                                             if deferred {
-                                                let disp_snap = ctrl_ref.lock().unwrap().snapshot(fb);
+                                                let mut disp_snap =
+                                                    ctrl_ref.lock().unwrap().snapshot(fb);
+                                                disp_snap.last_notice = Some(format!(
+                                                    "远端正处于锁屏界面，已暂存 {tw}×{th} 虚拟屏适配，解锁后自动生效"
+                                                ));
                                                 let vdd_snap = vdd_ref.lock().unwrap().snapshot(
                                                     auto_flag,
                                                     hdr_ref.load(Ordering::Relaxed),
@@ -873,31 +891,57 @@ async fn session(
                                                 return (disp_snap, Some((vdd_snap, Vec::new())));
                                             }
                                             priv_ref.lock().unwrap().refresh_curtain_now();
-                                            let first = ctrl_ref.lock().unwrap().apply_config(
-                                                Some(tw),
-                                                Some(th),
-                                                scale_percent,
-                                                restore_on_disconnect,
-                                                drag_wireframe,
-                                                fb,
-                                            );
-                                            let disp_snap = if (
-                                                first.current_width,
-                                                first.current_height,
-                                            ) != (tw, th)
-                                            {
-                                                std::thread::sleep(Duration::from_millis(220));
-                                                ctrl_ref.lock().unwrap().apply_config(
+                                            let mut disp_snap = ctrl_ref
+                                                .lock()
+                                                .unwrap()
+                                                .apply_config(
                                                     Some(tw),
                                                     Some(th),
                                                     scale_percent,
                                                     restore_on_disconnect,
                                                     drag_wireframe,
                                                     fb,
-                                                )
-                                            } else {
-                                                first
-                                            };
+                                                );
+                                            for wait_ms in [220u64, 420u64] {
+                                                if (disp_snap.current_width, disp_snap.current_height)
+                                                    == (tw, th)
+                                                {
+                                                    break;
+                                                }
+                                                std::thread::sleep(Duration::from_millis(wait_ms));
+                                                disp_snap = ctrl_ref
+                                                    .lock()
+                                                    .unwrap()
+                                                    .apply_config(
+                                                        Some(tw),
+                                                        Some(th),
+                                                        scale_percent,
+                                                        restore_on_disconnect,
+                                                        drag_wireframe,
+                                                        fb,
+                                                    );
+                                            }
+                                            disp_snap.last_notice = Some(
+                                                if (disp_snap.current_width, disp_snap.current_height)
+                                                    == (tw, th)
+                                                {
+                                                    if was_on_vdd {
+                                                        format!(
+                                                            "已自动切换虚拟屏分辨率至 {tw}×{th}"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "当前显示器不支持 {tw}×{th}，已自动切换至虚拟屏并适配 {tw}×{th}（断开自动恢复原显示器）"
+                                                        )
+                                                    }
+                                                } else {
+                                                    format!(
+                                                        "当前显示器不支持 {tw}×{th}，已切换至虚拟屏并适配最接近模式 {}×{}",
+                                                        disp_snap.current_width,
+                                                        disp_snap.current_height
+                                                    )
+                                                },
+                                            );
                                             let mon_list = monitors::refresh_catalog(&cat_ref);
                                             let vdd_snap = vdd_ref.lock().unwrap().snapshot(
                                                 auto_flag,
@@ -1382,6 +1426,8 @@ async fn session(
                             let req_size = req_w.zip(req_h);
                             let (mut vdd_snap, disp_snap, mon_list, deferred) =
                                 tokio::task::spawn_blocking(move || {
+                                    let was_on_vdd =
+                                        vdd_ref.lock().unwrap().is_exclusive() || auto_flag;
                                     let (ok, deferred) = {
                                         let mut guard = vdd_ref.lock().unwrap();
                                         match guard.enable_exclusive(auto_flag, req_size) {
@@ -1404,9 +1450,9 @@ async fn session(
                                     }
                                     // 切入独占虚拟屏后立刻刷新隐私屏保，撤除可能残留的遮罩窗
                                     priv_ref.lock().unwrap().refresh_curtain_now();
-                                    let disp_snap = if ok {
+                                    let mut disp_snap = if ok {
                                         if let Some((tw, th)) = req_size {
-                                            let first = disp_ref.lock().unwrap().apply_config(
+                                            let mut snap = disp_ref.lock().unwrap().apply_config(
                                                 Some(tw),
                                                 Some(th),
                                                 None,
@@ -1414,27 +1460,42 @@ async fn session(
                                                 None,
                                                 fb,
                                             );
-                                            if (first.current_width, first.current_height)
-                                                != (tw, th)
-                                            {
-                                                std::thread::sleep(Duration::from_millis(220));
-                                                disp_ref.lock().unwrap().apply_config(
+                                            for wait_ms in [220u64, 420u64] {
+                                                if (snap.current_width, snap.current_height)
+                                                    == (tw, th)
+                                                {
+                                                    break;
+                                                }
+                                                std::thread::sleep(Duration::from_millis(wait_ms));
+                                                snap = disp_ref.lock().unwrap().apply_config(
                                                     Some(tw),
                                                     Some(th),
                                                     None,
                                                     None,
                                                     None,
                                                     fb,
-                                                )
-                                            } else {
-                                                first
+                                                );
                                             }
+                                            if (snap.current_width, snap.current_height) == (tw, th)
+                                            {
+                                                snap.last_notice = Some(if was_on_vdd {
+                                                    format!("已将虚拟屏分辨率切换至 {tw}×{th}")
+                                                } else {
+                                                    format!(
+                                                        "已自动切换至虚拟屏并适配 {tw}×{th}（断开自动恢复原显示器）"
+                                                    )
+                                                });
+                                            }
+                                            snap
                                         } else {
                                             disp_ref.lock().unwrap().snapshot(fb)
                                         }
                                     } else {
                                         disp_ref.lock().unwrap().snapshot(fb)
                                     };
+                                    if disp_snap.available_modes.is_empty() {
+                                        disp_snap = disp_ref.lock().unwrap().snapshot(fb);
+                                    }
                                     let mon_list = monitors::refresh_catalog(&cat_ref);
                                     let vdd_snap = vdd_ref
                                         .lock()
@@ -1633,216 +1694,267 @@ async fn session(
         }
     };
 
-    // 实时光标形态与隐私遮罩状态监听任务：固定在专用 OS 线程中轮询
-    let cursor_watcher = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut monitor = CursorMonitor::new();
-        let mut seen_display_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
-        let mut suppressing_baked_cursor = false;
-        let mut last_priv_active = privacy_ctrl_for_watcher
-            .lock()
-            .unwrap()
-            .snapshot()
-            .privacy_curtain_active;
-        let mut last_hdr_flag = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
-        let mut last_auto_vdd_flag = auto_vdd_for_watcher.load(Ordering::Relaxed);
-        let mut last_capture_warn = primary_capture_warning_for_watcher.lock().unwrap().clone();
-        #[cfg(windows)]
-        let mut deferred_default_since: Option<Instant> = None;
-        let mut tick_count = 0u32;
-        while !stop_for_cursor.load(Ordering::Relaxed) && !ctrl_out_tx.is_closed() {
-            if local_abort_for_watcher.load(Ordering::Relaxed) {
-                privacy_ctrl_for_watcher
+    // 实时光标形态与隐私遮罩状态监听任务：独立专用 OS 线程（绝不使用 Tokio 阻塞池线程，
+    // 防止 CursorMonitor 调用 SetThreadDesktop + GDI 后污染 Tokio 线程池桌面绑定导致分辨率切换失败！）
+    let (cursor_done_tx, cursor_watcher) = tokio::sync::oneshot::channel::<Result<()>>();
+    let _ = std::thread::Builder::new()
+        .name("lucidesk-cursor-watcher".to_string())
+        .spawn(move || {
+            let run = (|| -> Result<()> {
+                let mut monitor = CursorMonitor::new();
+                let mut seen_display_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
+                let mut suppressing_baked_cursor = false;
+                let mut last_priv_active = privacy_ctrl_for_watcher
                     .lock()
                     .unwrap()
-                    .arm_immediate_lock_on_exit();
-                anyhow::bail!("被控端现场人员已通过本地快捷键结束远控并锁屏");
-            }
-            let cur_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
-            if cur_epoch != seen_display_epoch {
-                seen_display_epoch = cur_epoch;
-                monitor.invalidate_for_display_change();
-            }
-            let baked_now = is_current_cursor_baked(&baked_cursors_for_watcher);
-            if baked_now {
-                if !suppressing_baked_cursor {
-                    suppressing_baked_cursor = true;
-                    if ctrl_out_tx
-                        .blocking_send(ControlMsg::CursorShape(
-                            my_remote_proto::CursorShapeUpdate::Hidden,
-                        ))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            } else {
-                if suppressing_baked_cursor {
-                    suppressing_baked_cursor = false;
-                    monitor.invalidate_for_display_change();
-                }
-                if let Some(update) = monitor.poll_change() {
-                    if ctrl_out_tx
-                        .blocking_send(ControlMsg::CursorShape(update))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            tick_count = tick_count.wrapping_add(1);
-            if client_supports_v11 && tick_count % 15 == 0 {
-                let priv_snap = privacy_ctrl_for_watcher.lock().unwrap().snapshot();
-                if priv_snap.privacy_curtain_active != last_priv_active {
-                    last_priv_active = priv_snap.privacy_curtain_active;
-                    let _ = ctrl_out_tx.blocking_send(ControlMsg::PrivacyState(priv_snap));
-                }
-            }
-            #[cfg(windows)]
-            if client_supports_v14 && tick_count % 10 == 0 {
-                let has_deferred = vdd_ctrl_for_watcher
-                    .lock()
-                    .unwrap()
-                    .has_deferred_exclusive();
-                if has_deferred {
-                    if my_remote_media::win_desktop::query_input_desktop_state() == Some(false) {
-                        let since = *deferred_default_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_millis(450) {
-                            deferred_default_since = None;
-                            if let Some(req_size) = vdd_ctrl_for_watcher
-                                .lock()
-                                .unwrap()
-                                .take_deferred_exclusive()
-                            {
-                                let cur_auto_vdd = auto_vdd_for_watcher.load(Ordering::Relaxed);
-                                let cur_hdr = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
-                                tracing::info!(
-                                    "远端已解锁进入普通桌面，开始自动执行锁屏期间暂存的虚拟屏分辨率适配 (preferred={:?})",
-                                    req_size
-                                );
-                                let (ok, still_deferred) = {
-                                    let mut guard = vdd_ctrl_for_watcher.lock().unwrap();
-                                    match guard.enable_exclusive(cur_auto_vdd, req_size) {
-                                        Ok(()) => (true, guard.is_deferred_for_secure_desktop()),
-                                        Err(e) => {
-                                            tracing::warn!("解锁后自动执行暂存虚拟屏适配失败: {e:#}");
-                                            (false, false)
-                                        }
-                                    }
-                                };
-                                if ok && !still_deferred {
-                                    privacy_ctrl_for_watcher
-                                        .lock()
-                                        .unwrap()
-                                        .refresh_curtain_now();
-                                    let packed = active_size_for_watcher.load(Ordering::Relaxed);
-                                    let fb = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
-                                    let disp_snap = if let Some((tw, th)) = req_size {
-                                        let first =
-                                            display_ctrl_for_watcher.lock().unwrap().apply_config(
-                                                Some(tw),
-                                                Some(th),
-                                                None,
-                                                None,
-                                                None,
-                                                fb,
-                                            );
-                                        if (first.current_width, first.current_height) != (tw, th) {
-                                            std::thread::sleep(Duration::from_millis(220));
-                                            display_ctrl_for_watcher.lock().unwrap().apply_config(
-                                                Some(tw),
-                                                Some(th),
-                                                None,
-                                                None,
-                                                None,
-                                                fb,
-                                            )
-                                        } else {
-                                            first
-                                        }
-                                    } else {
-                                        display_ctrl_for_watcher.lock().unwrap().snapshot(fb)
-                                    };
-                                    force_idr_for_watcher.store(true, Ordering::Relaxed);
-                                    display_epoch_for_cursor.fetch_add(1, Ordering::Relaxed);
-                                    let mon_list =
-                                        monitors::refresh_catalog(&display_catalog_for_watcher);
-                                    let cur_warn = primary_capture_warning_for_watcher
-                                        .lock()
-                                        .unwrap()
-                                        .clone();
-                                    let vdd_snap = enrich_vdd_snapshot(
-                                        vdd_ctrl_for_watcher
-                                            .lock()
-                                            .unwrap()
-                                            .snapshot(cur_auto_vdd, cur_hdr),
-                                        cur_warn,
-                                    );
-                                    if !mon_list.is_empty() {
-                                        let _ = ctrl_out_tx
-                                            .blocking_send(ControlMsg::MonitorList(mon_list));
-                                    }
-                                    let _ = ctrl_out_tx
-                                        .blocking_send(ControlMsg::DisplayState(disp_snap));
-                                    let _ = ctrl_out_tx
-                                        .blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
-                                }
-                            }
-                        }
-                    } else {
-                        deferred_default_since = None;
-                    }
-                } else {
-                    deferred_default_since = None;
-                }
-            }
-            if client_supports_v14 && (tick_count % 15 == 0 || tick_count % 50 == 0) {
-                let vdd_reconciled = if tick_count % 50 == 0 {
-                    vdd_ctrl_for_watcher.lock().unwrap().reconcile_live_state()
-                } else {
-                    false
-                };
-                let cur_hdr = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
-                let cur_auto_vdd = auto_vdd_for_watcher.load(Ordering::Relaxed);
-                let cur_warn = primary_capture_warning_for_watcher.lock().unwrap().clone();
-                if vdd_reconciled
-                    || cur_hdr != last_hdr_flag
-                    || cur_auto_vdd != last_auto_vdd_flag
-                    || cur_warn != last_capture_warn
-                {
-                    let auto_vdd_changed = cur_auto_vdd != last_auto_vdd_flag;
-                    last_hdr_flag = cur_hdr;
-                    last_auto_vdd_flag = cur_auto_vdd;
-                    last_capture_warn = cur_warn.clone();
-                    let vdd_snap = enrich_vdd_snapshot(
-                        vdd_ctrl_for_watcher
-                            .lock()
-                            .unwrap()
-                            .snapshot(cur_auto_vdd, cur_hdr),
-                        cur_warn,
-                    );
-                    let _ = ctrl_out_tx.blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
-                    if auto_vdd_changed || vdd_reconciled {
+                    .snapshot()
+                    .privacy_curtain_active;
+                let mut last_hdr_flag = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
+                let mut last_auto_vdd_flag = auto_vdd_for_watcher.load(Ordering::Relaxed);
+                let mut last_capture_warn =
+                    primary_capture_warning_for_watcher.lock().unwrap().clone();
+                #[cfg(windows)]
+                let mut deferred_default_since: Option<Instant> = None;
+                let mut tick_count = 0u32;
+                while !stop_for_cursor.load(Ordering::Relaxed) && !ctrl_out_tx.is_closed() {
+                    if local_abort_for_watcher.load(Ordering::Relaxed) {
                         privacy_ctrl_for_watcher
                             .lock()
                             .unwrap()
-                            .refresh_curtain_now();
-                        let packed = active_size_for_watcher.load(Ordering::Relaxed);
-                        let fb = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
-                        let disp_snap = display_ctrl_for_watcher.lock().unwrap().snapshot(fb);
-                        let _ = ctrl_out_tx.blocking_send(ControlMsg::DisplayState(disp_snap));
-                        let mon_list = monitors::refresh_catalog(&display_catalog_for_watcher);
-                        let _ = ctrl_out_tx.blocking_send(ControlMsg::MonitorList(mon_list));
+                            .arm_immediate_lock_on_exit();
+                        anyhow::bail!("被控端现场人员已通过本地快捷键结束远控并锁屏");
                     }
+                    let cur_epoch = display_epoch_for_cursor.load(Ordering::Relaxed);
+                    if cur_epoch != seen_display_epoch {
+                        seen_display_epoch = cur_epoch;
+                        monitor.invalidate_for_display_change();
+                    }
+                    let baked_now = is_current_cursor_baked(&baked_cursors_for_watcher);
+                    if baked_now {
+                        if !suppressing_baked_cursor {
+                            suppressing_baked_cursor = true;
+                            if ctrl_out_tx
+                                .blocking_send(ControlMsg::CursorShape(
+                                    my_remote_proto::CursorShapeUpdate::Hidden,
+                                ))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    } else {
+                        if suppressing_baked_cursor {
+                            suppressing_baked_cursor = false;
+                            monitor.invalidate_for_display_change();
+                        }
+                        if let Some(update) = monitor.poll_change() {
+                            if ctrl_out_tx
+                                .blocking_send(ControlMsg::CursorShape(update))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    tick_count = tick_count.wrapping_add(1);
+                    if client_supports_v11 && tick_count % 15 == 0 {
+                        let priv_snap = privacy_ctrl_for_watcher.lock().unwrap().snapshot();
+                        if priv_snap.privacy_curtain_active != last_priv_active {
+                            last_priv_active = priv_snap.privacy_curtain_active;
+                            let _ = ctrl_out_tx.blocking_send(ControlMsg::PrivacyState(priv_snap));
+                        }
+                    }
+                    #[cfg(windows)]
+                    if client_supports_v14 && tick_count % 10 == 0 {
+                        let has_deferred = vdd_ctrl_for_watcher
+                            .lock()
+                            .unwrap()
+                            .has_deferred_exclusive();
+                        if has_deferred {
+                            // 仅在普通 Default 桌面已稳定 >= 2.5 秒且已向主控端输出真实桌面画面后再执行
+                            // 锁屏期暂存的分辨率升级，并在纯净 Default 桌面的 Tokio 阻塞线程中异步执行，
+                            // 绝不阻塞解锁过程，也绝不在光标线程上调用 SetDisplayConfig / ChangeDisplaySettingsExW！
+                            let ready_on_default =
+                                my_remote_media::win_desktop::query_input_desktop_state()
+                                    == Some(false)
+                                    && default_frame_ready_for_watcher.load(Ordering::Acquire);
+                            if ready_on_default {
+                                let since = *deferred_default_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(2500) {
+                                    deferred_default_since = None;
+                                    if let Some(req_size) = vdd_ctrl_for_watcher
+                                        .lock()
+                                        .unwrap()
+                                        .take_deferred_exclusive()
+                                    {
+                                        let vdd_bg = vdd_ctrl_for_watcher.clone();
+                                        let priv_bg = privacy_ctrl_for_watcher.clone();
+                                        let disp_bg = display_ctrl_for_watcher.clone();
+                                        let cat_bg = display_catalog_for_watcher.clone();
+                                        let warn_bg = primary_capture_warning_for_watcher.clone();
+                                        let auto_bg = auto_vdd_for_watcher.clone();
+                                        let hdr_bg = primary_is_hdr_for_watcher.clone();
+                                        let size_bg = active_size_for_watcher.clone();
+                                        let idr_bg = force_idr_for_watcher.clone();
+                                        let epoch_bg = display_epoch_for_cursor.clone();
+                                        let stop_bg = stop_for_cursor.clone();
+                                        let out_bg = ctrl_out_tx.clone();
+                                        rt_handle_for_watcher.spawn_blocking(move || {
+                                            if stop_bg.load(Ordering::Acquire) {
+                                                return;
+                                            }
+                                            let cur_auto_vdd = auto_bg.load(Ordering::Relaxed);
+                                            let cur_hdr = hdr_bg.load(Ordering::Relaxed);
+                                            tracing::info!(
+                                                "远端已稳定进入普通桌面，开始自动执行锁屏期间暂存的虚拟屏分辨率适配 (preferred={:?})",
+                                                req_size
+                                            );
+                                            let (ok, still_deferred) = {
+                                                let mut guard = vdd_bg.lock().unwrap();
+                                                match guard.enable_exclusive(cur_auto_vdd, req_size) {
+                                                    Ok(()) => (
+                                                        true,
+                                                        guard.is_deferred_for_secure_desktop(),
+                                                    ),
+                                                    Err(e) => {
+                                                        tracing::warn!(
+                                                            "解锁后自动执行暂存虚拟屏适配失败: {e:#}"
+                                                        );
+                                                        (false, false)
+                                                    }
+                                                }
+                                            };
+                                            if !ok || still_deferred || stop_bg.load(Ordering::Acquire)
+                                            {
+                                                return;
+                                            }
+                                            priv_bg.lock().unwrap().refresh_curtain_now();
+                                            let packed = size_bg.load(Ordering::Relaxed);
+                                            let fb = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
+                                            let mut disp_snap = if let Some((tw, th)) = req_size {
+                                                let mut snap = disp_bg.lock().unwrap().apply_config(
+                                                    Some(tw),
+                                                    Some(th),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    fb,
+                                                );
+                                                for wait_ms in [220u64, 420u64] {
+                                                    if (snap.current_width, snap.current_height)
+                                                        == (tw, th)
+                                                    {
+                                                        break;
+                                                    }
+                                                    std::thread::sleep(Duration::from_millis(wait_ms));
+                                                    snap = disp_bg.lock().unwrap().apply_config(
+                                                        Some(tw),
+                                                        Some(th),
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        fb,
+                                                    );
+                                                }
+                                                if (snap.current_width, snap.current_height)
+                                                    == (tw, th)
+                                                {
+                                                    snap.last_notice = Some(format!(
+                                                        "已自动将虚拟屏分辨率适配至 {tw}×{th}"
+                                                    ));
+                                                }
+                                                snap
+                                            } else {
+                                                disp_bg.lock().unwrap().snapshot(fb)
+                                            };
+                                            if disp_snap.available_modes.is_empty() {
+                                                disp_snap = disp_bg.lock().unwrap().snapshot(fb);
+                                            }
+                                            idr_bg.store(true, Ordering::Relaxed);
+                                            epoch_bg.fetch_add(1, Ordering::Relaxed);
+                                            let mon_list = monitors::refresh_catalog(&cat_bg);
+                                            let cur_warn = warn_bg.lock().unwrap().clone();
+                                            let vdd_snap = enrich_vdd_snapshot(
+                                                vdd_bg
+                                                    .lock()
+                                                    .unwrap()
+                                                    .snapshot(cur_auto_vdd, cur_hdr),
+                                                cur_warn,
+                                            );
+                                            if !mon_list.is_empty() {
+                                                let _ = out_bg
+                                                    .blocking_send(ControlMsg::MonitorList(mon_list));
+                                            }
+                                            let _ =
+                                                out_bg.blocking_send(ControlMsg::DisplayState(disp_snap));
+                                            let _ = out_bg.blocking_send(
+                                                ControlMsg::VirtualDisplayState(vdd_snap),
+                                            );
+                                        });
+                                    }
+                                }
+                            } else {
+                                deferred_default_since = None;
+                            }
+                        } else {
+                            deferred_default_since = None;
+                        }
+                    }
+                    if client_supports_v14 && (tick_count % 15 == 0 || tick_count % 50 == 0) {
+                        let vdd_reconciled = if tick_count % 50 == 0 {
+                            vdd_ctrl_for_watcher.lock().unwrap().reconcile_live_state()
+                        } else {
+                            false
+                        };
+                        let cur_hdr = primary_is_hdr_for_watcher.load(Ordering::Relaxed);
+                        let cur_auto_vdd = auto_vdd_for_watcher.load(Ordering::Relaxed);
+                        let cur_warn = primary_capture_warning_for_watcher.lock().unwrap().clone();
+                        if vdd_reconciled
+                            || cur_hdr != last_hdr_flag
+                            || cur_auto_vdd != last_auto_vdd_flag
+                            || cur_warn != last_capture_warn
+                        {
+                            let auto_vdd_changed = cur_auto_vdd != last_auto_vdd_flag;
+                            last_hdr_flag = cur_hdr;
+                            last_auto_vdd_flag = cur_auto_vdd;
+                            last_capture_warn = cur_warn.clone();
+                            let vdd_snap = enrich_vdd_snapshot(
+                                vdd_ctrl_for_watcher
+                                    .lock()
+                                    .unwrap()
+                                    .snapshot(cur_auto_vdd, cur_hdr),
+                                cur_warn,
+                            );
+                            let _ = ctrl_out_tx
+                                .blocking_send(ControlMsg::VirtualDisplayState(vdd_snap));
+                            if auto_vdd_changed || vdd_reconciled {
+                                privacy_ctrl_for_watcher
+                                    .lock()
+                                    .unwrap()
+                                    .refresh_curtain_now();
+                                let packed = active_size_for_watcher.load(Ordering::Relaxed);
+                                let fb = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
+                                let disp_snap =
+                                    display_ctrl_for_watcher.lock().unwrap().snapshot(fb);
+                                let _ =
+                                    ctrl_out_tx.blocking_send(ControlMsg::DisplayState(disp_snap));
+                                let mon_list =
+                                    monitors::refresh_catalog(&display_catalog_for_watcher);
+                                let _ =
+                                    ctrl_out_tx.blocking_send(ControlMsg::MonitorList(mon_list));
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
-    });
+                Ok(())
+            })();
+            let _ = cursor_done_tx.send(run);
+        });
 
     let input = async {
         let mut stream = conn.accept_uni().await?;
-        let (ev_tx, mut ev_rx) = mpsc::channel::<InputEvent>(256);
+        let (ev_tx, ev_rx) = mpsc::channel::<InputEvent>(256);
 
         let reader = tokio::spawn(async move {
             loop {
@@ -1854,107 +1966,238 @@ async fn session(
             Ok::<(), anyhow::Error>(())
         });
 
-        // 将平台注入器固定在独立 OS 线程运行（Windows 保持 SetThreadDesktop 绑定，Linux 独占 X11 Display 连接）
+        // 将平台注入器固定在独立 OS 线程运行（绝不使用 Tokio 阻塞池线程，防止 SetThreadDesktop 污染 Tokio 线程池；
+        // Windows 若发生 SetThreadDesktop ERROR_BUSY 则原地重建纯净 OS 输入线程，确保解锁后键鼠永不失效）
         let init_size = (width, height);
-        let injector_task = tokio::task::spawn_blocking(move || -> Result<()> {
-            #[cfg(windows)]
-            let mut injector = WindowsInjector::new(keymap, init_size);
-            #[cfg(target_os = "macos")]
-            let mut injector = MacOsInjector::new(keymap, init_size);
-            #[cfg(target_os = "linux")]
-            let mut injector = linux_injector;
-            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-            let mut injector = DryRunInjector::new(keymap);
-
-            let mut synced_size = init_size;
-            let mut last_warn: Option<Instant> = None;
-            let mut buffered_non_move: Option<InputEvent> = None;
-            let mut pointer_display = None;
-            let mut pointer_ready = true;
-
-            while let Some(first_ev) = match buffered_non_move.take() {
-                Some(ev) => Some(ev),
-                None => ev_rx.blocking_recv(),
-            } {
-                if stop_for_input.load(Ordering::Relaxed) {
-                    break;
-                }
-                // 若网络抖动导致多条 MouseMoveAbs 在同一批次突发到达，仅对最后一条最新坐标执行 SendInput，
-                // 彻底避免堆积的旧鼠标坐标反复触发 Electron/Chromium 重型窗口重排！
-                let mut ev = first_ev;
-                if ev.is_absolute_move() {
-                    while let Ok(next) = ev_rx.try_recv() {
-                        if next.is_absolute_move() {
-                            ev = next;
-                        } else {
-                            buffered_non_move = Some(next);
-                            break;
+        let (inj_done_tx, injector_task) = tokio::sync::oneshot::channel::<Result<()>>();
+        let _ = std::thread::Builder::new()
+            .name("lucidesk-win-input".to_string())
+            .spawn(move || {
+                #[cfg(windows)]
+                let run = {
+                    let mut cur_ev_rx = ev_rx;
+                    let mut cur_size = init_size;
+                    let mut pending_retry: Option<InputEvent> = None;
+                    loop {
+                        let stop_c = stop_for_input.clone();
+                        let last_in_c = last_input_for_in.clone();
+                        let left_c = left_down_for_in.clone();
+                        let size_c = active_size_for_in.clone();
+                        let inputs_c = inputs_for_input.clone();
+                        let mut rx_moved = cur_ev_rx;
+                        let mut retry_moved = pending_retry.take();
+                        let handle = std::thread::Builder::new()
+                            .name("lucidesk-win-input-worker".to_string())
+                            .spawn(move || {
+                                let mut injector = WindowsInjector::new(keymap, cur_size);
+                                let mut synced_size = cur_size;
+                                let mut last_warn: Option<Instant> = None;
+                                let mut buffered_non_move: Option<InputEvent> = retry_moved.take();
+                                let mut pointer_display = None;
+                                let mut pointer_ready = true;
+                                while let Some(first_ev) = match buffered_non_move.take() {
+                                    Some(ev) => Some(ev),
+                                    None => rx_moved.blocking_recv(),
+                                } {
+                                    if stop_c.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let mut ev = first_ev;
+                                    if ev.is_absolute_move() {
+                                        while let Ok(next) = rx_moved.try_recv() {
+                                            if next.is_absolute_move() {
+                                                ev = next;
+                                            } else {
+                                                buffered_non_move = Some(next);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if matches!(
+                                        &ev,
+                                        InputEvent::MouseButton { pressed: true, .. }
+                                            | InputEvent::MouseWheel { .. }
+                                    ) && (!pointer_ready
+                                        || pointer_display.is_some_and(|id| {
+                                            monitors::input_area(&inputs_c, id).is_none()
+                                        }))
+                                    {
+                                        continue;
+                                    }
+                                    last_in_c.store(now_us(), Ordering::Relaxed);
+                                    match &ev {
+                                        InputEvent::MouseButton {
+                                            button: MouseButton::Left,
+                                            pressed,
+                                        } => left_c.store(*pressed, Ordering::Relaxed),
+                                        InputEvent::ReleaseAll => {
+                                            left_c.store(false, Ordering::Relaxed)
+                                        }
+                                        _ => {}
+                                    }
+                                    let packed = size_c.load(Ordering::Relaxed);
+                                    let next_size =
+                                        ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
+                                    if next_size != synced_size
+                                        && next_size.0 > 0
+                                        && next_size.1 > 0
+                                    {
+                                        synced_size = next_size;
+                                        injector.set_display_size(next_size);
+                                    }
+                                    let ev_for_retry = ev.clone();
+                                    let result = match ev {
+                                        InputEvent::MouseMoveOnDisplay { display_id, x, y } => {
+                                            pointer_display = Some(display_id);
+                                            let result = monitors::input_area(&inputs_c, display_id)
+                                                .context("副屏已关闭或暂不可用")
+                                                .and_then(|area| {
+                                                    injector.move_on_display(area, x, y)
+                                                });
+                                            pointer_ready = result.is_ok();
+                                            result
+                                        }
+                                        InputEvent::MouseMoveAbs { .. } => {
+                                            pointer_display = None;
+                                            let result = injector.inject(ev);
+                                            pointer_ready = result.is_ok();
+                                            result
+                                        }
+                                        _ => injector.inject(ev),
+                                    };
+                                    if injector.is_desktop_tainted() {
+                                        tracing::warn!(
+                                            "Windows 输入线程桌面绑定失效，立即重建纯净输入线程..."
+                                        );
+                                        return Some((
+                                            rx_moved,
+                                            synced_size,
+                                            Some(ev_for_retry),
+                                        ));
+                                    }
+                                    if let Err(e) = result {
+                                        let should_log = last_warn
+                                            .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                            .unwrap_or(true);
+                                        if should_log {
+                                            tracing::warn!(
+                                                "键鼠注入被系统拦截（若需控制锁屏/UAC/管理员窗口，请在设置页启用系统服务）: {e:#}"
+                                            );
+                                            last_warn = Some(Instant::now());
+                                        }
+                                    }
+                                }
+                                let _ = injector.inject(InputEvent::ReleaseAll);
+                                None
+                            });
+                        match handle.ok().and_then(|h| h.join().ok()).flatten() {
+                            Some((rx_back, next_size, retry_ev))
+                                if !stop_for_input.load(Ordering::Relaxed) =>
+                            {
+                                cur_ev_rx = rx_back;
+                                cur_size = next_size;
+                                pending_retry = retry_ev;
+                                std::thread::sleep(Duration::from_millis(40));
+                            }
+                            _ => break,
                         }
                     }
-                }
-
-                if matches!(
-                    &ev,
-                    InputEvent::MouseButton { pressed: true, .. } | InputEvent::MouseWheel { .. }
-                ) && (!pointer_ready
-                    || pointer_display
-                        .is_some_and(|id| monitors::input_area(&inputs_for_input, id).is_none()))
-                {
-                    continue;
-                }
-
-                // 任意远端键鼠事件立刻唤醒 60 FPS 全速响应，并同步左键拖拽状态（拖窗期间让路 60fps 硬编）
-                last_input_for_in.store(now_us(), Ordering::Relaxed);
-                match &ev {
-                    InputEvent::MouseButton {
-                        button: MouseButton::Left,
-                        pressed,
-                    } => left_down_for_in.store(*pressed, Ordering::Relaxed),
-                    InputEvent::ReleaseAll => left_down_for_in.store(false, Ordering::Relaxed),
-                    _ => {}
-                }
-                // 分辨率热切换后实时更新注入器合法坐标边界
-                let packed = active_size_for_in.load(Ordering::Relaxed);
-                let cur_size = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
-                if cur_size != synced_size && cur_size.0 > 0 && cur_size.1 > 0 {
-                    synced_size = cur_size;
-                    injector.set_display_size(cur_size);
-                }
-                let result = match ev {
-                    InputEvent::MouseMoveOnDisplay { display_id, x, y } => {
-                        pointer_display = Some(display_id);
-                        let result = monitors::input_area(&inputs_for_input, display_id)
-                            .context("副屏已关闭或暂不可用")
-                            .and_then(|area| injector.move_on_display(area, x, y));
-                        pointer_ready = result.is_ok();
-                        result
-                    }
-                    InputEvent::MouseMoveAbs { .. } => {
-                        pointer_display = None;
-                        let result = injector.inject(ev);
-                        pointer_ready = result.is_ok();
-                        result
-                    }
-                    _ => injector.inject(ev),
+                    Ok(())
                 };
-                if let Err(e) = result {
-                    let should_log = last_warn
-                        .map(|t| t.elapsed() >= Duration::from_secs(5))
-                        .unwrap_or(true);
-                    if should_log {
-                        #[cfg(windows)]
-                        tracing::warn!(
-                            "键鼠注入被系统拦截（若需控制锁屏/UAC/管理员窗口，请在设置页启用系统服务）: {e:#}"
-                        );
-                        #[cfg(not(windows))]
-                        tracing::warn!("键鼠注入失败: {e:#}");
-                        last_warn = Some(Instant::now());
+
+                #[cfg(not(windows))]
+                let run = (|| -> Result<()> {
+                    let mut ev_rx = ev_rx;
+                    #[cfg(target_os = "macos")]
+                    let mut injector = MacOsInjector::new(keymap, init_size);
+                    #[cfg(target_os = "linux")]
+                    let mut injector = linux_injector;
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    let mut injector = DryRunInjector::new(keymap);
+
+                    let mut synced_size = init_size;
+                    let mut last_warn: Option<Instant> = None;
+                    let mut buffered_non_move: Option<InputEvent> = None;
+                    let mut pointer_display = None;
+                    let mut pointer_ready = true;
+
+                    while let Some(first_ev) = match buffered_non_move.take() {
+                        Some(ev) => Some(ev),
+                        None => ev_rx.blocking_recv(),
+                    } {
+                        if stop_for_input.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut ev = first_ev;
+                        if ev.is_absolute_move() {
+                            while let Ok(next) = ev_rx.try_recv() {
+                                if next.is_absolute_move() {
+                                    ev = next;
+                                } else {
+                                    buffered_non_move = Some(next);
+                                    break;
+                                }
+                            }
+                        }
+
+                        if matches!(
+                            &ev,
+                            InputEvent::MouseButton { pressed: true, .. }
+                                | InputEvent::MouseWheel { .. }
+                        ) && (!pointer_ready
+                            || pointer_display
+                                .is_some_and(|id| monitors::input_area(&inputs_for_input, id).is_none()))
+                        {
+                            continue;
+                        }
+
+                        last_input_for_in.store(now_us(), Ordering::Relaxed);
+                        match &ev {
+                            InputEvent::MouseButton {
+                                button: MouseButton::Left,
+                                pressed,
+                            } => left_down_for_in.store(*pressed, Ordering::Relaxed),
+                            InputEvent::ReleaseAll => left_down_for_in.store(false, Ordering::Relaxed),
+                            _ => {}
+                        }
+                        let packed = active_size_for_in.load(Ordering::Relaxed);
+                        let cur_size = ((packed >> 32) as u32, (packed & 0xFFFF_FFFF) as u32);
+                        if cur_size != synced_size && cur_size.0 > 0 && cur_size.1 > 0 {
+                            synced_size = cur_size;
+                            injector.set_display_size(cur_size);
+                        }
+                        let result = match ev {
+                            InputEvent::MouseMoveOnDisplay { display_id, x, y } => {
+                                pointer_display = Some(display_id);
+                                let result = monitors::input_area(&inputs_for_input, display_id)
+                                    .context("副屏已关闭或暂不可用")
+                                    .and_then(|area| injector.move_on_display(area, x, y));
+                                pointer_ready = result.is_ok();
+                                result
+                            }
+                            InputEvent::MouseMoveAbs { .. } => {
+                                pointer_display = None;
+                                let result = injector.inject(ev);
+                                pointer_ready = result.is_ok();
+                                result
+                            }
+                            _ => injector.inject(ev),
+                        };
+                        if let Err(e) = result {
+                            let should_log = last_warn
+                                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                .unwrap_or(true);
+                            if should_log {
+                                tracing::warn!("键鼠注入失败: {e:#}");
+                                last_warn = Some(Instant::now());
+                            }
+                        }
                     }
-                }
-            }
-            let _ = injector.inject(InputEvent::ReleaseAll);
-            Ok(())
-        });
+                    let _ = injector.inject(InputEvent::ReleaseAll);
+                    Ok(())
+                })();
+                let _ = inj_done_tx.send(run);
+            });
 
         let _ = reader.await;
         let _ = injector_task.await;
@@ -1979,6 +2222,7 @@ async fn session(
                 primary_is_hdr: primary_is_hdr_for_video,
                 auto_vdd_active: auto_vdd_for_video,
                 capture_warning: primary_capture_warning_for_video,
+                default_desktop_frame_ready: default_frame_ready_for_video,
             }).await
         } => result,
         _ = conn.closed() => Ok(()),
@@ -2257,6 +2501,7 @@ enum VideoOutput {
         primary_is_hdr: Arc<AtomicBool>,
         auto_vdd_active: Arc<AtomicBool>,
         capture_warning: Arc<std::sync::Mutex<Option<String>>>,
+        default_desktop_frame_ready: Arc<AtomicBool>,
     },
     Secondary {
         display_id: u32,
@@ -2512,11 +2757,17 @@ async fn video(
                 primary_is_hdr,
                 auto_vdd_active,
                 capture_warning,
+                default_desktop_frame_ready,
                 ..
             } = &output
             {
                 primary_is_hdr.store(capture.is_hdr_active(), Ordering::Relaxed);
                 auto_vdd_active.store(capture.is_auto_virtual_display_active(), Ordering::Relaxed);
+                if capture.is_on_secure_desktop() {
+                    default_desktop_frame_ready.store(false, Ordering::Release);
+                } else if captured.is_some() {
+                    default_desktop_frame_ready.store(true, Ordering::Release);
+                }
                 let cur_warn = capture.capture_health_warning();
                 if cur_warn != last_capture_warning {
                     last_capture_warning = cur_warn.clone();
@@ -2792,7 +3043,20 @@ async fn video(
                                 || wake_scene_cut_idr);
                         let want_idr = need_h264_idr || resync_idr;
                         let enc = hw_encoder.as_mut().unwrap();
-                        match enc.encode_bgra(bgra, width, height, timestamp_us, want_idr) {
+                        let mut encode_res =
+                            enc.encode_bgra(bgra, width, height, timestamp_us, want_idr);
+                        if matches!(encode_res, Ok(None)) && force_full {
+                            // 异步硬件编码器（如重建后首帧）若仅吞入首帧未立即吐出 IDR，立即补喂一次触发出帧，
+                            // 绝不在静止桌面（例如刚解锁 Windows 桌面）因丢弃首帧而导致客户端画面永久冻结！
+                            encode_res = enc.encode_bgra(
+                                bgra,
+                                width,
+                                height,
+                                timestamp_us.saturating_add(16_667),
+                                true,
+                            );
+                        }
+                        match encode_res {
                             Ok(Some(h264)) => {
                                 let was_full = force_full;
                                 need_h264_idr = false;
@@ -2899,7 +3163,30 @@ async fn video(
                                 }
                             }
                             Ok(None) => {
-                                // 硬件编码器首帧预热缓冲中，等待下一帧
+                                // 若是关键全帧（如刚解锁/刚建流）且硬件编码器仍在预热未产出，立刻改发 4:4:4 无损关键帧兜底出图，
+                                // 杜绝静态解锁桌面停在上一张锁屏画面卡死！
+                                if force_full {
+                                    if let Some((pkt, _stats)) = tile_encoder
+                                        .encode_batch_with_damage(
+                                            id,
+                                            timestamp_us,
+                                            width,
+                                            height,
+                                            bgra,
+                                            true,
+                                            false,
+                                            &dirty_rects,
+                                            Some(BATCH_ZSTD_LIVE_LEVEL),
+                                        )?
+                                    {
+                                        pending_refine_at_ms.fill(0);
+                                        has_pending_refine = false;
+                                        if tx.blocking_send(pkt).is_err() {
+                                            break;
+                                        }
+                                        id += 1;
+                                    }
+                                }
                             }
                             Err(e) => {
                                 tracing::warn!(

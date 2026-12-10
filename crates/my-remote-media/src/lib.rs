@@ -87,6 +87,11 @@ pub trait ScreenCapturer: Send {
     fn take_desktop_switched(&mut self) -> bool {
         false
     }
+
+    /// 当前采集器是否正处于 Windows 安全桌面（`Winlogon` 锁屏/登录页/UAC）
+    fn is_on_secure_desktop(&self) -> bool {
+        false
+    }
 }
 
 /// 跨平台合成 2K 代码编辑器测试源（用于无显示器 CI 与 P2P 4:4:4 链路压测）

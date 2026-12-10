@@ -670,6 +670,27 @@ mod macos_webview_support {
             msg0_void(toolbar, b"release\0");
         }
     }
+
+    /// 切换 macOS 窗口 `NSToolbar` 可见性（进入原生全屏时隐藏 toolbar，杜绝顶部白条遮挡画面）
+    pub fn set_toolbar_visible(window: &Window, visible: bool) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        unsafe {
+            let ns_view = appkit.ns_view.as_ptr() as *const c_void;
+            let ns_window = msg0_id(ns_view, b"window\0");
+            if ns_window.is_null() {
+                return;
+            }
+            let toolbar = msg0_id(ns_window, b"toolbar\0");
+            if !toolbar.is_null() {
+                msg1_void_bool(toolbar, b"setVisible:\0", i8::from(visible));
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -679,3 +700,11 @@ pub(super) fn configure_macos_unified_titlebar(window: &Window, compact: bool) {
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn configure_macos_unified_titlebar(_window: &Window, _compact: bool) {}
+
+#[cfg(target_os = "macos")]
+pub(super) fn set_macos_toolbar_visible(window: &Window, visible: bool) {
+    macos_webview_support::set_toolbar_visible(window, visible);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn set_macos_toolbar_visible(_window: &Window, _visible: bool) {}

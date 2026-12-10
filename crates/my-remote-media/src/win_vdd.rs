@@ -2128,6 +2128,7 @@ mod imp {
         last_notice: Option<String>,
         last_preferred_size: Option<(u32, u32)>,
         deferred_exclusive_request: Option<Option<(u32, u32)>>,
+        last_auto_reload_at: Option<Instant>,
     }
 
     impl VirtualDisplaySessionController {
@@ -2141,7 +2142,68 @@ mod imp {
                 last_notice: None,
                 last_preferred_size: None,
                 deferred_exclusive_request: None,
+                last_auto_reload_at: None,
             }
+        }
+
+        /// 当目标分辨率 `(pw, ph)` 已写入注册表但当前虚拟屏仍未暴露该模式时（常见于驱动仍停留在软件渲染器
+        /// 或启动时尚未加载新预置），自动执行一次安全热重载 (`DriverReloadGuard` + `Disable -> Enable`)，
+        /// 通知采集线程释放旧句柄、重载物理 GPU 绑定与高分预置表后再重新挂载独占虚拟屏。
+        fn auto_reload_and_replug_exclusive(&mut self, pw: u32, ph: u32) -> Result<bool> {
+            if self.closed
+                || self
+                    .last_auto_reload_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+            {
+                return Ok(false);
+            }
+            self.last_auto_reload_at = Some(Instant::now());
+            tracing::info!(
+                "Parsec 虚拟屏尚未暴露目标模式 {pw}×{ph}，自动执行一次安全驱动热重载以加载物理 GPU 绑定与自定义分辨率..."
+            );
+            {
+                let _reload_guard = super::DriverReloadGuard::acquire();
+                self.set_exclusive_mode(false);
+                self.guards.clear();
+                let wait_deadline = Instant::now() + Duration::from_millis(2600);
+                while Instant::now() < wait_deadline && super::active_guard_count() > 0 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                configure_parsec_vdd_driver_force(Some((pw, ph)), true, true)?;
+            }
+            if self.closed {
+                return Ok(false);
+            }
+            let retry_before = list_available_parsec_targets();
+            let fresh_guard = VirtualDisplayGuard::plug_in()?;
+            self.guards.push(fresh_guard);
+            let retry_deadline = Instant::now() + Duration::from_millis(3000);
+            let mut retry_target: Option<TargetKey> = None;
+            while Instant::now() < retry_deadline {
+                let cur = list_available_parsec_targets();
+                if let Some(&t) = cur.difference(&retry_before).next() {
+                    retry_target = Some(t);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            if retry_target.is_none() {
+                retry_target = list_available_parsec_targets().into_iter().next();
+            }
+            if let Some(path) = retry_target.and_then(pick_path_for_target) {
+                apply_single_exclusive_path(path)?;
+                let settle = Instant::now() + Duration::from_millis(2200);
+                while Instant::now() < settle {
+                    if count_active_unique_desktops() >= 1 && count_active_non_parsec_paths() == 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                std::thread::sleep(Duration::from_millis(180));
+                self.set_exclusive_mode(true);
+                return Ok(true);
+            }
+            Ok(false)
         }
 
         fn set_exclusive_mode(&mut self, active: bool) {
@@ -2434,6 +2496,13 @@ mod imp {
                     // 先把新守卫接管独占主屏后再释放旧守卫，避免物理屏回闪
                     let old_guards = std::mem::replace(&mut self.guards, vec![new_guard]);
                     drop(old_guards);
+                    if !crate::display_control::primary_supports_mode(pw, ph)
+                        && inspect_parsec_vdd_config(Some((pw, ph))).presets_ok
+                    {
+                        if let Err(e) = self.auto_reload_and_replug_exclusive(pw, ph) {
+                            tracing::warn!("刷新独占虚拟屏后自动热重载驱动未完成: {e:#}");
+                        }
+                    }
                     self.last_notice = Some(format!(
                         "已更新虚拟屏分辨率预置并适配 {pw}×{ph}（断开自动恢复原显示器）"
                     ));
@@ -2562,6 +2631,15 @@ mod imp {
                 self.saved_topology = saved_before;
             }
             self.set_exclusive_mode(true);
+            if let Some((pw, ph)) = valid_preferred {
+                if !crate::display_control::primary_supports_mode(pw, ph)
+                    && inspect_parsec_vdd_config(Some((pw, ph))).presets_ok
+                {
+                    if let Err(e) = self.auto_reload_and_replug_exclusive(pw, ph) {
+                        tracing::warn!("首次切换虚拟屏后自动热重载驱动未完成: {e:#}");
+                    }
+                }
+            }
             self.last_notice = Some(
                 "已切入「仅使用虚拟屏」（标准 SDR 画面，原显示器已暂时屏蔽，断开自动恢复）"
                     .to_string(),

@@ -369,6 +369,11 @@ pub struct UiLocalState {
     pub win_hook_intercepted: u64,
     pub win_hook_leaked: u64,
     pub win_hook_error: Option<String>,
+    /// 远控会话内悬浮提示气泡（消息、是否告警、创建时间）
+    pub session_toast: Option<(String, bool, Instant)>,
+    /// 已同步到悬浮提示气泡的最新远端显示/虚拟屏通知（避免重复弹出）
+    pub last_seen_display_notice: Option<String>,
+    pub last_seen_vdd_notice: Option<String>,
 }
 
 impl UiLocalState {
@@ -423,7 +428,19 @@ impl UiLocalState {
             win_hook_intercepted: 0,
             win_hook_leaked: 0,
             win_hook_error: None,
+            session_toast: None,
+            last_seen_display_notice: None,
+            last_seen_vdd_notice: None,
         }
+    }
+
+    /// 推送一条远控会话内悬浮提示气泡（如不支持分辨率自动切虚拟屏、锁屏暂存适配等）
+    pub fn push_session_toast(&mut self, msg: impl Into<String>, is_warning: bool) {
+        let msg = msg.into();
+        if msg.trim().is_empty() {
+            return;
+        }
+        self.session_toast = Some((msg, is_warning, Instant::now()));
     }
 
     /// 当前实际生效的主题

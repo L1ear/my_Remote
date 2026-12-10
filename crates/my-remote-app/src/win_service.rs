@@ -1933,7 +1933,9 @@ mod imp {
     ) -> Result<()> {
         ensure_cwd_is_exe_dir();
         let _ = physical_pixels();
-        let _ = my_remote_media::win_desktop::sync_thread_to_input_desktop();
+        // 注意：绝不在主线程或 Tokio 线程池调用 SetThreadDesktop，保持整个 Tokio 运行时固定在
+        // `winsta0\default`，避免锁屏启动时污染阻塞线程池导致解锁后 ChangeDisplaySettingsExW / SetDisplayConfig 失败；
+        // 仅专用采集/输入/光标 OS 线程按需动态跟随活动输入桌面。
         tracing::info!(
             "SYSTEM 被控助手启动 (pid={}, bind={}, actual_ui_access={:?})",
             std::process::id(),

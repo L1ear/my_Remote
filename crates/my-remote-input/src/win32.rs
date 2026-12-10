@@ -42,48 +42,71 @@ fn desktop_name(hdesk: HDESK) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
-/// 将当前输入线程动态切入活动输入桌面（支持 `Default` ↔ `Winlogon` 锁屏/UAC 穿透）
-pub fn sync_input_thread_desktop() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputDesktopSync {
+    Matched,
+    Switched,
+    ThreadBusy,
+}
+
+fn sync_input_thread_desktop_detailed() -> Option<InputDesktopSync> {
     unsafe {
-        let Ok(input_desk) = OpenInputDesktop(
+        let input_desk = OpenInputDesktop(
             DESKTOP_CONTROL_FLAGS(0),
             false,
             DESKTOP_ACCESS_FLAGS(DESKTOP_INTERACTIVE_ACCESS),
-        ) else {
-            return false;
-        };
+        )
+        .ok()?;
         let input_name = desktop_name(input_desk).unwrap_or_default();
         let cur_name = GetThreadDesktop(GetCurrentThreadId())
             .ok()
             .and_then(desktop_name)
             .unwrap_or_default();
-        let mut switched = false;
-        if !input_name.is_empty() && !input_name.eq_ignore_ascii_case(&cur_name) {
-            if SetThreadDesktop(input_desk).is_ok() {
-                switched = true;
+        let result = if input_name.is_empty() || input_name.eq_ignore_ascii_case(&cur_name) {
+            InputDesktopSync::Matched
+        } else {
+            match SetThreadDesktop(input_desk) {
+                Ok(()) => InputDesktopSync::Switched,
+                Err(e) => {
+                    tracing::warn!(
+                        "输入线程 SetThreadDesktop('{}' -> '{}') 失败 ({e:?})，需重建纯净输入线程",
+                        if cur_name.is_empty() { "?" } else { &cur_name },
+                        input_name
+                    );
+                    InputDesktopSync::ThreadBusy
+                }
             }
-        }
+        };
         let _ = CloseDesktop(input_desk);
-        switched
+        Some(result)
     }
 }
 
-/// 唤醒可能已息屏/休眠的 Windows 显示器（连入锁屏或 DPMS 息屏主机时立即亮屏）
+/// 将当前输入线程动态切入活动输入桌面（支持 `Default` ↔ `Winlogon` 锁屏/UAC 穿透）
+pub fn sync_input_thread_desktop() -> bool {
+    matches!(
+        sync_input_thread_desktop_detailed(),
+        Some(InputDesktopSync::Switched)
+    )
+}
+
+/// 唤醒可能已息屏/休眠的 Windows 显示器（连入锁屏或 DPMS 息屏主机时立即亮屏）：
+/// 桌面切换与微位移脉冲在独立一次性 OS 线程中执行，绝不污染调用方（如 Tokio 阻塞池）的线程桌面绑定！
 pub fn wake_display() {
     unsafe {
         let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-        // 非阻塞广播显示器上电信号（SC_MONITORPOWER = -1），唤醒进入 DPMS 省电的显示器
-        let _ = SendNotifyMessageW(
-            HWND_BROADCAST,
-            WM_SYSCOMMAND,
-            windows::Win32::Foundation::WPARAM(SC_MONITORPOWER as usize),
-            windows::Win32::Foundation::LPARAM(-1),
-        );
     }
-    let _ = sync_input_thread_desktop();
-    // 发送净位移为 0 的 ±1px 相对微位移，可靠重置 Windows 空闲息屏计时器（0 位移部分显卡驱动会忽略）
-    let _ = mouse(MOUSEEVENTF_MOVE, 1, 0, 0);
-    let _ = mouse(MOUSEEVENTF_MOVE, -1, 0, 0);
+    if let Ok(handle) = std::thread::Builder::new()
+        .name("lucidesk-win-wake".to_string())
+        .spawn(|| {
+            let _ = sync_input_thread_desktop_detailed();
+            // 发送净位移为 0 的 ±1px 相对微位移，可靠重置 Windows 空闲息屏计时器（0 位移部分显卡驱动会忽略）
+            let _ = mouse(MOUSEEVENTF_MOVE, 1, 0, 0);
+            let _ = mouse(MOUSEEVENTF_MOVE, -1, 0, 0);
+        })
+    {
+        let _ = handle.join();
+    }
 }
 
 /// RAII 保持远控期间显示器不自动息屏，断开连接自动恢复系统默认电源策略
@@ -134,22 +157,31 @@ pub struct WindowsInjector {
     size: (u32, u32),
     releases: Vec<InputEvent>,
     last_desktop_sync: Instant,
+    desktop_tainted: bool,
 }
 
 impl WindowsInjector {
     pub fn new(profile: KeymapProfile, size: (u32, u32)) -> Self {
-        let _ = sync_input_thread_desktop();
+        let desktop_tainted =
+            sync_input_thread_desktop_detailed() == Some(InputDesktopSync::ThreadBusy);
         Self {
             translator: CoderKeymapTranslator::new(profile),
             size,
             releases: Vec::new(),
             last_desktop_sync: Instant::now(),
+            desktop_tainted,
         }
+    }
+
+    pub fn is_desktop_tainted(&self) -> bool {
+        self.desktop_tainted
     }
 
     fn maybe_sync_desktop(&mut self) {
         if self.last_desktop_sync.elapsed() >= Duration::from_millis(80) {
-            let _ = sync_input_thread_desktop();
+            if sync_input_thread_desktop_detailed() == Some(InputDesktopSync::ThreadBusy) {
+                self.desktop_tainted = true;
+            }
             self.last_desktop_sync = Instant::now();
         }
     }

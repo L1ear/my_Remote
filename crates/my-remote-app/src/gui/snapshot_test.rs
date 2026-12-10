@@ -1843,4 +1843,91 @@ fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
         should_trigger_auto_exclusive_vdd(false, true, &info, Some((3420, 2214))),
         None
     );
+
+    // 4. 分辨率列表自动补全虚拟屏高分预设与悬浮弹窗通知同步
+    let ds_1080p = my_remote_proto::RemoteDisplayState {
+        current_width: 1920,
+        current_height: 1080,
+        current_refresh_hz: 60,
+        current_scale_percent: 100,
+        original_width: 1920,
+        original_height: 1080,
+        original_scale_percent: 100,
+        available_modes: vec![my_remote_proto::DisplayModeInfo {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        }],
+        available_scales: vec![100, 125, 150],
+        restore_on_disconnect: true,
+        supports_drag_wireframe: true,
+        drag_wireframe: false,
+        last_notice: None,
+    };
+    let modes_with_vdd =
+        hud::build_selectable_display_modes(&ds_1080p, Some((2880, 1800)), true);
+    assert!(modes_with_vdd
+        .iter()
+        .any(|m| m.width == 1920 && m.height == 1080 && !m.via_virtual_display));
+    assert!(modes_with_vdd
+        .iter()
+        .any(|m| m.width == 2880 && m.height == 1800 && m.via_virtual_display));
+    assert!(modes_with_vdd
+        .iter()
+        .any(|m| m.width == 3840 && m.height == 2160 && m.via_virtual_display));
+    assert!(modes_with_vdd
+        .iter()
+        .any(|m| m.width == 2560 && m.height == 1440 && m.via_virtual_display));
+    // 不应重复添加已存在的 1920x1080
+    assert_eq!(
+        modes_with_vdd
+            .iter()
+            .filter(|m| m.width == 1920 && m.height == 1080)
+            .count(),
+        1
+    );
+    // 无虚拟屏能力时仅展示原生模式
+    let modes_no_vdd =
+        hud::build_selectable_display_modes(&ds_1080p, Some((2880, 1800)), false);
+    assert_eq!(modes_no_vdd.len(), 1);
+    assert!(!modes_no_vdd[0].via_virtual_display);
+
+    // 远端自动切虚拟屏提示同步为悬浮弹窗，且不重复弹出相同内容
+    let mut ui_state = state::UiLocalState::new_session(
+        &AppConfig::default(),
+        None,
+        state::AppearanceState::load_with_system_dark(true),
+    );
+    let mut notice_info = mock_connected_info();
+    notice_info.display_state = Some(ds_1080p);
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    assert!(ui_state.session_toast.is_none());
+
+    notice_info.display_state.as_mut().unwrap().last_notice = Some(
+        "当前显示器不支持 2560×1600，已自动切换至虚拟屏并适配 2560×1600（断开自动恢复原显示器）"
+            .to_string(),
+    );
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    let (msg, is_warn, _) = ui_state.session_toast.as_ref().expect("toast should pop");
+    assert!(msg.contains("已自动切换至虚拟屏"));
+    assert!(!is_warn);
+
+    // 关闭弹窗后，相同 notice 不应再次弹出
+    ui_state.session_toast = None;
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    assert!(ui_state.session_toast.is_none());
+
+    // 收到告警型虚拟屏提示时应以告警样式弹出
+    notice_info
+        .virtual_display_state
+        .as_mut()
+        .unwrap()
+        .last_notice = Some("⚠ 当前虚拟屏运行在基础显示适配器".to_string());
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    let (warn_msg, is_warn, _) = ui_state
+        .session_toast
+        .as_ref()
+        .expect("warning toast should pop");
+    assert!(warn_msg.contains("基础显示适配器"));
+    assert!(*is_warn);
 }
