@@ -1811,11 +1811,17 @@ async fn run_viewer_session_task(
     drop(prev_clip);
 
     let clip_stream_task = if let Some(sync) = clipboard_sync.clone() {
-        // Reserve the clipboard stream before the GUI can open any secondary display streams.
-        let (clip_tx, clip_rx) = conn.open_bi().await?;
+        // Reserve the clipboard stream before the GUI can open any secondary display streams,
+        // and immediately transmit a lightweight activation frame so QUIC delivers the STREAM
+        // frame to wake up the host's accept_bi() right away (otherwise host -> viewer files
+        // and images stay deadlocked until the viewer happens to copy bulk data first).
+        let (mut clip_tx, clip_rx) = conn.open_bi().await?;
+        crate::clipboard::activate_bulk_stream(&mut clip_tx).await?;
         Some(tokio::spawn(async move {
             let _ = clip_tx.set_priority(-10);
-            let _ = sync.drive_bulk_io(clip_tx, clip_rx).await;
+            if let Err(e) = sync.drive_bulk_io(clip_tx, clip_rx).await {
+                tracing::debug!("剪贴板流式通道结束 (viewer): {e:#}");
+            }
         }))
     } else {
         None

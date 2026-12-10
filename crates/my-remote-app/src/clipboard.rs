@@ -539,10 +539,16 @@ fn format_files_label(top_names: &[String]) -> String {
     }
 }
 
+/// 同一批本地文件在 OS 剪贴板序列号再次变化时允许重发的最小防抖间隔（避免 Explorer 单次复制触发双 seq 变更导致重复传大文件）
+const LOCAL_FILE_RESYNC_DEBOUNCE: Duration = Duration::from_millis(1500);
+
 /// 纯逻辑文本防回环状态机（保留全部跨平台无头单测覆盖）
 #[derive(Debug, Default)]
 struct ClipboardSyncTracker {
     last_synced_norm: Option<String>,
+    /// 仅作为连接/切回控制时的静默基线（尚未实际推送给对端）；
+    /// 若本机 OS 剪贴板序列号随后递增，允许用户显式再次复制同一段文本并触发发送。
+    baseline_only: bool,
 }
 
 impl ClipboardSyncTracker {
@@ -558,9 +564,17 @@ impl ClipboardSyncTracker {
         self.last_synced_norm.as_deref() != Some(norm.as_ref())
     }
 
+    #[cfg(test)]
     fn should_accept_local(&self, text: &str) -> bool {
+        self.should_accept_local_with_change(text, false)
+    }
+
+    fn should_accept_local_with_change(&self, text: &str, os_changed: bool) -> bool {
         if !Self::is_valid(text) {
             return false;
+        }
+        if os_changed && self.baseline_only {
+            return true;
         }
         let norm = normalize_for_dedup(text);
         self.last_synced_norm.as_deref() != Some(norm.as_ref())
@@ -569,15 +583,20 @@ impl ClipboardSyncTracker {
     fn commit(&mut self, text: &str) {
         if Self::is_valid(text) {
             self.last_synced_norm = Some(normalize_for_dedup(text).into_owned());
+            self.baseline_only = false;
         }
     }
 
     fn seed_baseline(&mut self, text: &str) {
-        self.commit(text);
+        if Self::is_valid(text) {
+            self.last_synced_norm = Some(normalize_for_dedup(text).into_owned());
+            self.baseline_only = true;
+        }
     }
 
     fn clear(&mut self) {
         self.last_synced_norm = None;
+        self.baseline_only = false;
     }
 }
 
@@ -585,7 +604,8 @@ impl ClipboardSyncTracker {
 #[derive(Default)]
 struct BulkSyncTracker {
     known_image_hashes: VecDeque<[u8; 32]>,
-    last_local_files_fp: Option<[u8; 32]>,
+    baseline_files_fp: Option<[u8; 32]>,
+    last_sent_files: Option<([u8; 32], Instant)>,
 }
 
 impl BulkSyncTracker {
@@ -602,22 +622,112 @@ impl BulkSyncTracker {
         }
     }
 
-    fn should_send_local_files(&self, fp: &[u8; 32]) -> bool {
-        self.last_local_files_fp.as_ref() != Some(fp)
+    fn seed_baseline_files(&mut self, fp: [u8; 32]) {
+        self.baseline_files_fp = Some(fp);
+        self.last_sent_files = None;
     }
 
-    fn commit_local_files(&mut self, fp: [u8; 32]) {
-        self.last_local_files_fp = Some(fp);
+    fn should_send_local_files(&self, fp: &[u8; 32], os_changed: bool, now: Instant) -> bool {
+        if let Some((last_fp, sent_at)) = self.last_sent_files {
+            if &last_fp == fp {
+                return os_changed && now.duration_since(sent_at) >= LOCAL_FILE_RESYNC_DEBOUNCE;
+            }
+        }
+        if self.baseline_files_fp.as_ref() == Some(fp) {
+            return os_changed;
+        }
+        true
+    }
+
+    fn commit_local_files(&mut self, fp: [u8; 32], now: Instant) {
+        self.baseline_files_fp = None;
+        self.last_sent_files = Some((fp, now));
     }
 
     fn clear_local_files(&mut self) {
-        self.last_local_files_fp = None;
+        self.baseline_files_fp = None;
+        self.last_sent_files = None;
     }
 }
 
 #[cfg(windows)]
 fn clipboard_seq_num() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(target_os = "macos")]
+fn with_clipboard_pool<R>(f: impl FnOnce() -> R) -> R {
+    use std::ffi::c_void;
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    struct PoolGuard(*mut c_void);
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
+
+    let _guard = PoolGuard(unsafe { objc_autoreleasePoolPush() });
+    f()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+fn with_clipboard_pool<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pasteboard_change_count() -> Option<isize> {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {}
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *const c_void;
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    with_clipboard_pool(|| unsafe {
+        let cls = objc_getClass(b"NSPasteboard\0".as_ptr().cast());
+        if cls.is_null() {
+            return None;
+        }
+        let sel_gp = sel_registerName(b"generalPasteboard\0".as_ptr().cast());
+        let f_gp: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let pb = f_gp(cls, sel_gp);
+        if pb.is_null() {
+            return None;
+        }
+        let sel_cc = sel_registerName(b"changeCount\0".as_ptr().cast());
+        let f_cc: unsafe extern "C" fn(*const c_void, *const c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const ());
+        Some(f_cc(pb, sel_cc))
+    })
+}
+
+/// 立即在刚打开的 QUIC Stream 3 上发送一帧无副作用的激活消息（`Abort { transfer_id: 0 }`），
+/// 促使 QUIC 立刻发出首个 `STREAM` 帧以唤醒对端 `accept_bi()`。
+///
+/// 背景：QUIC（`quinn`）中 `open_bi()` 仅在本地分配流 ID，直到真正写入字节后才会向对端通告该流。
+/// 若主控端打开流后不先写入任何字节（例如刚连上时本机剪贴板为文本/空/旧文件），被控端会永久阻塞在
+/// `accept_bi().await`，导致被控端复制文件或图片永远无法下发至主控端。
+/// 由于真实 `transfer_id` 从 1 起递增，对端（包括历史版本）收到 `Abort { transfer_id: 0 }`
+/// 时会静默忽略，完全向前/向后兼容。
+pub async fn activate_bulk_stream<W>(writer: &mut W) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    write_framed_msg(writer, &ClipboardStreamMsg::Abort { transfer_id: 0 }).await
 }
 
 enum ClipSignal {
@@ -1632,6 +1742,8 @@ where
 
 enum LocalClipboardItem {
     Empty,
+    /// 系统剪贴板正被其他进程独占（如 Explorer/微信正在写入），需保留重试而不丢失本次变更
+    Occupied,
     Files(Vec<PathBuf>),
     Image {
         width: u32,
@@ -1643,64 +1755,78 @@ enum LocalClipboardItem {
 
 fn read_local_clipboard_with_retry(cb: &mut arboard::Clipboard) -> LocalClipboardItem {
     for attempt in 0..3 {
+        let mut saw_occupied = false;
+
         // 1. 最高优先级探测文件列表（CF_HDROP / NSPasteboardTypeFileURL / text/uri-list）
         match cb.get().file_list() {
             Ok(files) if !files.is_empty() => return LocalClipboardItem::Files(files),
-            Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                std::thread::sleep(Duration::from_millis(12));
-                continue;
+            Err(arboard::Error::ClipboardOccupied) => {
+                saw_occupied = true;
             }
             _ => {}
         }
 
         // 2. 次高优先级探测位图图像（CF_DIBV5 / PNG / TIFF）
-        match cb.get_image() {
-            Ok(img)
-                if img.width > 0
-                    && img.height > 0
-                    && (img.bytes.len() as u64) <= MAX_CLIPBOARD_IMAGE_RAW_BYTES
-                    && img.bytes.len() == img.width.saturating_mul(img.height).saturating_mul(4) =>
-            {
-                return LocalClipboardItem::Image {
-                    width: img.width as u32,
-                    height: img.height as u32,
-                    rgba: img.bytes.into_owned(),
-                };
+        if !saw_occupied {
+            match cb.get_image() {
+                Ok(img)
+                    if img.width > 0
+                        && img.height > 0
+                        && (img.bytes.len() as u64) <= MAX_CLIPBOARD_IMAGE_RAW_BYTES
+                        && img.bytes.len()
+                            == img.width.saturating_mul(img.height).saturating_mul(4) =>
+                {
+                    return LocalClipboardItem::Image {
+                        width: img.width as u32,
+                        height: img.height as u32,
+                        rgba: img.bytes.into_owned(),
+                    };
+                }
+                Err(arboard::Error::ClipboardOccupied) => {
+                    saw_occupied = true;
+                }
+                _ => {}
             }
-            Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                std::thread::sleep(Duration::from_millis(12));
-                continue;
-            }
-            _ => {}
         }
 
         // 3. 普通 UTF-8 文本
-        match cb.get_text() {
-            Ok(text) if !text.is_empty() => return LocalClipboardItem::Text(text),
-            Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+        if !saw_occupied {
+            match cb.get_text() {
+                Ok(text) if !text.is_empty() => return LocalClipboardItem::Text(text),
+                Err(arboard::Error::ClipboardOccupied) => {
+                    saw_occupied = true;
+                }
+                _ => return LocalClipboardItem::Empty,
+            }
+        }
+
+        if saw_occupied {
+            if attempt < 2 {
                 std::thread::sleep(Duration::from_millis(12));
                 continue;
             }
-            _ => return LocalClipboardItem::Empty,
+            return LocalClipboardItem::Occupied;
         }
     }
     LocalClipboardItem::Empty
 }
 
 fn write_text_with_retry(cb: &mut arboard::Clipboard, text: &str) -> bool {
-    for attempt in 0..3 {
-        match cb.set_text(text.to_string()) {
-            Ok(()) => return true,
-            Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                tracing::debug!("写入本机文本剪贴板失败: {e}");
-                return false;
+    with_clipboard_pool(|| {
+        for attempt in 0..3 {
+            match cb.set_text(text.to_string()) {
+                Ok(()) => return true,
+                Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => {
+                    tracing::warn!("写入本机文本剪贴板失败: {e}");
+                    return false;
+                }
             }
         }
-    }
-    false
+        false
+    })
 }
 
 fn write_image_with_retry(
@@ -1709,40 +1835,58 @@ fn write_image_with_retry(
     height: u32,
     rgba: &[u8],
 ) -> bool {
-    for attempt in 0..3 {
-        let img = ImageData {
-            width: width as usize,
-            height: height as usize,
-            bytes: Cow::Borrowed(rgba),
-        };
-        match cb.set_image(img) {
-            Ok(()) => return true,
-            Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                tracing::debug!("写入本机图片剪贴板失败: {e}");
-                return false;
+    with_clipboard_pool(|| {
+        for attempt in 0..3 {
+            let img = ImageData {
+                width: width as usize,
+                height: height as usize,
+                bytes: Cow::Borrowed(rgba),
+            };
+            match cb.set_image(img) {
+                Ok(()) => return true,
+                Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => {
+                    tracing::warn!("写入本机图片剪贴板失败: {e}");
+                    return false;
+                }
             }
         }
-    }
-    false
+        false
+    })
 }
 
 fn write_files_with_retry(cb: &mut arboard::Clipboard, paths: &[PathBuf]) -> bool {
-    for attempt in 0..3 {
-        match cb.set().file_list(paths) {
-            Ok(()) => return true,
-            Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
-                std::thread::sleep(Duration::from_millis(15));
+    with_clipboard_pool(|| {
+        for attempt in 0..3 {
+            // arboard 3.7 在 Windows 写入 CF_HDROP 时未先调用 EmptyClipboard，
+            // 若旧剪贴板仍残留文本或图片，粘贴到微信等应用可能误读旧格式，需先清空。
+            #[cfg(windows)]
+            match cb.clear() {
+                Ok(()) => {}
+                Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("清空本机剪贴板以便写入文件失败: {e}");
+                    return false;
+                }
             }
-            Err(e) => {
-                tracing::debug!("写入本机文件剪贴板失败: {e}");
-                return false;
+            match cb.set().file_list(paths) {
+                Ok(()) => return true,
+                Err(arboard::Error::ClipboardOccupied) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(e) => {
+                    tracing::warn!("写入本机文件剪贴板失败: {e}");
+                    return false;
+                }
             }
         }
-    }
-    false
+        false
+    })
 }
 
 fn is_staged_by_lucidesk(paths: &[PathBuf], staging_root: &Path) -> bool {
@@ -1784,12 +1928,16 @@ fn run_clipboard_loop(
     let mut text_tracker = ClipboardSyncTracker::default();
     let mut bulk_tracker = BulkSyncTracker::default();
     let mut pending_local_retry = false;
+    let mut pending_os_change = false;
+    let mut occupied_retry_budget: u8 = 0;
     #[cfg(windows)]
     let mut last_seq = clipboard_seq_num();
     #[cfg(windows)]
     let mut zero_seq_warned = false;
     #[cfg(windows)]
     let mut last_zero_seq_read = Instant::now();
+    #[cfg(target_os = "macos")]
+    let mut last_change_count = macos_pasteboard_change_count();
 
     // 初始化当前系统剪贴板基线：
     // - 文本与常规截图在 push_initial=true 时自动同步；
@@ -1797,7 +1945,7 @@ fn run_clipboard_loop(
     match read_local_clipboard_with_retry(&mut cb) {
         LocalClipboardItem::Text(initial) => {
             if push_initial && outbound_enabled.load(Ordering::Relaxed) {
-                if text_tracker.should_accept_local(&initial) {
+                if text_tracker.should_accept_local_with_change(&initial, false) {
                     match ctrl_out.try_send(ControlMsg::ClipboardText(initial.clone())) {
                         Ok(()) => text_tracker.commit(&initial),
                         Err(TrySendError::Full(_)) => pending_local_retry = true,
@@ -1838,14 +1986,18 @@ fn run_clipboard_loop(
         LocalClipboardItem::Files(files) => {
             if !is_staged_by_lucidesk(&files, &staging_root) {
                 if let Some(fp) = local_file_list_fingerprint(&files) {
-                    bulk_tracker.commit_local_files(fp);
+                    bulk_tracker.seed_baseline_files(fp);
                 }
             }
         }
-        LocalClipboardItem::Empty => {}
+        LocalClipboardItem::Empty | LocalClipboardItem::Occupied => {}
     }
 
-    let poll_interval = Duration::from_millis(if cfg!(windows) { 120 } else { 250 });
+    let poll_interval = Duration::from_millis(if cfg!(any(windows, target_os = "macos")) {
+        120
+    } else {
+        250
+    });
     let mut last_poll = Instant::now();
 
     while !ctrl_out.is_closed() {
@@ -1894,9 +2046,15 @@ fn run_clipboard_loop(
                         text_tracker.commit(&remote_text);
                         bulk_tracker.clear_local_files();
                         pending_local_retry = false;
+                        pending_os_change = false;
+                        occupied_retry_budget = 0;
                         #[cfg(windows)]
                         {
                             last_seq = clipboard_seq_num();
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            last_change_count = macos_pasteboard_change_count();
                         }
                     }
                 }
@@ -1922,20 +2080,36 @@ fn run_clipboard_loop(
                             bulk_tracker.record_image(rb_sha);
                         }
                         pending_local_retry = false;
+                        pending_os_change = false;
+                        occupied_retry_budget = 0;
                         #[cfg(windows)]
                         {
                             last_seq = clipboard_seq_num();
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            last_change_count = macos_pasteboard_change_count();
                         }
                     }
                 }
                 ClipSignal::RemoteFiles { top_paths } => {
                     if write_files_with_retry(&mut cb, &top_paths) {
+                        tracing::info!(
+                            "已将对端文件剪贴板写入本机 ({role}): {} 项",
+                            top_paths.len()
+                        );
                         text_tracker.clear();
                         bulk_tracker.clear_local_files();
                         pending_local_retry = false;
+                        pending_os_change = false;
+                        occupied_retry_budget = 0;
                         #[cfg(windows)]
                         {
                             last_seq = clipboard_seq_num();
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            last_change_count = macos_pasteboard_change_count();
                         }
                     }
                 }
@@ -1955,16 +2129,22 @@ fn run_clipboard_loop(
                 LocalClipboardItem::Files(files) => {
                     if !is_staged_by_lucidesk(&files, &staging_root) {
                         if let Some(fp) = local_file_list_fingerprint(&files) {
-                            bulk_tracker.commit_local_files(fp);
+                            bulk_tracker.seed_baseline_files(fp);
                         }
                     }
                 }
-                LocalClipboardItem::Empty => {}
+                LocalClipboardItem::Empty | LocalClipboardItem::Occupied => {}
             }
             pending_local_retry = false;
+            pending_os_change = false;
+            occupied_retry_budget = 0;
             #[cfg(windows)]
             {
                 last_seq = clipboard_seq_num();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                last_change_count = macos_pasteboard_change_count();
             }
         }
 
@@ -1973,7 +2153,7 @@ fn run_clipboard_loop(
             last_poll = Instant::now();
 
             #[cfg(windows)]
-            let should_read = {
+            let (should_read, os_changed_now) = {
                 let seq = clipboard_seq_num();
                 if seq == 0 {
                     if !zero_seq_warned {
@@ -1987,55 +2167,98 @@ fn run_clipboard_loop(
                         || last_zero_seq_read.elapsed() >= Duration::from_secs(1)
                     {
                         last_zero_seq_read = Instant::now();
-                        true
+                        (true, false)
                     } else {
-                        false
+                        (false, false)
                     }
                 } else if seq != last_seq {
                     last_seq = seq;
-                    true
+                    (true, true)
                 } else {
-                    poked || pending_local_retry
+                    (poked || pending_local_retry, false)
                 }
             };
-            #[cfg(not(windows))]
-            let should_read = true;
+            #[cfg(target_os = "macos")]
+            let (should_read, os_changed_now) = {
+                let cur = macos_pasteboard_change_count();
+                match (cur, last_change_count) {
+                    (Some(c), Some(prev)) if c != prev => {
+                        last_change_count = Some(c);
+                        (true, true)
+                    }
+                    (Some(c), None) => {
+                        last_change_count = Some(c);
+                        (true, false)
+                    }
+                    (Some(_), Some(_)) => (poked || pending_local_retry, false),
+                    (None, _) => (true, false),
+                }
+            };
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let (should_read, os_changed_now) = (true, false);
+
+            if os_changed_now {
+                pending_os_change = true;
+                occupied_retry_budget = 15;
+            }
 
             if should_read {
                 let allow_out = outbound_enabled.load(Ordering::Relaxed);
+                let os_changed = pending_os_change;
+                let now = Instant::now();
                 match read_local_clipboard_with_retry(&mut cb) {
+                    LocalClipboardItem::Occupied => {
+                        if occupied_retry_budget > 0 {
+                            occupied_retry_budget -= 1;
+                            pending_local_retry = true;
+                        } else {
+                            pending_local_retry = false;
+                            pending_os_change = false;
+                        }
+                    }
                     LocalClipboardItem::Files(files) => {
+                        occupied_retry_budget = 0;
                         if is_staged_by_lucidesk(&files, &staging_root) {
                             pending_local_retry = false;
+                            pending_os_change = false;
                         } else if let Some(fp) = local_file_list_fingerprint(&files) {
                             if !allow_out {
-                                bulk_tracker.commit_local_files(fp);
+                                bulk_tracker.seed_baseline_files(fp);
                                 pending_local_retry = false;
-                            } else if bulk_tracker.should_send_local_files(&fp) {
+                                pending_os_change = false;
+                            } else if bulk_tracker.should_send_local_files(&fp, os_changed, now) {
                                 let ep = outbound_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                                match bulk_tx
-                                    .try_send(OutboundBulkJob::Files {
-                                        epoch: ep,
-                                        roots: files,
-                                    })
-                                {
+                                let count = files.len();
+                                match bulk_tx.try_send(OutboundBulkJob::Files {
+                                    epoch: ep,
+                                    roots: files,
+                                }) {
                                     Ok(()) => {
-                                        bulk_tracker.commit_local_files(fp);
+                                        tracing::info!(
+                                            "检测到本机复制文件 ({role})，已提交流式发送: {count} 项"
+                                        );
+                                        bulk_tracker.commit_local_files(fp, now);
                                         text_tracker.clear();
                                         pending_local_retry = false;
+                                        pending_os_change = false;
                                     }
                                     Err(TrySendError::Full(_)) => {
                                         pending_local_retry = true;
                                     }
                                     Err(TrySendError::Closed(_)) => {
                                         // Stream 3 未激活（如轻量 CLI 连接）：静默记录指纹防空转重试
-                                        bulk_tracker.commit_local_files(fp);
+                                        bulk_tracker.seed_baseline_files(fp);
                                         pending_local_retry = false;
+                                        pending_os_change = false;
                                     }
                                 }
                             } else {
                                 pending_local_retry = false;
+                                pending_os_change = false;
                             }
+                        } else {
+                            pending_local_retry = false;
+                            pending_os_change = false;
                         }
                     }
                     LocalClipboardItem::Image {
@@ -2043,10 +2266,12 @@ fn run_clipboard_loop(
                         height,
                         rgba,
                     } => {
+                        occupied_retry_budget = 0;
                         let sha = canonical_rgba_sha256(width, height, &rgba);
                         if !allow_out {
                             bulk_tracker.record_image(sha);
                             pending_local_retry = false;
+                            pending_os_change = false;
                         } else if !bulk_tracker.is_known_image(&sha) {
                             let ep = outbound_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                             match bulk_tx.try_send(OutboundBulkJob::Image {
@@ -2061,6 +2286,7 @@ fn run_clipboard_loop(
                                     text_tracker.clear();
                                     bulk_tracker.clear_local_files();
                                     pending_local_retry = false;
+                                    pending_os_change = false;
                                 }
                                 Err(TrySendError::Full(_)) => {
                                     pending_local_retry = true;
@@ -2068,26 +2294,31 @@ fn run_clipboard_loop(
                                 Err(TrySendError::Closed(_)) => {
                                     bulk_tracker.record_image(sha);
                                     pending_local_retry = false;
+                                    pending_os_change = false;
                                 }
                             }
                         } else {
                             pending_local_retry = false;
+                            pending_os_change = false;
                         }
                     }
                     LocalClipboardItem::Text(local_text) => {
+                        occupied_retry_budget = 0;
                         if !allow_out {
                             text_tracker.seed_baseline(&local_text);
                             pending_local_retry = false;
-                        } else if text_tracker.should_accept_local(&local_text) {
+                            pending_os_change = false;
+                        } else if text_tracker
+                            .should_accept_local_with_change(&local_text, os_changed)
+                        {
                             // 用户新复制了文本，同时打断任何尚未传完的旧大文件流
                             outbound_epoch.fetch_add(1, Ordering::AcqRel);
-                            match ctrl_out
-                                .try_send(ControlMsg::ClipboardText(local_text.clone()))
-                            {
+                            match ctrl_out.try_send(ControlMsg::ClipboardText(local_text.clone())) {
                                 Ok(()) => {
                                     text_tracker.commit(&local_text);
                                     bulk_tracker.clear_local_files();
                                     pending_local_retry = false;
+                                    pending_os_change = false;
                                 }
                                 Err(TrySendError::Full(_)) => {
                                     pending_local_retry = true;
@@ -2096,10 +2327,13 @@ fn run_clipboard_loop(
                             }
                         } else {
                             pending_local_retry = false;
+                            pending_os_change = false;
                         }
                     }
                     LocalClipboardItem::Empty => {
+                        occupied_retry_budget = 0;
                         pending_local_retry = false;
+                        pending_os_change = false;
                     }
                 }
             }
@@ -2148,7 +2382,176 @@ mod tests {
         let mut tracker = ClipboardSyncTracker::default();
         tracker.seed_baseline("existing host text");
         assert!(!tracker.should_accept_local("existing host text"));
+        assert!(!tracker.should_accept_local_with_change("existing host text", false));
+        // 若用户在连上后显式再次 Ctrl+C 复制同一段文本（OS 序列号递增），应允许推送
+        assert!(tracker.should_accept_local_with_change("existing host text", true));
+        tracker.commit("existing host text");
+        assert!(!tracker.should_accept_local_with_change("existing host text", true));
         assert!(tracker.should_accept_local("newly copied on host"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_change_count_reads_non_negative_counter() {
+        let count = macos_pasteboard_change_count();
+        assert!(count.is_some(), "NSPasteboard.changeCount should succeed");
+    }
+
+    #[test]
+    fn bulk_tracker_baseline_and_explicit_recopy_debounce() {
+        let mut tracker = BulkSyncTracker::default();
+        let fp = [0x42u8; 32];
+        let t0 = Instant::now();
+
+        // 连接前已留在剪贴板的旧文件仅作为静默基线，轮询时不自动上传
+        tracker.seed_baseline_files(fp);
+        assert!(!tracker.should_send_local_files(&fp, false, t0));
+        // 但用户连上后显式再次 Ctrl+C 该文件（OS 序列号变化）时必须立即放行
+        assert!(tracker.should_send_local_files(&fp, true, t0));
+
+        tracker.commit_local_files(fp, t0);
+        // 防抖窗口内避免 Explorer 双 seq 变更触发重复上传大文件
+        assert!(!tracker.should_send_local_files(&fp, false, t0 + Duration::from_millis(500)));
+        assert!(!tracker.should_send_local_files(&fp, true, t0 + Duration::from_millis(500)));
+        // 超过防抖间隔后再次显式复制同一文件时允许重新同步
+        assert!(tracker.should_send_local_files(
+            &fp,
+            true,
+            t0 + LOCAL_FILE_RESYNC_DEBOUNCE + Duration::from_millis(10)
+        ));
+    }
+
+    #[tokio::test]
+    async fn quic_stream3_activation_unblocks_host_to_viewer_file_copy() {
+        use my_remote_net::quic_transport::{QuicHostServer, QuicViewerClient};
+        use tokio::time::timeout;
+
+        let test_base = std::env::temp_dir().join(format!(
+            "lucidesk_clip_quic_{:08x}",
+            rand::random::<u32>()
+        ));
+        let src_dir = test_base.join("win_src");
+        let recv_root = test_base.join("mac_staging");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&recv_root).unwrap();
+
+        let src_file = src_dir.join("测试 报告.pdf");
+        let payload: Vec<u8> = (0..300 * 1024).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        fs::write(&src_file, &payload).unwrap();
+
+        let server = QuicHostServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        let client = QuicViewerClient::new_pinned(server.certificate_fingerprint()).unwrap();
+
+        let (host_bulk_tx, host_bulk_rx) = tokio_mpsc::channel::<OutboundBulkJob>(4);
+        let host_handle = Arc::new(ClipboardSyncHandle {
+            role: "host-test",
+            staging_root: test_base.join("host_staging"),
+            outbound_enabled: Arc::new(AtomicBool::new(true)),
+            outbound_epoch: Arc::new(AtomicU64::new(1)),
+            signal_tx: Mutex::new(None),
+            bulk_rx: Mutex::new(Some(host_bulk_rx)),
+            progress_cb: None,
+            join: Mutex::new(None),
+        });
+
+        let (viewer_sig_tx, viewer_sig_rx) = std_mpsc::channel::<ClipSignal>();
+        let (_viewer_bulk_tx, viewer_bulk_rx) = tokio_mpsc::channel::<OutboundBulkJob>(4);
+        let viewer_handle = Arc::new(ClipboardSyncHandle {
+            role: "viewer-test",
+            staging_root: recv_root.clone(),
+            outbound_enabled: Arc::new(AtomicBool::new(true)),
+            outbound_epoch: Arc::new(AtomicU64::new(0)),
+            signal_tx: Mutex::new(Some(viewer_sig_tx)),
+            bulk_rx: Mutex::new(Some(viewer_bulk_rx)),
+            progress_cb: None,
+            join: Mutex::new(None),
+        });
+
+        let host_handle_bg = host_handle.clone();
+        let host_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            // Stream 0: 控制流握手
+            let (_ctrl_tx, mut ctrl_rx) = conn.accept_bi().await.unwrap();
+            let hello: u32 = read_framed_msg_limited(&mut ctrl_rx, 16).await.unwrap();
+            assert_eq!(hello, 1);
+
+            // Stream 3: 剪贴板流必须在 viewer 未复制大文件/图片的情况下依然立刻被 accept_bi() 唤醒
+            let (clip_tx, clip_rx) = timeout(Duration::from_secs(3), conn.accept_bi())
+                .await
+                .expect("host accept_bi() must wake up immediately after viewer activate_bulk_stream")
+                .unwrap();
+
+            let clip_fut = host_handle_bg.drive_bulk_io(clip_tx, clip_rx);
+            let extra_fut = async {
+                let (mut s_tx, mut s_rx) = conn.accept_bi().await.unwrap();
+                let selector: u32 = read_framed_msg_limited(&mut s_rx, 16).await.unwrap();
+                assert_eq!(selector, 99);
+                write_framed_msg(&mut s_tx, &99u32).await.unwrap();
+            };
+
+            let _ = tokio::join!(extra_fut, async {
+                let _ = timeout(Duration::from_secs(5), clip_fut).await;
+            });
+        });
+
+        let conn = client.connect(addr).await.unwrap();
+        let (mut ctrl_tx, _ctrl_rx) = conn.open_bi().await.unwrap();
+        write_framed_msg(&mut ctrl_tx, &1u32).await.unwrap();
+
+        // 主控端（模拟 macOS）打开 Stream 3 并发送激活帧，随后本机不复制任何图片或文件
+        let (mut clip_tx, clip_rx) = conn.open_bi().await.unwrap();
+        activate_bulk_stream(&mut clip_tx).await.unwrap();
+        let _ = clip_tx.set_priority(-10);
+        let viewer_task = tokio::spawn(async move {
+            let _ = viewer_handle.drive_bulk_io(clip_tx, clip_rx).await;
+        });
+
+        // 被控端（模拟 Windows）复制文件 -> 应立即经 Stream 3 送达主控端
+        host_bulk_tx
+            .send(OutboundBulkJob::Files {
+                epoch: 1,
+                roots: vec![src_file.clone()],
+            })
+            .await
+            .unwrap();
+
+        let received = tokio::task::spawn_blocking(move || {
+            viewer_sig_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .await
+        .unwrap();
+
+        match received {
+            ClipSignal::RemoteFiles { top_paths } => {
+                assert_eq!(top_paths.len(), 1);
+                assert_eq!(
+                    top_paths[0].file_name().and_then(|s| s.to_str()),
+                    Some("测试 报告.pdf")
+                );
+                assert!(is_staged_by_lucidesk(&top_paths, &recv_root));
+                assert_eq!(fs::read(&top_paths[0]).unwrap(), payload);
+            }
+            _ => panic!("expected RemoteFiles from host"),
+        }
+
+        // 同时验证后续打开的子通道（如副屏/文件传输）与 Stream 3 互不串流
+        let (mut extra_tx, mut extra_rx) = conn.open_bi().await.unwrap();
+        write_framed_msg(&mut extra_tx, &99u32).await.unwrap();
+        let echoed: u32 = timeout(
+            Duration::from_secs(3),
+            read_framed_msg_limited(&mut extra_rx, 16),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(echoed, 99);
+
+        drop(host_bulk_tx);
+        viewer_task.abort();
+        conn.close(0u32.into(), b"done");
+        let _ = timeout(Duration::from_secs(3), host_task).await;
+        let _ = fs::remove_dir_all(&test_base);
     }
 
     #[test]

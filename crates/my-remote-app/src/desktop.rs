@@ -696,22 +696,31 @@ async fn session_with_hello(
     let clip_stream_task = clipboard_sync.clone().map(|sync| {
         let clip_stream_conn = conn.clone();
         tokio::spawn(async move {
-            if let Ok((clip_tx, clip_rx)) = clip_stream_conn.accept_bi().await {
-                let _ = clip_tx.set_priority(-10);
-                let clipboard = sync.drive_bulk_io(clip_tx, clip_rx);
-                if !client_supports_v11 && file_server.is_none() {
-                    let _ = clipboard.await;
-                } else {
-                    let _ = tokio::join!(
-                        clipboard,
-                        monitors::serve(
-                            &clip_stream_conn,
-                            display_catalog_for_serve,
-                            inputs,
-                            secondary_video,
-                            file_server,
-                        ),
-                    );
+            match clip_stream_conn.accept_bi().await {
+                Ok((clip_tx, clip_rx)) => {
+                    let _ = clip_tx.set_priority(-10);
+                    let clipboard = async move {
+                        if let Err(e) = sync.drive_bulk_io(clip_tx, clip_rx).await {
+                            tracing::debug!("剪贴板流式通道结束 (host): {e:#}");
+                        }
+                    };
+                    if !client_supports_v11 && file_server.is_none() {
+                        clipboard.await;
+                    } else {
+                        let _ = tokio::join!(
+                            clipboard,
+                            monitors::serve(
+                                &clip_stream_conn,
+                                display_catalog_for_serve,
+                                inputs,
+                                secondary_video,
+                                file_server,
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("等待剪贴板流式通道结束 (host): {e:#}");
                 }
             }
         })

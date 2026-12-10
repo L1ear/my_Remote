@@ -170,9 +170,16 @@ pub async fn connect(
     let clip_stream_conn = conn.clone();
     let clip_stream_sync = clipboard_sync.clone();
     let clip_stream_task = tokio::spawn(async move {
-        if let Ok((clip_tx, clip_rx)) = clip_stream_conn.open_bi().await {
-            let _ = clip_tx.set_priority(-10);
-            let _ = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await;
+        if let Ok((mut clip_tx, clip_rx)) = clip_stream_conn.open_bi().await {
+            if crate::clipboard::activate_bulk_stream(&mut clip_tx)
+                .await
+                .is_ok()
+            {
+                let _ = clip_tx.set_priority(-10);
+                if let Err(e) = clip_stream_sync.drive_bulk_io(clip_tx, clip_rx).await {
+                    tracing::debug!("剪贴板流式通道结束 (cli-viewer): {e:#}");
+                }
+            }
         }
     });
     let ctrl_reader = tokio::spawn(async move {
