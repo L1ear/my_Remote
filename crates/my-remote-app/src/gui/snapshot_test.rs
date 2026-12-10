@@ -2005,6 +2005,9 @@ fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
     assert!(ui_state.session_toast.is_none());
 
     // 收到告警型虚拟屏提示时应以告警样式弹出
+    let dxgi_warn =
+        "⚠ DXGI 硬件采集暂不可用，当前已降级至 GDI 软采集，请点击「修复/重载驱动」绑定物理显卡"
+            .to_string();
     notice_info
         .virtual_display_state
         .as_mut()
@@ -2017,4 +2020,51 @@ fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
         .expect("warning toast should pop");
     assert!(warn_msg.contains("基础显示适配器"));
     assert!(*is_warn);
+
+    // 告警自动淡出后，远端短暂抖动 Some -> None -> Some 不得在冷却期内反复重新弹出
+    ui_state.session_toast = None;
+    notice_info
+        .virtual_display_state
+        .as_mut()
+        .unwrap()
+        .last_notice = None;
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    notice_info
+        .virtual_display_state
+        .as_mut()
+        .unwrap()
+        .last_notice = Some("⚠ 当前虚拟屏运行在基础显示适配器".to_string());
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    assert!(
+        ui_state.session_toast.is_none(),
+        "flapping identical warning notice must not re-pop within cooldown"
+    );
+
+    // 不同的新告警仍应立刻弹出，且点击关闭后即便状态继续抖动也不得再次弹回
+    notice_info
+        .virtual_display_state
+        .as_mut()
+        .unwrap()
+        .last_notice = Some(dxgi_warn.clone());
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    assert!(ui_state.session_toast.is_some());
+    ui_state.dismiss_session_toast();
+    assert!(ui_state.session_toast.is_none());
+
+    notice_info
+        .virtual_display_state
+        .as_mut()
+        .unwrap()
+        .last_notice = None;
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    notice_info
+        .virtual_display_state
+        .as_mut()
+        .unwrap()
+        .last_notice = Some(dxgi_warn);
+    hud::sync_session_notices(&mut ui_state, &notice_info);
+    assert!(
+        ui_state.session_toast.is_none(),
+        "manually dismissed warning toast must stay dismissed across notice flapping"
+    );
 }

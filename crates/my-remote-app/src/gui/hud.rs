@@ -121,6 +121,20 @@ fn is_warning_notice(msg: &str) -> bool {
         || (msg.contains("不支持") && !msg.contains("已自动切换至虚拟屏"))
 }
 
+const WARNING_TOAST_REPEAT_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn should_suppress_warning_toast(ui_state: &UiLocalState, msg: &str) -> bool {
+    if ui_state.dismissed_warning_toasts.contains(msg) {
+        return true;
+    }
+    ui_state
+        .last_warning_toast_shown
+        .as_ref()
+        .is_some_and(|(prev, shown_at)| {
+            prev == msg && shown_at.elapsed() < WARNING_TOAST_REPEAT_COOLDOWN
+        })
+}
+
 /// 将远端下发的最新分辨率/虚拟屏状态提示同步为会话悬浮弹窗，确保用户第一时间获知自动切虚拟屏或失败原因
 pub(crate) fn sync_session_notices(ui_state: &mut UiLocalState, info: &ConnectedSessionInfo) {
     let cur_disp = info
@@ -138,7 +152,9 @@ pub(crate) fn sync_session_notices(ui_state: &mut UiLocalState, info: &Connected
         ui_state.last_seen_display_notice = cur_disp.clone();
         if let Some(msg) = cur_disp {
             let warn = is_warning_notice(&msg);
-            ui_state.push_session_toast(msg, warn);
+            if !warn || !should_suppress_warning_toast(ui_state, &msg) {
+                ui_state.push_session_toast(msg, warn);
+            }
             if cur_vdd != ui_state.last_seen_vdd_notice {
                 ui_state.last_seen_vdd_notice = cur_vdd;
             }
@@ -150,7 +166,9 @@ pub(crate) fn sync_session_notices(ui_state: &mut UiLocalState, info: &Connected
         ui_state.last_seen_vdd_notice = cur_vdd.clone();
         if let Some(msg) = cur_vdd {
             let warn = is_warning_notice(&msg);
-            ui_state.push_session_toast(msg, warn);
+            if !warn || !should_suppress_warning_toast(ui_state, &msg) {
+                ui_state.push_session_toast(msg, warn);
+            }
         }
     }
 }
@@ -989,7 +1007,7 @@ fn render_session_toast_pill(
         ctx.request_repaint();
     }
     if dismiss {
-        ui_state.session_toast = None;
+        ui_state.dismiss_session_toast();
     }
 }
 

@@ -699,16 +699,48 @@ pub(crate) fn rank_primary_output_candidate(
 
 /// 纯逻辑判定：刚建立的 DXGI 主屏采集会话在长期未产出有效首帧（`first == true`）时是否应判定为过渡僵死，
 /// 立即切回 GDI 兜底出图并在短退避后重建 DXGI（根治锁屏解锁 `Winlogon -> Default` 后 DXGI 首帧 `WAIT_TIMEOUT`/`SkipBlank` 永久卡死）。
+///
+/// 关键保护：若已持有有效桌面画面缓存（`has_valid_cache == true`，例如解锁 300ms GDI 宽限或上一次 GDI 补图已出图）
+/// 且未持续吐出全零黑帧，静态桌面下 DXGI 等待新帧属于正常行为，绝不可每 900ms 销毁并重建 DXGI 造成无限震荡。
 pub(crate) fn should_recover_stalled_dxgi_first_frame(
     is_primary: bool,
     dxgi_first: bool,
+    has_valid_cache: bool,
     dxgi_age_ms: u64,
     consecutive_blank_frames: u32,
 ) -> bool {
     if !is_primary || !dxgi_first {
         return false;
     }
-    dxgi_age_ms >= 900 || consecutive_blank_frames >= 4
+    if consecutive_blank_frames >= 4 {
+        return true;
+    }
+    !has_valid_cache && dxgi_age_ms >= 900
+}
+
+/// 纯逻辑判定：主屏当前处于非安全桌面的 GDI 兜底时，是否应向用户弹出「DXGI 硬件采集暂不可用」告警。
+///
+/// 仅当 DXGI 在普通桌面**持续真实初始化失败 >= 4 秒**且存在明确错误原因（排除驱动热重载、解锁 300ms 宽限期
+/// 与静态首帧临时 GDI 补图）时才触发告警，避免瞬态切屏或无错误过渡态误报「修复/重载驱动」。
+pub(crate) fn should_emit_dxgi_gdi_fallback_warning(
+    is_primary: bool,
+    dxgi_active: bool,
+    on_secure_desktop: bool,
+    driver_reload_in_progress: bool,
+    in_default_desktop_grace: bool,
+    has_dxgi_error: bool,
+    dxgi_failed_on_default_ms: Option<u64>,
+) -> bool {
+    if !is_primary
+        || dxgi_active
+        || on_secure_desktop
+        || driver_reload_in_progress
+        || in_default_desktop_grace
+        || !has_dxgi_error
+    {
+        return false;
+    }
+    dxgi_failed_on_default_ms.is_some_and(|ms| ms >= 4_000)
 }
 
 #[derive(Debug, Clone)]
@@ -2039,7 +2071,21 @@ impl DxgiCaptureState {
                 );
             }
         }
-        if !self.on_secure_desktop && self.output_name.is_none() {
+        let in_default_grace = self
+            .default_desktop_grace_until
+            .is_some_and(|until| Instant::now() < until);
+        let dxgi_failed_ms = self
+            .dxgi_failed_on_default_since
+            .map(|t| t.elapsed().as_millis() as u64);
+        if should_emit_dxgi_gdi_fallback_warning(
+            self.output_name.is_none(),
+            false,
+            self.on_secure_desktop,
+            win_vdd::is_driver_reload_in_progress(),
+            in_default_grace,
+            self.last_dxgi_error.is_some(),
+            dxgi_failed_ms,
+        ) {
             let reason = self
                 .last_dxgi_error
                 .as_deref()
@@ -2223,6 +2269,7 @@ impl DxgiCaptureState {
                 );
                 if was_secure && !d.is_secure {
                     let now = Instant::now();
+                    self.has_valid_cache = false;
                     self.secure_desktop_exited_at = Some(now);
                     self.default_desktop_grace_until = Some(now + Duration::from_millis(300));
                     self.no_output_since = None;
@@ -2242,6 +2289,7 @@ impl DxgiCaptureState {
         let now_secure = desk.as_ref().map(|d| d.is_secure).unwrap_or(false);
         if was_secure && !now_secure {
             let now = Instant::now();
+            self.has_valid_cache = false;
             self.secure_desktop_exited_at = Some(now);
             self.default_desktop_grace_until = Some(now + Duration::from_millis(300));
             self.no_output_since = None;
@@ -2585,18 +2633,20 @@ impl DxgiCaptureState {
             }
         }
 
-        // 无论是否为 Parsec 虚拟屏，若新建 DXGI 采集器超过 900ms 或连续 >=4 帧全黑仍未产出首帧，
-        // 立即释放僵尸 DXGI 会话并切回 GDI 秒出真实桌面，防止解锁/拓扑切换后永久停在旧画面！
+        // 无论是否为 Parsec 虚拟屏，若新建 DXGI 采集器尚未产出首帧且当前无有效缓存超过 900ms，
+        // 或连续 >=4 帧全黑，立即释放僵尸 DXGI 会话并切回 GDI 秒出真实桌面，防止解锁/拓扑切换后永久停在旧画面！
         if let Some(core) = self.dxgi.as_ref() {
             if should_recover_stalled_dxgi_first_frame(
                 self.output_name.is_none(),
                 core.first,
+                self.has_valid_cache,
                 core.created_at.elapsed().as_millis() as u64,
                 self.consecutive_blank_frames,
             ) {
                 tracing::warn!(
-                    "DXGI 主屏采集建立后 {}ms 仍未产出有效首帧 (blanks={}, parsec={})，临时切回 GDI 立即出图并延后重建 DXGI",
+                    "DXGI 主屏采集建立后 {}ms 仍未产出有效首帧 (valid_cache={}, blanks={}, parsec={})，临时切回 GDI 立即出图并延后重建 DXGI",
                     core.created_at.elapsed().as_millis(),
+                    self.has_valid_cache,
                     self.consecutive_blank_frames,
                     core.is_parsec_virtual
                 );
@@ -2604,7 +2654,7 @@ impl DxgiCaptureState {
                 self.gdi = None;
                 self.blank_only_since = None;
                 self.consecutive_blank_frames = 0;
-                self.dxgi_retry_backoff_ms = 600;
+                self.dxgi_retry_backoff_ms = (self.dxgi_retry_backoff_ms.max(600)).min(2000);
                 self.last_dxgi_retry = Instant::now();
                 return self.acquire_via_gdi(timeout_ms, bgra_cache);
             }
@@ -3356,10 +3406,28 @@ mod tests {
 
     #[test]
     fn stalled_dxgi_first_frame_watchdog_recovers_post_unlock_zombie_duplication() {
-        assert!(!should_recover_stalled_dxgi_first_frame(true, false, 5_000, 10));
-        assert!(!should_recover_stalled_dxgi_first_frame(false, true, 5_000, 10));
-        assert!(!should_recover_stalled_dxgi_first_frame(true, true, 500, 2));
-        assert!(should_recover_stalled_dxgi_first_frame(true, true, 900, 0));
-        assert!(should_recover_stalled_dxgi_first_frame(true, true, 120, 4));
+        assert!(!should_recover_stalled_dxgi_first_frame(true, false, false, 5_000, 10));
+        assert!(!should_recover_stalled_dxgi_first_frame(false, true, false, 5_000, 10));
+        assert!(!should_recover_stalled_dxgi_first_frame(true, true, false, 500, 2));
+        // 无有效画面缓存时 900ms 未出首帧立即切回 GDI 补图
+        assert!(should_recover_stalled_dxgi_first_frame(true, true, false, 900, 0));
+        // 已有有效画面缓存且无全黑帧时，静态桌面 WAIT_TIMEOUT 不得销毁健康 DXGI 造成震荡
+        assert!(!should_recover_stalled_dxgi_first_frame(true, true, true, 5_000, 0));
+        // 即使已有缓存，若 DXGI 持续吐出 >=4 帧全黑仍需立即恢复
+        assert!(should_recover_stalled_dxgi_first_frame(true, true, true, 120, 4));
+    }
+
+    #[test]
+    fn dxgi_gdi_fallback_warning_ignores_transient_transitions_and_requires_sustained_error() {
+        // 瞬态无错误过渡态（如首帧 GDI 补图、解锁宽限期、驱动热重载）绝不弹窗误报
+        assert!(!should_emit_dxgi_gdi_fallback_warning(true, false, false, false, false, false, Some(10_000)));
+        assert!(!should_emit_dxgi_gdi_fallback_warning(true, false, false, false, true, true, Some(10_000)));
+        assert!(!should_emit_dxgi_gdi_fallback_warning(true, false, false, true, false, true, Some(10_000)));
+        assert!(!should_emit_dxgi_gdi_fallback_warning(true, false, true, false, false, true, Some(10_000)));
+        assert!(!should_emit_dxgi_gdi_fallback_warning(true, true, false, false, false, true, Some(10_000)));
+        // 瞬时单次 DXGI 失败 (< 4s) 不弹窗，等待自动退避恢复
+        assert!(!should_emit_dxgi_gdi_fallback_warning(true, false, false, false, false, true, Some(1_500)));
+        // 仅当普通桌面持续真实失败 >= 4s 才告警
+        assert!(should_emit_dxgi_gdi_fallback_warning(true, false, false, false, false, true, Some(4_000)));
     }
 }

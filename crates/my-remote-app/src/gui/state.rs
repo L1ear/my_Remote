@@ -3,7 +3,7 @@
 use super::theme::AccentPreset;
 use crate::config::{AppConfig, ScaleMode};
 use egui::{Pos2, Vec2};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 /// 界面主题偏好：深色 / 浅色 / 跟随系统
@@ -374,6 +374,10 @@ pub struct UiLocalState {
     /// 已同步到悬浮提示气泡的最新远端显示/虚拟屏通知（避免重复弹出）
     pub last_seen_display_notice: Option<String>,
     pub last_seen_vdd_notice: Option<String>,
+    /// 最近一次弹出的告警类虚拟屏提示及其时间（抑制 `Some -> None -> Some` 短时抖动重复弹窗）
+    pub last_warning_toast_shown: Option<(String, Instant)>,
+    /// 本次会话内被用户手动关闭的告警提示集合（避免点 `×` 后因状态抖动再次弹回）
+    pub dismissed_warning_toasts: HashSet<String>,
     /// 缓存当前所在本机显示器的最优远控匹配分辨率：`(native_display_id, backing_px, resolved_px)`
     pub cached_local_monitor_px: Option<(u32, (u32, u32), (u32, u32))>,
 }
@@ -433,6 +437,8 @@ impl UiLocalState {
             session_toast: None,
             last_seen_display_notice: None,
             last_seen_vdd_notice: None,
+            last_warning_toast_shown: None,
+            dismissed_warning_toasts: HashSet::new(),
             cached_local_monitor_px: None,
         }
     }
@@ -443,7 +449,20 @@ impl UiLocalState {
         if msg.trim().is_empty() {
             return;
         }
-        self.session_toast = Some((msg, is_warning, Instant::now()));
+        let now = Instant::now();
+        if is_warning {
+            self.last_warning_toast_shown = Some((msg.clone(), now));
+        }
+        self.session_toast = Some((msg, is_warning, now));
+    }
+
+    /// 手动关闭当前会话悬浮提示气泡；若为告警提示，则在本会话内抑制同文案反复弹回
+    pub fn dismiss_session_toast(&mut self) {
+        if let Some((msg, is_warning, _)) = self.session_toast.take() {
+            if is_warning {
+                self.dismissed_warning_toasts.insert(msg);
+            }
+        }
     }
 
     /// 当前实际生效的主题
