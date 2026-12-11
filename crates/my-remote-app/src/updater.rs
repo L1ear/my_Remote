@@ -2662,7 +2662,7 @@ mod tests {
         // 非阻塞探针：在交互桌面会话中应能通过 GetShellWindow 或 ToolHelp 回落找到 explorer.exe，
         // 在无桌面的 GitHub Actions runner 中返回 None 也绝不崩溃。
         let pid = find_session_explorer_pid();
-        if let Some(p) = pid {
+        if let Some((p, _)) = pid {
             assert!(p > 0);
         }
     }

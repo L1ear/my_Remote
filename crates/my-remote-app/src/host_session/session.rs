@@ -7,7 +7,8 @@
 
 use super::control_router::{enrich_vdd_snapshot, run_control_reader, ControlContext};
 use super::handshake::{
-    create_platform_capturer, read_client_hello, resolve_keymap, verify_auth, ClientHandshake,
+    create_platform_capturer, read_host_request, resolve_keymap, verify_auth, ClientHandshake,
+    HostRequest,
 };
 use super::input_pipeline::{run_input_pipeline, InputPipelineContext};
 use super::monitors;
@@ -49,7 +50,12 @@ pub(super) async fn run_session(
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
     announced_connected: &AtomicBool,
 ) -> Result<()> {
-    let hello = read_client_hello(conn).await?;
+    let hello = match read_host_request(conn).await? {
+        HostRequest::Desktop(hello) => hello,
+        HostRequest::Preview { tx, request } => {
+            return super::preview::serve_preview(conn, tx, request, auth, &slot).await;
+        }
+    };
     session_with_hello(
         conn,
         hello,

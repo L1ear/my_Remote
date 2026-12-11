@@ -86,6 +86,8 @@ pub enum WebIpcCommand {
     DismissToast,
     /// 从记忆列表中移除离线设备
     RemoveSavedPeer { virtual_ipv4: String },
+    /// 拉取选中在线设备的桌面缩略图预览
+    RequestDesktopPreview { target_ip: String },
     /// 保存设置页配置草稿并立即应用到引擎与系统服务
     SaveConfig {
         draft: WebConfigDraft,
@@ -127,6 +129,8 @@ pub struct WebConfigDraft {
     pub require_access_password: bool,
     #[serde(default)]
     pub allow_file_transfer: bool,
+    #[serde(default = "default_true_ipc")]
+    pub allow_desktop_preview: bool,
     pub access_password: String,
     pub desktop_port: u16,
     pub default_scale_mode: String,
@@ -165,6 +169,7 @@ impl WebConfigDraft {
         }
         out.require_access_password = self.require_access_password;
         out.allow_file_transfer = self.allow_file_transfer;
+        out.allow_desktop_preview = self.allow_desktop_preview;
         out.access_password = self.access_password.trim().to_string();
         out.assistance_server = self.assistance_server.trim().to_string();
         if self.desktop_port > 0 {
@@ -342,6 +347,7 @@ pub struct ConfigDto {
     pub bootstrap_peers_text: String,
     pub require_access_password: bool,
     pub allow_file_transfer: bool,
+    pub allow_desktop_preview: bool,
     pub access_password: String,
     pub desktop_port: u16,
     pub default_scale_mode: String,
@@ -951,6 +957,7 @@ pub fn build_hub_payload(
             bootstrap_peers_text: snap.config.bootstrap_peers.join("\n"),
             require_access_password: snap.config.require_access_password,
             allow_file_transfer: snap.config.allow_file_transfer,
+            allow_desktop_preview: snap.config.allow_desktop_preview,
             access_password: snap.config.access_password.clone(),
             desktop_port: snap.config.desktop_port,
             default_scale_mode: scale_mode_key(snap.config.default_scale_mode),
@@ -1092,5 +1099,22 @@ mod tests {
         let dismiss: WebIpcCommand =
             serde_json::from_str(r#"{"cmd":"dismiss_cert_changed"}"#).expect("valid dismiss json");
         assert!(matches!(dismiss, WebIpcCommand::DismissCertChanged));
+    }
+
+    #[test]
+    fn desktop_preview_ipc_and_config_round_trip() {
+        let cmd: WebIpcCommand = serde_json::from_str(
+            r#"{"cmd":"request_desktop_preview","target_ip":"10.126.126.7"}"#,
+        )
+        .expect("valid request_desktop_preview json");
+        assert!(matches!(
+            cmd,
+            WebIpcCommand::RequestDesktopPreview { ref target_ip } if target_ip == "10.126.126.7"
+        ));
+
+        let snap = EngineUiSnapshot::new(AppConfig::default());
+        let payload = build_hub_payload(&snap, ThemeMode::Dark, false, AccentPreset::Blue, false, false);
+        let json = serde_json::to_value(&payload).expect("payload serializes");
+        assert_eq!(json["config"]["allow_desktop_preview"], serde_json::Value::Bool(true));
     }
 }

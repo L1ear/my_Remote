@@ -3,6 +3,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod file_transfer;
+pub mod preview;
+
+pub use preview::{
+    DesktopPreviewRequest, DesktopPreviewResponse, DesktopPreviewStatus, DESKTOP_PREVIEW_PROTOCOL,
+};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// 桌面远控统一协议版本（v16：显式双向子流头 `BiStreamHeader` + `HostCapabilities` 能力集，清理 v10–v15 历史兼容分支）
@@ -646,7 +651,12 @@ where
 }
 
 pub async fn read_framed_msg_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R, limit: usize) -> Result<T> {
-    use bincode::Options;
+    let buf = read_frame_payload_limited(reader, limit).await?;
+    decode_frame_payload(&buf)
+}
+
+/// 读取一条 4 字节大端长度前缀帧的原始载荷（不反序列化，供首帧按魔数分流）
+pub async fn read_frame_payload_limited<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -655,8 +665,16 @@ pub async fn read_framed_msg_limited<R: AsyncRead + Unpin, T: DeserializeOwned>(
     }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
-    let msg = bincode::DefaultOptions::new().with_fixint_encoding().with_limit(len as u64).deserialize(&buf)?;
-    Ok(msg)
+    Ok(buf)
+}
+
+/// 以与 `read_framed_msg_limited` 完全一致的 bincode 选项反序列化一帧载荷
+pub fn decode_frame_payload<T: DeserializeOwned>(buf: &[u8]) -> Result<T> {
+    use bincode::Options;
+    Ok(bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(buf.len() as u64)
+        .deserialize(buf)?)
 }
 
 /// 读取一条带 4 字节大端长度前缀的消息，并精确区分「帧边界处的正常 EOF (`Ok(None)`)」

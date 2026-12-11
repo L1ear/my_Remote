@@ -122,6 +122,9 @@ pub struct AppConfig {
     /// Allow authenticated desktop clients to browse and transfer local files.
     #[serde(default)]
     pub allow_file_transfer: bool,
+    /// 允许同私人网络已通过鉴权的设备在设备列表中查看本机桌面缩略图预览（默认 true）
+    #[serde(default = "default_true")]
+    pub allow_desktop_preview: bool,
     /// false = 同私人网络默认免密一键直连；true = 需额外输入 6~8 位固定访问密码
     pub require_access_password: bool,
     pub access_password: String,
@@ -169,6 +172,7 @@ impl Default for AppConfig {
             always_on_mesh: false,
             allow_incoming: true,
             allow_file_transfer: false,
+            allow_desktop_preview: true,
             require_access_password: false,
             access_password: String::new(),
             desktop_port: my_remote_net::quic_transport::DEFAULT_QUIC_PORT,

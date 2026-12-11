@@ -15,6 +15,7 @@ clap.workspace = true
 egui = "0.27.2"
 egui-wgpu = { version = "0.27.2", default-features = false, features = ["winit"] }
 egui-winit = { version = "0.27.2", default-features = false, features = ["clipboard"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 my-remote-common = { path = "../my-remote-common" }
 my-remote-input = { path = "../my-remote-input" }
 my-remote-media = { path = "../my-remote-media" }
@@ -37,7 +38,6 @@ wry = "0.47"
 zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
 webview2-com = "0.33"
 wgpu = { version = "0.19.4", default-features = false, features = ["dx12", "wgsl"] }
 windows = { version = "0.62.2", features = [

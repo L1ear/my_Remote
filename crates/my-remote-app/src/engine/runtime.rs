@@ -70,6 +70,7 @@ struct EngineRuntime {
     input_tx: Arc<RwLock<Option<InputSender>>>,
     input_gate: Arc<InputGateState>,
     clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
+    previews: Arc<super::PreviewHub>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     running_host: Option<RunningHost>,
     active_share: Option<ActiveShare>,
@@ -369,6 +370,61 @@ impl EngineRuntime {
             target_ip_clean,
             view_only,
         );
+    }
+
+    /// 按需拉取目标设备桌面缩略图（纯后台任务，不影响会话状态机；同一 IP 在途期间直接忽略重复请求）
+    fn request_desktop_preview(&mut self, target_ip: String) {
+        let ip_clean = target_ip.trim().to_string();
+        let Ok(parsed_ip) = ip_clean.parse::<IpAddr>() else {
+            return;
+        };
+        let publish_now = |update: super::DesktopPreviewUpdate| {
+            self.previews.publish(update);
+            (self.wake)(GuiWake::DesktopPreview);
+        };
+        if !self.config.has_network_credentials() {
+            publish_now(super::DesktopPreviewUpdate::failure(
+                &ip_clean,
+                "error",
+                "尚未配置私人网络",
+            ));
+            return;
+        }
+        if self.current_mesh_ip().is_none() {
+            publish_now(super::DesktopPreviewUpdate::failure(
+                &ip_clean,
+                "unreachable",
+                "本机组网尚未就绪",
+            ));
+            return;
+        }
+        if !self.previews.try_begin(&ip_clean) {
+            return;
+        }
+        fire_udp_wake_probe(parsed_ip);
+        let target_addr = SocketAddr::new(parsed_ip, self.config.desktop_port);
+        let network_token = derive_mesh_auth_token(
+            &self.config.network_name,
+            &self.config.network_secret,
+            "",
+        );
+        let expected_fingerprint = self
+            .config
+            .find_saved_peer(&ip_clean)
+            .and_then(|p| p.cert_fingerprint.clone());
+        let hub = self.previews.clone();
+        let wake = self.wake.clone();
+        self.bg_tasks.spawn(async move {
+            super::preview::run_preview_task(
+                &hub,
+                ip_clean,
+                target_addr,
+                network_token,
+                expected_fingerprint,
+            )
+            .await;
+            (wake)(GuiWake::DesktopPreview);
+        });
     }
 
     async fn connect_assistance(&mut self, code: String) {
@@ -713,6 +769,7 @@ pub(super) async fn engine_loop(
     input_tx: Arc<RwLock<Option<InputSender>>>,
     input_gate: Arc<InputGateState>,
     clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
+    previews: Arc<super::PreviewHub>,
     shutdown_done: Arc<(Mutex<bool>, Condvar)>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
 ) {
@@ -724,6 +781,7 @@ pub(super) async fn engine_loop(
         input_tx,
         input_gate,
         clipboard_sync,
+        previews,
         wake,
         running_host: None,
         active_share: None,
@@ -1520,6 +1578,9 @@ pub(super) async fn engine_loop(
                         peer_store::remove_saved_peer(&mut rt.config, &rt.state, &ip);
                         rt.notify(GuiWake::StateChanged);
                     }
+                    EngineCommand::RequestDesktopPreview { target_ip } => {
+                        rt.request_desktop_preview(target_ip);
+                    }
                     EngineCommand::PinMeshPeerFingerprint {
                         virtual_ipv4,
                         fingerprint,
@@ -1639,6 +1700,7 @@ mod tests {
             input_tx: Arc::new(RwLock::new(None)),
             input_gate: Arc::new(InputGateState::new()),
             clipboard_sync: Arc::new(Mutex::new(None)),
+            previews: Arc::new(super::super::PreviewHub::default()),
             wake: Arc::new(|_| {}),
             running_host: None,
             active_share: None,

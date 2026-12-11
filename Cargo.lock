@@ -3352,6 +3352,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3956,7 +3958,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "my-remote-android"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
@@ -3968,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-app"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4009,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-assist-server"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4024,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-common"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -4035,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-input"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "libloading 0.8.9",
@@ -4047,7 +4049,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-media"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -4062,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-net"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4091,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "my-remote-proto"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "bincode",

@@ -1278,6 +1278,13 @@ impl HybridGuiController {
                     self.engine
                         .send(EngineCommand::RemoveSavedPeer(virtual_ipv4));
                 }
+                WebIpcCommand::RequestDesktopPreview { target_ip } => {
+                    // 主窗口隐藏到托盘时不再响应前端定时刷新，避免后台持续唤醒对端采集
+                    if self.hub_visible {
+                        self.engine
+                            .send(EngineCommand::RequestDesktopPreview { target_ip });
+                    }
+                }
                 WebIpcCommand::SaveConfig { draft, silent } => {
                     self.engine
                         .send(EngineCommand::ApplyConfigDraft { draft, silent });
@@ -2373,6 +2380,10 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         match event {
             Event::UserEvent(GuiWake::WebIpc) => {
                 app.process_web_ipc(target);
+            }
+            Event::UserEvent(GuiWake::DesktopPreview) => {
+                let updates = app.engine.previews.drain();
+                app.webview_hub.push_desktop_previews(&updates);
             }
             Event::UserEvent(GuiWake::FileTransferUpdated) => {
                 if let Some(transfer) = &mut app.file_window {

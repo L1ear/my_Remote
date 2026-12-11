@@ -13,6 +13,7 @@ mod control_router;
 mod handshake;
 mod input_pipeline;
 mod monitors;
+mod preview;
 mod session;
 mod video_pipeline;
 
@@ -372,6 +373,48 @@ mod tests {
         let _ = timeout(Duration::from_secs(3), host).await??;
 
         assert_eq!(disconnected_count.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preview_request_is_routed_without_creating_a_session() -> Result<()> {
+        let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr();
+        let fp = server.certificate_fingerprint().to_string();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connected = Arc::new(AtomicUsize::new(0));
+        let connected_cb = connected.clone();
+        let on_event: Arc<dyn Fn(HostStatusEvent) + Send + Sync> = Arc::new(move |ev| {
+            if matches!(ev, HostStatusEvent::ClientConnected { .. }) {
+                connected_cb.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let host = tokio::spawn(serve_with_server(
+            server,
+            HostAuthPolicy::PairingCode("expected-secret".to_string()),
+            shutdown_rx,
+            Some(on_event),
+        ));
+
+        let client = my_remote_net::quic_transport::QuicViewerClient::new_pinned(&fp)?;
+        let conn = client.connect(addr).await?;
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        write_framed_msg(
+            &mut tx,
+            &DesktopPreviewRequest::new("viewer".into(), "wrong-secret".into(), 960, 540),
+        )
+        .await?;
+        let resp: DesktopPreviewResponse =
+            timeout(Duration::from_secs(5), read_framed_msg(&mut rx)).await??;
+        assert_eq!(resp.preview_protocol, DESKTOP_PREVIEW_PROTOCOL);
+        assert_eq!(resp.status, DesktopPreviewStatus::Unauthorized);
+        assert!(resp.jpeg.is_empty());
+        conn.close(0u32.into(), b"done");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(4), host).await??;
+        assert_eq!(connected.load(Ordering::Relaxed), 0);
         Ok(())
     }
 

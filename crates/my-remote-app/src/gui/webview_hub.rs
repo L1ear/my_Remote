@@ -267,6 +267,20 @@ impl WebViewHub {
         }
     }
 
+    /// 独立脚本通道推送桌面缩略图预览（不参与状态快照去重，避免大幅 Base64 图片反复序列化比较）
+    pub fn push_desktop_previews(&self, updates: &[crate::engine::DesktopPreviewUpdate]) {
+        for update in updates {
+            let Ok(raw_json) = serde_json::to_string(update) else {
+                continue;
+            };
+            let safe_json = escape_json_for_script(&raw_json);
+            let script = format!(
+                "if(window.__LUCIDESK_PREVIEW__)window.__LUCIDESK_PREVIEW__({safe_json});"
+            );
+            let _ = self.webview.evaluate_script(&script);
+        }
+    }
+
     /// 同步宿主窗口客户区物理尺寸到 WebView（跨 DPI 缩放与 Linux X11 尺寸变更时保持严丝合缝）
     pub fn sync_bounds(&self, window: &Window) {
         let sz = window.inner_size();

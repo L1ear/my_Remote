@@ -10,6 +10,7 @@
 
 mod host_svc;
 mod peer_store;
+mod preview;
 mod runtime;
 mod updater_svc;
 mod viewer_session;
@@ -35,6 +36,7 @@ use tokio::sync::mpsc;
 
 #[cfg(test)]
 pub(crate) use viewer_session::{compute_packet_loss_pct, smooth_jitter_ms};
+pub use preview::{DesktopPreviewUpdate, PreviewHub};
 
 #[inline]
 pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,6 +70,8 @@ pub enum GuiWake {
     ShowWindow,
     TrayToggleAllowIncoming,
     QuitApp,
+    /// 桌面缩略图预览结果已入发件箱，待 GUI 线程推送给 Hub WebView
+    DesktopPreview,
 }
 
 /// 高可靠双车道输入发送器：
@@ -481,6 +485,8 @@ pub enum EngineCommand {
     DismissCertChanged,
     DismissToast,
     RemoveSavedPeer(String),
+    /// 拉取指定在线设备的桌面缩略图预览（同一 IP 在途期间自动去重）
+    RequestDesktopPreview { target_ip: String },
     /// [内部] 私人网络首次通过 CA 校验后持久钉扎目标设备的 TLS 身份证书指纹
     PinMeshPeerFingerprint {
         virtual_ipv4: String,
@@ -502,6 +508,7 @@ pub struct EngineHandle {
     pub input_tx: Arc<RwLock<Option<InputSender>>>,
     pub input_gate: Arc<InputGateState>,
     pub clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
+    pub previews: Arc<PreviewHub>,
     shutdown_done: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -574,6 +581,7 @@ impl EngineHandle {
             input_tx: Arc::new(RwLock::new(None)),
             input_gate: gate,
             clipboard_sync: Arc::new(Mutex::new(None)),
+            previews: Arc::new(PreviewHub::default()),
             shutdown_done: Arc::new((Mutex::new(true), Condvar::new())),
         }
     }
@@ -592,6 +600,7 @@ pub fn spawn_engine(
     let clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>> =
         Arc::new(Mutex::new(None));
     let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let previews = Arc::new(PreviewHub::default());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
     let handle = EngineHandle {
@@ -601,6 +610,7 @@ pub fn spawn_engine(
         input_tx: input_tx.clone(),
         input_gate: input_gate.clone(),
         clipboard_sync: clipboard_sync.clone(),
+        previews: previews.clone(),
         shutdown_done: shutdown_done.clone(),
     };
 
@@ -613,6 +623,7 @@ pub fn spawn_engine(
         input_tx,
         input_gate,
         clipboard_sync,
+        previews,
         shutdown_done,
         wake_fn,
     ));

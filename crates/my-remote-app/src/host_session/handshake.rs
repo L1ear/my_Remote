@@ -6,8 +6,10 @@ use anyhow::{anyhow, ensure, Context, Result};
 use my_remote_media::display_orchestrator::HostDisplayCoordinator;
 use my_remote_media::ScreenCapturer;
 use my_remote_net::quic_transport::{QuicConnection, QuicHostServer, RecvStream, SendStream};
+use my_remote_proto::preview::is_preview_request_frame;
 use my_remote_proto::{
-    read_framed_msg_limited, ClientHello, KeymapProfile, PlatformOs, DESKTOP_PROTOCOL_VERSION,
+    decode_frame_payload, read_frame_payload_limited, read_framed_msg_limited, ClientHello,
+    DesktopPreviewRequest, KeymapProfile, PlatformOs, DESKTOP_PROTOCOL_VERSION,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +25,31 @@ use my_remote_media::linux_capture::LinuxX11Capturer;
 use my_remote_media::SyntheticCodeCapturer;
 
 pub(super) type ClientHandshake = (SendStream, RecvStream, ClientHello);
+
+/// 同一桌面端口上的首帧分流结果：完整远控会话握手，或一次性桌面缩略图预览请求
+pub(super) enum HostRequest {
+    Desktop(ClientHandshake),
+    Preview {
+        tx: SendStream,
+        request: DesktopPreviewRequest,
+    },
+}
+
+/// 读取首条双向流首帧并按 `DESKTOP_PREVIEW_PROTOCOL` 魔数分流
+pub(super) async fn read_host_request(conn: &QuicConnection) -> Result<HostRequest> {
+    timeout(Duration::from_secs(10), async {
+        let (tx, mut rx) = conn.accept_bi().await?;
+        let payload = read_frame_payload_limited(&mut rx, 4096).await?;
+        if is_preview_request_frame(&payload) {
+            let request = decode_frame_payload(&payload)?;
+            Ok(HostRequest::Preview { tx, request })
+        } else {
+            let hello = decode_frame_payload(&payload)?;
+            Ok(HostRequest::Desktop((tx, rx, hello)))
+        }
+    })
+    .await?
+}
 
 pub(super) async fn read_client_hello(conn: &QuicConnection) -> Result<ClientHandshake> {
     timeout(Duration::from_secs(10), async {
