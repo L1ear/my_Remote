@@ -32,6 +32,59 @@ use crate::{
 pub(crate) const HOLE_PUNCH_PACKET_BODY_LEN: u16 = 16;
 const MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS: usize = 4;
 
+/// Process-wide UDP hole-punching token bucket shared across all symmetric/cone senders.
+/// Caps aggregate output at ~1800 packets/sec (burst 32) so concurrent punching against
+/// multiple peers can never trip home-router or ISP UDP flood protection.
+struct PunchTokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last_refill: Instant,
+}
+
+impl PunchTokenBucket {
+    fn new(capacity: f64, refill_per_sec: f64) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            refill_per_sec,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn take_or_wait(&mut self, cost: f64, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        self.last_refill = now;
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            Duration::ZERO
+        } else {
+            let deficit = cost - self.tokens;
+            self.tokens = 0.0;
+            Duration::from_secs_f64((deficit / self.refill_per_sec).max(0.001))
+        }
+    }
+}
+
+static GLOBAL_PUNCH_BUCKET: std::sync::OnceLock<std::sync::Mutex<PunchTokenBucket>> =
+    std::sync::OnceLock::new();
+
+pub(crate) async fn acquire_global_punch_budget(packets: usize) {
+    if packets == 0 {
+        return;
+    }
+    let bucket = GLOBAL_PUNCH_BUCKET
+        .get_or_init(|| std::sync::Mutex::new(PunchTokenBucket::new(32.0, 1800.0)));
+    let wait = {
+        let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take_or_wait(packets as f64, Instant::now())
+    };
+    if wait >= Duration::from_millis(1) {
+        tokio::time::sleep(wait).await;
+    }
+}
+
 fn generate_shuffled_port_vec() -> Vec<u16> {
     let mut rng = rand::thread_rng();
     let mut port_vec: Vec<u16> = (1..=65535).collect();
@@ -338,10 +391,19 @@ impl UdpSocketArray {
             .map(|s| s.value().clone())
             .collect::<Vec<_>>();
 
+        let mut burst = 0usize;
         for socket in sockets.iter() {
             for _ in 0..repeats {
                 socket.send_to(data, addr).await?;
+                burst += 1;
+                if burst >= 16 {
+                    acquire_global_punch_budget(burst).await;
+                    burst = 0;
+                }
             }
+        }
+        if burst > 0 {
+            acquire_global_punch_budget(burst).await;
         }
 
         Ok(())
@@ -756,6 +818,7 @@ pub(crate) async fn send_symmetric_hole_punch_packet(
             udp.send_to(&packet_bytes, addr).await?;
             sent_packets += 1;
             if sent_packets % PACING_BATCH == 0 {
+                acquire_global_punch_budget(PACING_BATCH).await;
                 let target_elapsed =
                     Duration::from_micros((sent_packets as u64) * 1_000_000 / TARGET_PACKETS_PER_SEC);
                 if let Some(wait) = target_elapsed.checked_sub(started.elapsed()) {
@@ -904,5 +967,24 @@ mod tests {
         assert!(!should_retry_public_listener_selection(
             false, 1, true, true
         ));
+    }
+
+    #[test]
+    fn punch_token_bucket_throttles_after_burst_capacity() {
+        let mut bucket = super::PunchTokenBucket::new(32.0, 1800.0);
+        let t0 = std::time::Instant::now();
+        // Initial burst up to capacity succeeds immediately
+        assert_eq!(bucket.take_or_wait(16.0, t0), std::time::Duration::ZERO);
+        assert_eq!(bucket.take_or_wait(16.0, t0), std::time::Duration::ZERO);
+        // Exceeding burst requires positive pacing wait
+        let wait = bucket.take_or_wait(16.0, t0);
+        assert!(
+            wait >= std::time::Duration::from_millis(8),
+            "expected >=8ms pacing wait, got {:?}",
+            wait
+        );
+        // After sufficient elapsed time, tokens refill up to capacity
+        let t1 = t0 + std::time::Duration::from_millis(50);
+        assert_eq!(bucket.take_or_wait(16.0, t1), std::time::Duration::ZERO);
     }
 }

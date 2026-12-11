@@ -100,11 +100,84 @@ pub fn select_best_physical_nic() -> Result<NicInfo> {
 }
 
 #[cfg(windows)]
+fn windows_ipv4_if_index_map() -> std::collections::HashMap<Ipv4Addr, u32> {
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpAddrTable, MIB_IPADDRROW_XP, MIB_IPADDRTABLE,
+    };
+
+    let mut map = HashMap::new();
+    let mut size: u32 = 0;
+    let first = unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut size, 0) };
+    if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
+        return map;
+    }
+    if size < std::mem::size_of::<MIB_IPADDRTABLE>() as u32 {
+        return map;
+    }
+
+    // 按 u32 对齐分配缓冲区，避免对 MIB_IPADDRTABLE 的未对齐访问
+    let words = (size as usize).div_ceil(std::mem::size_of::<u32>());
+    let mut buf = vec![0u32; words];
+    let ret = unsafe { GetIpAddrTable(buf.as_mut_ptr().cast::<MIB_IPADDRTABLE>(), &mut size, 0) };
+    if ret != NO_ERROR {
+        return map;
+    }
+
+    let table_ptr = buf.as_ptr().cast::<MIB_IPADDRTABLE>();
+    let count = unsafe { (*table_ptr).dwNumEntries as usize };
+    let header_bytes = std::mem::offset_of!(MIB_IPADDRTABLE, table);
+    let max_entries = (size as usize)
+        .saturating_sub(header_bytes)
+        / std::mem::size_of::<MIB_IPADDRROW_XP>();
+    let safe_count = count.min(max_entries);
+
+    let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table).cast::<MIB_IPADDRROW_XP>() };
+    for i in 0..safe_count {
+        let row = unsafe { &*rows_ptr.add(i) };
+        let ip = Ipv4Addr::from(u32::from_be(row.dwAddr));
+        if row.dwIndex > 0 {
+            map.insert(ip, row.dwIndex);
+        }
+    }
+    map
+}
+
+#[cfg(windows)]
+fn windows_resolve_if_index_by_alias(friendly_name: &str) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(friendly_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut luid = NET_LUID_LH { Value: 0 };
+    let r1 = unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) };
+    if r1 != NO_ERROR {
+        return None;
+    }
+    let mut index: u32 = 0;
+    let r2 = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+    if r2 == NO_ERROR && index > 0 {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
 fn enumerate_nics_platform() -> Result<Vec<NicInfo>> {
     use ipconfig::{IfType, OperStatus};
     use std::net::IpAddr;
 
     let adapters = ipconfig::get_adapters()?;
+    let ipv4_index_map = windows_ipv4_if_index_map();
     let mut result = Vec::new();
 
     for adapter in adapters {
@@ -113,7 +186,8 @@ fn enumerate_nics_platform() -> Result<Vec<NicInfo>> {
         }
         let name = adapter.friendly_name().to_string();
         let desc = adapter.description().to_string();
-        let if_index = adapter.ipv6_if_index();
+        let alias_if_index = windows_resolve_if_index_by_alias(&name);
+        let fallback_v6_index = adapter.ipv6_if_index();
         let has_gateway = adapter
             .gateways()
             .iter()
@@ -122,6 +196,15 @@ fn enumerate_nics_platform() -> Result<Vec<NicInfo>> {
 
         for ip in adapter.ip_addresses() {
             let IpAddr::V4(v4) = *ip else { continue };
+
+            // 优先使用 GetIpAddrTable 返回的真实 IPv4 dwIndex，其次按接口别名经 LUID 转换；
+            // 仅在极端回退路径下才参考 ipv6_if_index，彻底修复纯 IPv4 网卡 (ipv6_if_index == 0) 被误判淘汰的问题。
+            let if_index = ipv4_index_map
+                .get(&v4)
+                .copied()
+                .filter(|&idx| idx > 0)
+                .or(alias_if_index)
+                .unwrap_or(fallback_v6_index);
 
             let mut reject_reason = None;
             if let Some(reason) = classify_ipv4(v4) {
@@ -328,4 +411,37 @@ fn enumerate_nics_platform() -> Result<Vec<NicInfo>> {
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv4_classification_blocks_fake_ip_cgnat_loopback_and_link_local() {
+        assert!(is_fake_ip_v4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_fake_ip_v4(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(!is_fake_ip_v4(Ipv4Addr::new(198, 20, 0, 1)));
+        assert!(is_cgnat_virtual_v4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_cgnat_virtual_v4(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_cgnat_virtual_v4(Ipv4Addr::new(100, 128, 0, 1)));
+        assert!(classify_ipv4(Ipv4Addr::LOCALHOST).is_some());
+        assert!(classify_ipv4(Ipv4Addr::new(169, 254, 1, 2)).is_some());
+        assert!(classify_ipv4(Ipv4Addr::new(192, 168, 1, 10)).is_none());
+        assert!(detect_virtual_keyword("Meta", "Clash TUN").is_some());
+        assert!(detect_virtual_keyword("Ethernet", "Realtek PCIe GbE").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ipv4_if_index_map_populates_positive_indices() {
+        let map = windows_ipv4_if_index_map();
+        assert!(
+            !map.is_empty(),
+            "GetIpAddrTable should report at least loopback/active IPv4 interfaces"
+        );
+        for (&_ip, &idx) in &map {
+            assert!(idx > 0);
+        }
+    }
 }

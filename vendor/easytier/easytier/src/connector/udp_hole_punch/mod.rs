@@ -178,7 +178,9 @@ impl BackOff {
     }
 
     pub fn rollback(&mut self) {
-        self.current_idx = self.current_idx.saturating_sub(1);
+        // Never roll back to a 0ms immediate-spin slot when repeated RPC errors occur.
+        let min_idx = usize::from(self.backoffs_ms.first() == Some(&0) && self.backoffs_ms.len() > 1);
+        self.current_idx = self.current_idx.saturating_sub(1).max(min_idx);
     }
 
     /// Reset backoff index for a fresh manual retry while avoiding a 0ms tight loop.

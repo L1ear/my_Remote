@@ -253,6 +253,7 @@ async fn serve_with_server(
     })
     .await;
     sessions.shutdown().await;
+    server.shutdown(Duration::from_millis(300)).await;
     if let Some(cb) = &on_event {
         cb(HostStatusEvent::Stopped);
     }

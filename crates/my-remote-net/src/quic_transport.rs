@@ -261,6 +261,12 @@ impl QuicHostServer {
         self.endpoint.close(0u32.into(), b"session ended");
     }
 
+    /// 发送 `CONNECTION_CLOSE` 并在有界超时内等待端点刷出关闭帧，避免对端空等 30 秒空闲超时。
+    pub async fn shutdown(&self, max_wait: Duration) {
+        self.endpoint.close(0u32.into(), b"host shutdown");
+        let _ = tokio::time::timeout(max_wait, self.endpoint.wait_idle()).await;
+    }
+
     pub async fn accept(&self) -> Option<quinn::Incoming> {
         self.endpoint.accept().await
     }
@@ -274,6 +280,8 @@ pub struct QuicViewerClient {
 }
 
 impl QuicViewerClient {
+    /// 仅供单元测试使用的无证书校验客户端；生产构建仅允许 `new_pinned` / `new_mesh_verified`。
+    #[cfg(test)]
     pub fn new() -> Result<Self> {
         Self::with_custom_verifier(Arc::new(P2pSelfSignedVerifier(None)), false, None)
     }
@@ -283,11 +291,11 @@ impl QuicViewerClient {
             fingerprint.len() == 64 && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
             "配对码中的证书指纹无效"
         );
-        Self::with_custom_verifier(
-            Arc::new(P2pSelfSignedVerifier(Some(fingerprint.to_ascii_lowercase()))),
-            false,
-            None,
-        )
+        #[cfg(test)]
+        let verifier = P2pSelfSignedVerifier(Some(fingerprint.to_ascii_lowercase()));
+        #[cfg(not(test))]
+        let verifier = P2pSelfSignedVerifier(fingerprint.to_ascii_lowercase());
+        Self::with_custom_verifier(Arc::new(verifier), false, None)
     }
 
     /// 私人网络（Mesh）强身份校验客户端：
@@ -386,6 +394,12 @@ impl QuicViewerClient {
             .map_err(|e| anyhow!("QUIC 连接 {} 失败: {}", remote_addr, e))?;
         Ok(conn)
     }
+
+    /// 优雅关闭客户端端点，在有界时间内等待 `CONNECTION_CLOSE` 刷出。
+    pub async fn shutdown(&self, max_wait: Duration) {
+        self.endpoint.close(0u32.into(), b"viewer shutdown");
+        let _ = tokio::time::timeout(max_wait, self.endpoint.wait_idle()).await;
+    }
 }
 
 /// 私人网络 TLS 校验器：使用标准 WebPKI 校验私人网络根 CA 链 + 目标 IP SAN，并附加设备持久证书指纹钉扎
@@ -450,8 +464,13 @@ impl ServerCertVerifier for MeshServerCertVerifier {
     }
 }
 
-/// Desktop sessions pin the certificate from the pairing code. Phase 1 benchmarks use mesh trust.
+/// 桌面配对会话强制校验证书 SHA-256 指纹（生产构建类型层禁止无校验变体）。
 #[derive(Debug)]
+#[cfg(not(test))]
+struct P2pSelfSignedVerifier(String);
+
+#[derive(Debug)]
+#[cfg(test)]
 struct P2pSelfSignedVerifier(Option<String>);
 
 impl ServerCertVerifier for P2pSelfSignedVerifier {
@@ -463,6 +482,13 @@ impl ServerCertVerifier for P2pSelfSignedVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, RustlsError> {
+        #[cfg(not(test))]
+        {
+            if self.0 != format!("{:x}", Sha256::digest(end_entity.as_ref())) {
+                return Err(RustlsError::General("桌面主机证书与配对码不匹配".into()));
+            }
+        }
+        #[cfg(test)]
         if let Some(pin) = &self.0 {
             if *pin != format!("{:x}", Sha256::digest(end_entity.as_ref())) {
                 return Err(RustlsError::General("桌面主机证书与配对码不匹配".into()));
@@ -580,6 +606,29 @@ mod tests {
         );
 
         accept_task.abort();
+        client_ok.shutdown(Duration::from_millis(200)).await;
+        client_pinned.shutdown(Duration::from_millis(200)).await;
         let _ = std::fs::remove_file(&key_path);
+    }
+
+    #[tokio::test]
+    async fn server_and_client_graceful_shutdown_complete_within_budget() {
+        let server = QuicHostServer::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr();
+        let fp = server.certificate_fingerprint().to_string();
+
+        let accept = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            server.shutdown(Duration::from_millis(300)).await;
+            drop(conn);
+        });
+
+        let client = QuicViewerClient::new_pinned(&fp).unwrap();
+        let conn = client.connect(addr).await.unwrap();
+        // 对端 shutdown 发送 CONNECTION_CLOSE 后，客户端连接应立即感知关闭而非等待 30s 空闲超时
+        let closed = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        assert!(closed.is_ok(), "peer should observe graceful CONNECTION_CLOSE promptly");
+        client.shutdown(Duration::from_millis(200)).await;
+        accept.await.unwrap();
     }
 }

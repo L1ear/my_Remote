@@ -2,6 +2,7 @@ pub mod assistance;
 pub mod bootstrap_pool;
 pub mod doh;
 pub mod mesh;
+pub mod net_watch;
 pub mod nic_filter;
 pub mod quic_transport;
 pub mod stun_probe;
