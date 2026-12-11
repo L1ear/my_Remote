@@ -279,6 +279,7 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert!(html.contains("c.file_transfer_available"));
     assert!(html.contains("id=\"rowAutostart\""));
     assert!(html.contains("id=\"scardVirtualDisplay\""));
+    assert!(html.contains("id=\"modalCertChanged\""));
     assert!(payload.autostart_enabled);
     assert!(payload.virtual_display.ready);
     assert_eq!(payload.virtual_display.badge_text, "已就绪 (v0.45)");
@@ -286,6 +287,32 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     // 确保内联 JSON 中的 `</script>` 被安全转义为 `<\/script>`，绝不截断脚本块
     assert!(html.contains("<\\/script>"));
     assert!(html.contains("data:image/svg+xml;base64,"));
+
+    // 校验设备证书指纹变更弹窗 DTO 序列化契约
+    let mut cert_snap = mock_populated_snapshot();
+    cert_snap.session_status = SessionStatus::CertChanged {
+        target_name: "qws-MacBook-Air.local".to_string(),
+        target_ip: "10.126.126.1".to_string(),
+        view_only: true,
+    };
+    let cert_payload = ipc::build_hub_payload(
+        &cert_snap,
+        state::ThemeMode::Dark,
+        false,
+        theme::AccentPreset::Blue,
+        false,
+        true,
+    );
+    assert!(matches!(
+        cert_payload.session,
+        ipc::SessionDto::CertChanged {
+            ref target_name,
+            ref target_ip,
+            view_only: true,
+        } if target_name == "qws-MacBook-Air.local" && target_ip == "10.126.126.1"
+    ));
+    let cert_json = serde_json::to_string(&cert_payload.session).unwrap();
+    assert!(cert_json.contains("\"kind\":\"cert_changed\""));
 }
 
 /// 将主工作台 Hub 在多种典型状态下的首帧 HTML 导出到 `UI_SNAPSHOT_DIR/hub_*.html`，

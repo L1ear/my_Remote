@@ -483,30 +483,53 @@ impl AppConfig {
             .find(|p| p.virtual_ipv4 == virtual_ipv4)
     }
 
+    /// 插入或更新记忆节点；若新增节点或设备身份字段（主机名 / 系统类型 / 证书指纹）变更则返回 `true`。
     pub fn upsert_saved_peer(
         &mut self,
         hostname: &str,
         virtual_ipv4: &str,
         os_hint: &str,
         rtt_ms: Option<f64>,
-    ) {
+    ) -> bool {
         if virtual_ipv4.is_empty() {
-            return;
+            return false;
         }
         if let Some(existing) = self
             .saved_peers
             .iter_mut()
             .find(|p| p.virtual_ipv4 == virtual_ipv4)
         {
-            if !hostname.is_empty() {
-                existing.hostname = hostname.to_string();
+            let mut identity_changed = false;
+            let hostname_is_real = !hostname.is_empty() && hostname != virtual_ipv4;
+            let existing_hostname_is_real =
+                !existing.hostname.is_empty() && existing.hostname != virtual_ipv4;
+            let hostname_changed = hostname_is_real
+                && existing_hostname_is_real
+                && existing.hostname != hostname;
+            let os_changed = hostname_is_real
+                && !existing.os_hint.is_empty()
+                && !os_hint.is_empty()
+                && existing.os_hint != os_hint;
+            if (hostname_changed || os_changed) && existing.cert_fingerprint.take().is_some() {
+                identity_changed = true;
             }
-            if !os_hint.is_empty() {
+            if (hostname_is_real || (!hostname.is_empty() && !existing_hostname_is_real))
+                && existing.hostname != hostname
+            {
+                existing.hostname = hostname.to_string();
+                identity_changed = true;
+            }
+            if !os_hint.is_empty()
+                && (hostname_is_real || existing.os_hint.is_empty())
+                && existing.os_hint != os_hint
+            {
                 existing.os_hint = os_hint.to_string();
+                identity_changed = true;
             }
             if rtt_ms.is_some() {
                 existing.last_rtt_ms = rtt_ms;
             }
+            identity_changed
         } else {
             self.saved_peers.push(SavedPeer {
                 hostname: if hostname.is_empty() {
@@ -519,6 +542,7 @@ impl AppConfig {
                 last_rtt_ms: rtt_ms,
                 ..SavedPeer::default()
             });
+            true
         }
     }
 }
@@ -731,5 +755,42 @@ mod tests {
         writer.join().unwrap();
         done.store(true, Ordering::Release);
         reader.join().unwrap();
+    }
+
+    #[test]
+    fn upsert_saved_peer_clears_fingerprint_on_dhcp_ip_reassignment_and_preserves_on_raw_ip_connect()
+    {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.upsert_saved_peer("qws-MacBook-Air.local", "10.126.126.1", "macOS", Some(2.0)));
+        cfg.find_saved_peer_mut("10.126.126.1")
+            .unwrap()
+            .cert_fingerprint = Some("aaaa".repeat(16));
+
+        // 仅 RTT 波动时不清空指纹，也不算身份变更
+        assert!(!cfg.upsert_saved_peer("qws-MacBook-Air.local", "10.126.126.1", "macOS", Some(3.5)));
+        assert_eq!(
+            cfg.find_saved_peer("10.126.126.1")
+                .unwrap()
+                .cert_fingerprint
+                .as_deref(),
+            Some("aaaa".repeat(16).as_str())
+        );
+
+        // 用户直接输入裸 IP 发起快捷连接时，不覆盖已有真实主机名/系统，也不清空指纹
+        assert!(!cfg.upsert_saved_peer("10.126.126.1", "10.126.126.1", "Windows", None));
+        let peer = cfg.find_saved_peer("10.126.126.1").unwrap();
+        assert_eq!(peer.hostname, "qws-MacBook-Air.local");
+        assert_eq!(peer.os_hint, "macOS");
+        assert_eq!(
+            peer.cert_fingerprint.as_deref(),
+            Some("aaaa".repeat(16).as_str())
+        );
+
+        // EasyTier DHCP 将同一虚拟 IP 分配给另一台主机时，必须清空旧设备的证书指纹钉扎
+        assert!(cfg.upsert_saved_peer("CHINAMI-9UTFHL8", "10.126.126.1", "Windows", Some(1.5)));
+        let swapped = cfg.find_saved_peer("10.126.126.1").unwrap();
+        assert_eq!(swapped.hostname, "CHINAMI-9UTFHL8");
+        assert_eq!(swapped.os_hint, "Windows");
+        assert!(swapped.cert_fingerprint.is_none());
     }
 }

@@ -42,9 +42,7 @@ pub(super) fn merge_service_peers(
                 protos: p.protos.clone(),
             },
         );
-        let prev_len = config.saved_peers.len();
-        config.upsert_saved_peer(&p.hostname, &p.virtual_ipv4, &p.os_hint, p.rtt_ms);
-        if config.saved_peers.len() != prev_len {
+        if config.upsert_saved_peer(&p.hostname, &p.virtual_ipv4, &p.os_hint, p.rtt_ms) {
             config_dirty = true;
         }
     }
@@ -223,6 +221,19 @@ pub(super) fn pin_peer_fingerprint(
     if let Some(peer) = config.find_saved_peer_mut(virtual_ipv4) {
         if peer.cert_fingerprint.as_deref() != Some(fingerprint.as_str()) {
             peer.cert_fingerprint = Some(fingerprint);
+            let _ = config.save();
+            lock_unpoisoned(state).config = config.clone();
+        }
+    }
+}
+
+pub(super) fn clear_peer_fingerprint(
+    config: &mut AppConfig,
+    state: &Arc<Mutex<EngineUiSnapshot>>,
+    virtual_ipv4: &str,
+) {
+    if let Some(peer) = config.find_saved_peer_mut(virtual_ipv4) {
+        if peer.cert_fingerprint.take().is_some() {
             let _ = config.save();
             lock_unpoisoned(state).config = config.clone();
         }

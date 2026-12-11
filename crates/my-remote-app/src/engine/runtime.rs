@@ -343,18 +343,18 @@ impl EngineRuntime {
             access_password.as_deref().unwrap_or(""),
         );
         let password_supplied = access_password.is_some();
+        let os_hint = if target_name.trim() == target_ip_clean {
+            ""
+        } else {
+            guess_os_from_hostname(&target_name)
+        };
+        self.config
+            .upsert_saved_peer(&target_name, &target_ip_clean, os_hint, None);
+        let _ = self.config.save();
         let expected_fingerprint = self
             .config
             .find_saved_peer(&target_ip_clean)
             .and_then(|p| p.cert_fingerprint.clone());
-
-        self.config.upsert_saved_peer(
-            &target_name,
-            &target_ip_clean,
-            guess_os_from_hostname(&target_name),
-            None,
-        );
-        let _ = self.config.save();
 
         self.start_viewer_task(
             ViewerRequest::Mesh {
@@ -495,6 +495,7 @@ impl EngineRuntime {
         let engine_cmd_tx = self.cmd_tx.clone();
 
         let ctrl_cmd_tx_for_task = ctrl_cmd_tx.clone();
+        let is_assisted = matches!(request, ViewerRequest::Assistance { .. });
         let task = tokio::spawn(async move {
             let outcome = async {
                 let (client, target_addr, auth_token, password_supplied, relay_task, peer_modes) =
@@ -643,9 +644,23 @@ impl EngineRuntime {
                     (wake)(GuiWake::StateChanged);
                 }
                 Err(e) => {
+                    let err_msg = format!("{e:#}");
                     let mut st = lock_unpoisoned(&state);
-                    st.session_status = SessionStatus::Idle;
-                    st.toast = Some((format!("连接中断: {e:#}"), true));
+                    if !is_assisted
+                        && err_msg.contains(
+                            my_remote_net::quic_transport::MESH_CERT_FINGERPRINT_CHANGED_MARKER,
+                        )
+                    {
+                        st.session_status = SessionStatus::CertChanged {
+                            target_name,
+                            target_ip: target_ip_clean,
+                            view_only,
+                        };
+                        st.toast = None;
+                    } else {
+                        st.session_status = SessionStatus::Idle;
+                        st.toast = Some((format!("连接中断: {err_msg}"), true));
+                    }
                     drop(st);
                     (wake)(GuiWake::StateChanged);
                 }
@@ -677,7 +692,10 @@ impl EngineRuntime {
         }
         {
             let mut st = lock_unpoisoned(&self.state);
-            if !matches!(st.session_status, SessionStatus::NeedPassword { .. }) {
+            if !matches!(
+                st.session_status,
+                SessionStatus::NeedPassword { .. } | SessionStatus::CertChanged { .. }
+            ) {
                 st.session_status = SessionStatus::Idle;
             }
         }
@@ -1475,6 +1493,24 @@ pub(super) async fn engine_loop(
                         rt.reap_finished_session();
                         lock_unpoisoned(&rt.state).session_status = SessionStatus::Idle;
                         rt.notify(GuiWake::StateChanged);
+                    }
+                    EngineCommand::TrustPeerAndReconnect {
+                        target_name,
+                        target_ip,
+                        view_only,
+                    } => {
+                        peer_store::clear_peer_fingerprint(&mut rt.config, &rt.state, &target_ip);
+                        rt.handle_connect_peer(target_name, target_ip, view_only, None)
+                            .await;
+                    }
+                    EngineCommand::DismissCertChanged => {
+                        rt.reap_finished_session();
+                        let mut st = lock_unpoisoned(&rt.state);
+                        if matches!(st.session_status, SessionStatus::CertChanged { .. }) {
+                            st.session_status = SessionStatus::Idle;
+                            drop(st);
+                            rt.notify(GuiWake::StateChanged);
+                        }
                     }
                     EngineCommand::DismissToast => {
                         lock_unpoisoned(&rt.state).toast = None;

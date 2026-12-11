@@ -402,6 +402,10 @@ impl QuicViewerClient {
     }
 }
 
+/// 私人网络 TLS 校验在通过根 CA 与 IP SAN 验证后、发现设备持久证书指纹变更时的结构化错误标记。
+/// 上层引擎据此弹出「信任新证书并连接」确认框，避免陷入无从重置的错误提示。
+pub const MESH_CERT_FINGERPRINT_CHANGED_MARKER: &str = "目标设备身份证书指纹已变更";
+
 /// 私人网络 TLS 校验器：使用标准 WebPKI 校验私人网络根 CA 链 + 目标 IP SAN，并附加设备持久证书指纹钉扎
 #[derive(Debug)]
 struct MeshServerCertVerifier {
@@ -429,10 +433,9 @@ impl ServerCertVerifier for MeshServerCertVerifier {
         let actual_fp = format!("{:x}", Sha256::digest(end_entity.as_ref()));
         if let Some(pin) = &self.expected_fingerprint {
             if *pin != actual_fp {
-                return Err(RustlsError::General(
-                    "目标设备身份证书指纹已变更（可能已重装系统或 IP 被其他设备占用）；若确认可信，请在设备列表中移除该设备旧记录后重新连接"
-                        .into(),
-                ));
+                return Err(RustlsError::General(format!(
+                    "{MESH_CERT_FINGERPRINT_CHANGED_MARKER}（可能已重装系统、切换服务运行模式或虚拟 IP 发生变更）；请在弹窗中确认后重新连接"
+                )));
             }
         }
         if let Ok(mut guard) = self.observed_fingerprint.lock() {

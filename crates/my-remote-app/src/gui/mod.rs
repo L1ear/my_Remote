@@ -767,12 +767,18 @@ impl HybridGuiController {
         self.engine.send(EngineCommand::StopAssistance);
         let snap = self.engine.snapshot();
         if self.tray_handle.is_some() && snap.config.close_to_tray {
-            // 关闭主工作台到系统托盘：仅取消尚未建立的握手/密码弹窗，绝不断开已建立的独立远控桌面窗口！
-            if matches!(
-                snap.session_status,
-                SessionStatus::Connecting { .. } | SessionStatus::NeedPassword { .. }
-            ) {
-                self.engine.send(EngineCommand::CancelOrDisconnect);
+            // 关闭主工作台到系统托盘：仅取消尚未建立的握手/密码/证书确认弹窗，绝不断开已建立的独立远控桌面窗口！
+            match snap.session_status {
+                SessionStatus::Connecting { .. } => {
+                    self.engine.send(EngineCommand::CancelOrDisconnect);
+                }
+                SessionStatus::NeedPassword { .. } => {
+                    self.engine.send(EngineCommand::DismissPasswordPrompt);
+                }
+                SessionStatus::CertChanged { .. } => {
+                    self.engine.send(EngineCommand::DismissCertChanged);
+                }
+                SessionStatus::Idle | SessionStatus::Connected(_) => {}
             }
             self.hub_window.set_visible(false);
             self.webview_hub.set_visible(false);
@@ -1250,6 +1256,20 @@ impl HybridGuiController {
                 }
                 WebIpcCommand::DismissPasswordPrompt => {
                     self.engine.send(EngineCommand::DismissPasswordPrompt);
+                }
+                WebIpcCommand::TrustPeerAndReconnect {
+                    target_name,
+                    target_ip,
+                    view_only,
+                } => {
+                    self.engine.send(EngineCommand::TrustPeerAndReconnect {
+                        target_name,
+                        target_ip,
+                        view_only,
+                    });
+                }
+                WebIpcCommand::DismissCertChanged => {
+                    self.engine.send(EngineCommand::DismissCertChanged);
                 }
                 WebIpcCommand::DismissToast => {
                     self.engine.send(EngineCommand::DismissToast);

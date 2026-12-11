@@ -74,6 +74,14 @@ pub enum WebIpcCommand {
     CancelOrDisconnect,
     /// 关闭密码验证弹窗
     DismissPasswordPrompt,
+    /// 确认信任变更后的目标设备证书并立即重新连接
+    TrustPeerAndReconnect {
+        target_name: String,
+        target_ip: String,
+        view_only: bool,
+    },
+    /// 取消设备证书变更确认弹窗
+    DismissCertChanged,
     /// 关闭底部 Toast 提示
     DismissToast,
     /// 从记忆列表中移除离线设备
@@ -416,6 +424,11 @@ pub enum SessionDto {
         target_ip: String,
         view_only: bool,
         error: Option<String>,
+    },
+    CertChanged {
+        target_name: String,
+        target_ip: String,
+        view_only: bool,
     },
     Connected {
         host_name: String,
@@ -860,6 +873,15 @@ pub fn build_hub_payload(
             view_only: *view_only,
             error: error.clone(),
         },
+        SessionStatus::CertChanged {
+            target_name,
+            target_ip,
+            view_only,
+        } => SessionDto::CertChanged {
+            target_name: target_name.clone(),
+            target_ip: target_ip.clone(),
+            view_only: *view_only,
+        },
         SessionStatus::Connected(info) => SessionDto::Connected {
             host_name: info.host_name.clone(),
             host_ip: info.host_ip.clone(),
@@ -1046,5 +1068,29 @@ mod tests {
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn deserializes_cert_changed_ipc_commands() {
+        let trust: WebIpcCommand = serde_json::from_str(
+            r#"{"cmd":"trust_peer_and_reconnect","target_name":"qws-MacBook-Air.local","target_ip":"10.126.126.1","view_only":false}"#,
+        )
+        .expect("valid trust_peer_and_reconnect json");
+        match trust {
+            WebIpcCommand::TrustPeerAndReconnect {
+                target_name,
+                target_ip,
+                view_only,
+            } => {
+                assert_eq!(target_name, "qws-MacBook-Air.local");
+                assert_eq!(target_ip, "10.126.126.1");
+                assert!(!view_only);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let dismiss: WebIpcCommand =
+            serde_json::from_str(r#"{"cmd":"dismiss_cert_changed"}"#).expect("valid dismiss json");
+        assert!(matches!(dismiss, WebIpcCommand::DismissCertChanged));
     }
 }

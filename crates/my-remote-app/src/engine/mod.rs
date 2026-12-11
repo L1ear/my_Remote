@@ -333,6 +333,11 @@ pub enum SessionStatus {
         view_only: bool,
         error: Option<String>,
     },
+    CertChanged {
+        target_name: String,
+        target_ip: String,
+        view_only: bool,
+    },
     Connected(ConnectedSessionInfo),
 }
 
@@ -468,6 +473,12 @@ pub enum EngineCommand {
     InstallAvailableUpdate,
     CancelOrDisconnect,
     DismissPasswordPrompt,
+    TrustPeerAndReconnect {
+        target_name: String,
+        target_ip: String,
+        view_only: bool,
+    },
+    DismissCertChanged,
     DismissToast,
     RemoveSavedPeer(String),
     /// [内部] 私人网络首次通过 CA 校验后持久钉扎目标设备的 TLS 身份证书指纹

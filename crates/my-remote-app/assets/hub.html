@@ -565,6 +565,10 @@ body.t-dark .dev-ic{background:#3A3A40}
   background:var(--amber-bg); color:var(--amber);
 }
 .pw-err{display:flex;align-items:center;gap:6px;color:var(--red-text);font-size:12px;text-align:left;margin:8px 2px 0}
+.cert-note{
+  margin-top:14px; padding:11px 13px; border-radius:11px; text-align:left;
+  background:var(--fill2); color:var(--text2); font-size:12px; line-height:1.55;
+}
 .sheet-acts{display:flex;gap:8px;margin-top:18px}
 .sheet-acts .btn{flex:1;height:36px;border-radius:10px}
 
@@ -1196,6 +1200,25 @@ body.t-dark .dev-ic{background:#3A3A40}
   </div>
 </div>
 
+<!-- ================= Sheet：目标设备证书指纹变更确认 ================= -->
+<div class="scrim hidden" id="modalCertChanged">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="certTitle" style="width:410px">
+    <div class="lock-em"><span data-ic="shield"></span></div>
+    <div style="display:flex;align-items:center;justify-content:center;gap:6px;margin-top:14px">
+      <h3 id="certTitle" style="margin:0">设备身份证书已变更</h3>
+      <span class="badge t-amber hidden" id="certViewOnlyBadge">只读</span>
+    </div>
+    <div class="sub mono" id="certTargetMeta" style="margin-top:4px"></div>
+    <div class="cert-note">
+      该设备已通过私人网络根证书校验，但其持久证书指纹与本机上次记录不一致。常见原因：对端重装过系统、切换了服务/用户运行模式，或虚拟 IP 被重新分配。<br>如确认这是您的可信设备，可点击下方按钮更新信任记录并立即连接。
+    </div>
+    <div class="sheet-acts">
+      <button class="btn sec" id="btnCancelCertModal" type="button">取消</button>
+      <button class="btn pri" id="btnTrustCertModal" type="button">信任新证书并连接</button>
+    </div>
+  </div>
+</div>
+
 <!-- ================= Toast ================= -->
 <div class="toast-wrap hidden" id="toastWrap">
   <div class="toast" id="toastCard" role="status">
@@ -1361,6 +1384,11 @@ body.t-dark .dev-ic{background:#3A3A40}
         e.preventDefault();
         $("pwModalInput").value = "";
         sendIpc({ cmd: "dismiss_password_prompt" });
+        return;
+      }
+      if (ui.snap && ui.snap.session.kind === "cert_changed") {
+        e.preventDefault();
+        sendIpc({ cmd: "dismiss_cert_changed" });
         return;
       }
       if (document.activeElement === $("sbSearchInput")) {
@@ -1804,6 +1832,16 @@ body.t-dark .dev-ic{background:#3A3A40}
   $("pwModalInput").addEventListener("input", () => { $("btnSubmitPwModal").disabled = !$("pwModalInput").value.trim(); });
   $("pwModalInput").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); submitPasswordModal(); } });
   $("btnSubmitPwModal").addEventListener("click", submitPasswordModal);
+  $("btnCancelCertModal").addEventListener("click", () => sendIpc({ cmd: "dismiss_cert_changed" }));
+  $("btnTrustCertModal").addEventListener("click", () => {
+    if (!ui.snap || ui.snap.session.kind !== "cert_changed") return;
+    sendIpc({
+      cmd: "trust_peer_and_reconnect",
+      target_name: ui.snap.session.target_name,
+      target_ip: ui.snap.session.target_ip,
+      view_only: !!ui.snap.session.view_only,
+    });
+  });
   $("btnDismissToast").addEventListener("click", () => sendIpc({ cmd: "dismiss_toast" }));
 
   // Window controls
@@ -2490,6 +2528,15 @@ body.t-dark .dev-ic{background:#3A3A40}
       mPw.classList.add("hidden");
       ui.lastPwTargetKey = null;
       ui.lastPwErr = null;
+    }
+
+    const mCert = $("modalCertChanged");
+    if (sess.kind === "cert_changed") {
+      mCert.classList.remove("hidden");
+      $("certViewOnlyBadge").classList.toggle("hidden", !sess.view_only);
+      $("certTargetMeta").textContent = `${sess.target_name} · ${sess.target_ip}`;
+    } else {
+      mCert.classList.add("hidden");
     }
 
     const tw = $("toastWrap");

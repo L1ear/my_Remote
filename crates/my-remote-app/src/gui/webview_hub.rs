@@ -215,6 +215,11 @@ impl WebViewHub {
         )?;
 
         #[cfg(windows)]
+        if let Err(error) = windows_dpi::disable_browser_accelerator_keys(&webview) {
+            tracing::warn!(%error, "无法关闭 WebView2 浏览器内置快捷键（F1/F3/F5）");
+        }
+
+        #[cfg(windows)]
         let windows_dpi = match windows_dpi::WebViewDpi::new(&webview, window.scale_factor(), wake_fn) {
             Ok(dpi) => Some(dpi),
             Err(error) => {
@@ -313,13 +318,25 @@ mod windows_dpi {
     use std::cell::Cell;
     use std::sync::Arc;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Controller3, COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS,
+        ICoreWebView2Controller3, ICoreWebView2Settings3, COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS,
     };
     use windows::{
         core::IInspectable, Foundation::TypedEventHandler, UI::ViewManagement::UISettings,
     };
     use windows_core::Interface;
     use wry::WebViewExtWindows;
+
+    /// 关闭 Edge WebView2 浏览器专属快捷键（F1 帮助 / F3 查找 / F5 刷新 / Ctrl+P 打印等），
+    /// 保留标准文本编辑快捷键与前端 DOM 快捷键（Ctrl+K / Esc），防止拦截外部工具热键或触发意外浏览器行为。
+    pub(super) fn disable_browser_accelerator_keys(webview: &wry::WebView) -> Result<()> {
+        let core_webview = unsafe { webview.controller().CoreWebView2()? };
+        let settings = unsafe { core_webview.Settings()? };
+        let settings3: ICoreWebView2Settings3 = settings.cast()?;
+        unsafe {
+            settings3.SetAreBrowserAcceleratorKeysEnabled(false)?;
+        }
+        Ok(())
+    }
 
     pub(super) struct WebViewDpi {
         controller: ICoreWebView2Controller3,

@@ -1370,7 +1370,7 @@ pub fn run_apply_update(
         }
         #[cfg(windows)]
         {
-            let _ = Command::new(&target_bin).current_dir(&target_dir).spawn();
+            spawn_unelevated_gui(&target_bin, &target_dir);
         }
     }
 
@@ -1379,6 +1379,124 @@ pub fn run_apply_update(
         remove_owned_temp_dir(&dir);
     }
     drop(macos_backup_guard);
+
+    Ok(())
+}
+
+#[cfg(windows)]
+fn spawn_unelevated_gui(target_bin: &Path, target_dir: &Path) {
+    if crate::engine::is_process_elevated() {
+        match try_spawn_via_explorer_shell_token(target_bin, target_dir) {
+            Ok(()) => {
+                tracing::info!(
+                    exe = %target_bin.display(),
+                    "已通过桌面 Shell 降权令牌拉起新版 GUI（Medium IL）"
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "降权拉起新版 GUI 失败，回退常规启动（可能导致低权限截图软件全局热键受 UIPI 隔离）: {e:#}"
+                );
+            }
+        }
+    }
+    let _ = Command::new(target_bin).current_dir(target_dir).spawn();
+}
+
+/// 从提权后的更新助手中借用桌面 `explorer.exe` 的普通用户主令牌（Medium IL）启动 GUI，
+/// 防止更新后主工作台继承管理员权限（High IL）进而因 Windows UIPI 拦截 PixPin 等截图工具的 F1 全局热键。
+#[cfg(windows)]
+fn try_spawn_via_explorer_shell_token(target_bin: &Path, target_dir: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{
+        CreateProcessWithTokenW, OpenProcess, OpenProcessToken, LOGON_WITH_PROFILE,
+        PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        STARTUPINFOW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let exe_wide: Vec<u16> = target_bin.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dir_wide: Vec<u16> = target_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.0.is_null() {
+            return Err(anyhow!("未找到桌面 Shell 窗口"));
+        }
+        let mut shell_pid = 0u32;
+        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+        if shell_pid == 0 {
+            return Err(anyhow!("无法获取桌面 Shell 进程 PID"));
+        }
+
+        let shell_proc = HandleGuard(
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)
+                .context("OpenProcess(explorer.exe) 失败")?,
+        );
+
+        let mut raw_shell_token = HANDLE::default();
+        OpenProcessToken(
+            shell_proc.0,
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut raw_shell_token,
+        )
+        .context("OpenProcessToken(explorer.exe) 失败")?;
+        let shell_token = HandleGuard(raw_shell_token);
+
+        let mut raw_primary_token = HANDLE::default();
+        DuplicateTokenEx(
+            shell_token.0,
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut raw_primary_token,
+        )
+        .context("DuplicateTokenEx 失败")?;
+        let primary_token = HandleGuard(raw_primary_token);
+
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        CreateProcessWithTokenW(
+            primary_token.0,
+            LOGON_WITH_PROFILE,
+            PCWSTR(exe_wide.as_ptr()),
+            None,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR(dir_wide.as_ptr()),
+            &si,
+            &mut pi,
+        )
+        .context("CreateProcessWithTokenW 失败")?;
+        let _proc_guard = HandleGuard(pi.hProcess);
+        let _thread_guard = HandleGuard(pi.hThread);
+    }
 
     Ok(())
 }

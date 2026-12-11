@@ -66,7 +66,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""my_Remote"""; Flags: runhidden; Tasks: firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""my_Remote"" dir=in action=allow program=""{app}\my-remote-app.exe"" enable=yes profile=any"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\my-remote-app.exe"; Parameters: "install-service"; Flags: runhidden; StatusMsg: "正在安装并启动 my_Remote 系统守护服务..."
-Filename: "{app}\my-remote-app.exe"; Description: "Launch my_Remote"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\my-remote-app.exe"; Description: "Launch my_Remote"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{app}\my-remote-app.exe"; Parameters: "uninstall-service"; Flags: runhidden; RunOnceId: "UninstallMyRemoteService"
