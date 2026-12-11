@@ -162,6 +162,7 @@ pub fn uninstall_service() -> Result<()> {
     let _ = std::fs::remove_file(LINUX_UNIT_PATH);
     let _ = Command::new("systemctl").args(["daemon-reload"]).output();
     let _ = std::fs::remove_file(AppConfig::service_status_path());
+    let _ = std::fs::remove_file(AppConfig::service_update_ipc_path());
     let _ = std::fs::remove_file(AppConfig::service_config_path());
     tracing::info!("Linux systemd 服务已停止并卸载");
     Ok(())
@@ -211,5 +212,23 @@ pub fn start_service_at_exe_and_verify(exe_path: &Path, health_wait: Duration) -
         }
     }
     ensure!(running, "新版本系统守护服务启动后未能保持稳定运行");
+    Ok(())
+}
+
+/// 由 Linux `systemd` root 守护进程通过 `systemd-run` 拉起独立 transient unit 执行 `apply-update`，
+/// 拥有独立 cgroup，彻底免疫 `systemctl stop my-remote.service` 误杀更新子进程。
+pub(crate) fn spawn_detached_updater(exe_path: &Path, args: &[String]) -> Result<()> {
+    let unit = format!("my-remote-updater-{}", std::process::id());
+    let out = Command::new("systemd-run")
+        .args(["--unit", &unit, "--collect", "--no-block", "--"])
+        .arg(exe_path)
+        .args(args)
+        .output()
+        .context("调用 systemd-run 拉起独立免密更新任务失败")?;
+    ensure!(
+        out.status.success(),
+        "systemd-run 启动独立免密更新任务失败: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     Ok(())
 }

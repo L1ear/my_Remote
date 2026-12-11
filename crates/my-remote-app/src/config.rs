@@ -252,6 +252,14 @@ impl AppConfig {
         Self::service_data_dir().join("service.log")
     }
 
+    pub fn service_update_ipc_path() -> PathBuf {
+        Self::service_data_dir().join("service_update_ipc.json")
+    }
+
+    pub fn service_update_staging_root() -> PathBuf {
+        Self::service_data_dir().join("update_staging")
+    }
+
     /// 严格区分「文件不存在 (`Ok(None)`)」与「I/O 失败或 JSON 损坏 (`Err`)」。
     pub fn try_load_from_detailed(path: &Path) -> Result<Option<Self>> {
         let Some(text) = read_to_string_atomic(path)? else {

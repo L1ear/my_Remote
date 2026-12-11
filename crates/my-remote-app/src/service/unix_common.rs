@@ -107,6 +107,17 @@ pub fn run_service_daemon() -> Result<()> {
 
 async fn unix_daemon_loop() -> Result<()> {
     tracing::info!("my_Remote Unix root 系统守护服务已启动");
+    #[cfg(target_os = "macos")]
+    super::macos::cleanup_stale_updater_plist();
+
+    let mut update_ipc = match super::update_ipc::DaemonUpdateIpcServer::start().await {
+        Ok(srv) => Some(srv),
+        Err(e) => {
+            tracing::warn!("启动系统服务免密更新 IPC 失败（更新将回退到管理员提权弹窗）: {e:#}");
+            None
+        }
+    };
+
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
@@ -162,6 +173,9 @@ async fn unix_daemon_loop() -> Result<()> {
         }
     }
 
+    if let Some(ipc) = update_ipc.as_mut() {
+        ipc.shutdown();
+    }
     mesh_sup.shutdown().await;
     let _ = std::fs::remove_file(AppConfig::service_status_path());
     Ok(())

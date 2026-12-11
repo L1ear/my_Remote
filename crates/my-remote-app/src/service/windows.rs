@@ -528,6 +528,7 @@ pub fn uninstall_service() -> Result<()> {
 
     let _ = std::fs::remove_file(AppConfig::service_status_path());
     let _ = std::fs::remove_file(AppConfig::service_worker_status_path());
+    let _ = std::fs::remove_file(AppConfig::service_update_ipc_path());
     let _ = std::fs::remove_file(AppConfig::service_config_path());
     tracing::info!("Windows 系统服务 {} 已停止并卸载", SERVICE_NAME);
     Ok(())
@@ -857,6 +858,13 @@ async fn service_supervisor_loop() -> Result<()> {
     tracing::info!("my_Remote Session-0 LocalSystem 守护服务已启动");
 
     let mut mesh_sup = MeshSupervisor::new();
+    let mut update_ipc = match super::update_ipc::DaemonUpdateIpcServer::start().await {
+        Ok(srv) => Some(srv),
+        Err(e) => {
+            tracing::warn!("启动 Windows 免密更新 IPC 通道失败（不影响常规服务运行）: {e:#}");
+            None
+        }
+    };
     let mut worker: Option<ManagedWorker> = None;
     let mut worker_error: Option<String> = None;
     let mut last_valid_cfg: Option<AppConfig> = None;
@@ -979,6 +987,9 @@ async fn service_supervisor_loop() -> Result<()> {
 
     tracing::info!("收到停止指令，正在优雅关闭系统服务与交互助手...");
     report_scm_status(SERVICE_STOP_PENDING, 8_000, 0);
+    if let Some(mut ipc) = update_ipc.take() {
+        ipc.shutdown();
+    }
     if let Some(w) = worker.take() {
         w.stop_and_close_async(true).await;
     }
@@ -1228,6 +1239,25 @@ pub fn start_service_at_exe_and_verify(
         }
         Ok(())
     }
+}
+
+/// 由 Windows LocalSystem 守护服务拉起脱离当前进程组与控制台的独立 `apply-update` 进程，
+/// 确保 `stop_service_for_update()` 优雅停止主服务时，更新助手持续存活完成替换与重启。
+pub(crate) fn spawn_detached_updater(exe_path: &std::path::Path, args: &[String]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
+    let mut cmd = std::process::Command::new(exe_path);
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW_FLAG)
+        .args(args);
+    if let Some(parent) = exe_path.parent() {
+        cmd.current_dir(parent);
+    }
+    cmd.spawn()
+        .context("由 Windows 系统服务拉起独立免密更新进程失败")?;
+    Ok(())
 }
 
 #[cfg(test)]

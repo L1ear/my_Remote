@@ -287,6 +287,10 @@ impl UdpSocketArray {
         !self.sockets.is_empty()
     }
 
+    pub fn socket_count(&self) -> usize {
+        self.sockets.len()
+    }
+
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.punch_notify.notified()
     }
@@ -301,11 +305,36 @@ impl UdpSocketArray {
         self.tasks.lock().unwrap().spawn(
             async move {
                 defer!(socket_map.remove(&local_addr););
-                let mut buf = [0u8; UDP_TUNNEL_HEADER_SIZE + HOLE_PUNCH_PACKET_BODY_LEN as usize];
+                // my_Remote Patch 14: use a 2048-byte recv buffer so any UDP packet > 24 bytes
+                // never triggers WSAEMSGSIZE (10040) on Windows and kills the socket; also ignore
+                // transient ICMP/reset errors instead of silently draining UdpSocketArray to 0.
+                let mut buf = [0u8; 2048];
                 tracing::trace!(?local_addr, "udp socket added");
                 loop {
-                    let Ok((len, addr)) = socket.recv_from(&mut buf).await else {
-                        break;
+                    let (len, addr) = match socket.recv_from(&mut buf).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let is_transient = matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::ConnectionReset
+                            ) || matches!(e.raw_os_error(), Some(10054 | 10040));
+                            if is_transient {
+                                tracing::debug!(
+                                    ?local_addr,
+                                    ?e,
+                                    "ignoring transient udp array recv_from error"
+                                );
+                                continue;
+                            }
+                            tracing::warn!(
+                                ?local_addr,
+                                ?e,
+                                "udp array socket recv_from fatal error, removing socket"
+                            );
+                            break;
+                        }
                     };
 
                     tracing::debug!(?len, ?addr, "got raw packet");
@@ -390,6 +419,9 @@ impl UdpSocketArray {
             .iter()
             .map(|s| s.value().clone())
             .collect::<Vec<_>>();
+        if sockets.is_empty() {
+            return Err(anyhow::anyhow!("udp socket array has no active sockets"));
+        }
 
         let mut burst = 0usize;
         for socket in sockets.iter() {

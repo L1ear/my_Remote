@@ -693,7 +693,12 @@ pub async fn bind_udp_v4_physical(port: u16) -> std::io::Result<tokio::net::UdpS
         }
     }
 
-    tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await
+    let udp = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)).await?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::arch::windows::disable_connection_reset(&udp);
+    }
+    Ok(udp)
 }
 
 pub async fn local_ipv4() -> std::io::Result<std::net::Ipv4Addr> {

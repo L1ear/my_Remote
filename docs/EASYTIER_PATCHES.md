@@ -77,6 +77,14 @@
   - Patch 13a：`IPCollector` 同步感知外部 `NETWORK_CHANGE_EPOCH` 变更（配合 `net_watch` 物理出口指纹校验后零误报），确保真实切网/切网关时同步触发 `StunInfoCollector::on_network_changed()` 且避免重复递增代际号；Windows `primary_physical_ipv4_iface_with_index` 通过 `GetIpForwardTable` 对默认路由物理接口加权 `+50`。
   - Patch 13b：`StunClient::bind_request` 改为首包立发 + 220ms 错峰重传（正常场景减少 50% STUN 发包，容错 `RecvError::Lagged`）；`get_udp_port_mapping_with_socket` 始终补充解析至多 4 个跨域名候选、按 `/16` 前缀打散厂商顺序并发竞速 3 路，全超时后自动补解析新 IP 兜底。
 
+## Patch 14：`easytier/src/{common/network.rs,connector/udp_hole_punch/{common,sym_to_cone}.rs}` — 防护 Windows `UdpSocketArray` 静默枯竭与恢复 UPnP 1-RTT 直连探测
+- **实测问题**：
+  1. `UdpSocketArray::add_new_socket` 仅使用 24 字节接收缓冲且对任何 `recv_from` 错误直接 `break` 移除套接字；在 Windows 上收到任何大于 24 字节的 UDP 包会触发 `WSAEMSGSIZE (10040)`（或回退套接字触发 `WSAECONNRESET (10054)`）导致监听池逐步枯竭，而 `prepare_udp_array()` 从不检查剩余套接字数、`send_with_all` 在 0 套接字时也静默返回 `Ok(())`。
+  2. `sym_to_cone` 原在 `dst_nat_info == PortRestricted` 时跳过第 0 轮 `try_direct_connect`，导致对端虽通过 `select_punch_listener(prefer_port_mapping: true)` 成功建立 UPnP/IGD 公网映射、却仍被迫走随机生日喷射。
+- **修复内容**：
+  - 将 `UdpSocketArray` 接收缓冲扩大至 2048 字节、忽略瞬态 `10054`/`10040`/`WouldBlock`/`Interrupted` 错误、为 Windows 回退套接字补齐 `disable_connection_reset`、`prepare_udp_array` 自动补足缺失套接字并在 0 套接字发送时报错重建，同时在 `sym_to_cone punch attempt` 日志中输出 `active_sockets`。
+  - 恢复第 0 轮 150ms `try_direct_connect` 探测（不因 `PortRestricted` 跳过），使对称 NAT 面对开启 UPnP/IGD 映射的对端可 1-RTT 秒连。
+
 ---
 
 ## 查看全部补丁差异

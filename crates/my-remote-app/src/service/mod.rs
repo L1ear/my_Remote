@@ -6,6 +6,7 @@
 
 pub mod status_ipc;
 pub mod supervisor;
+pub mod update_ipc;
 
 #[cfg(windows)]
 mod windows;
@@ -93,18 +94,24 @@ pub use windows::{
     run_service_daemon, run_service_host_worker, start_service_at_exe_and_verify,
     stop_service_for_update, uninstall_service,
 };
+#[cfg(windows)]
+pub(crate) use windows::spawn_detached_updater;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
     install_and_start_service, install_and_start_service_for_owner, query_service_state,
     start_service_at_exe_and_verify, stop_service_for_update, uninstall_service,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{cleanup_updater_plist_on_exit, spawn_detached_updater};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use linux::{
     install_and_start_service, install_and_start_service_for_owner, query_service_state,
     start_service_at_exe_and_verify, stop_service_for_update, uninstall_service,
 };
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use linux::spawn_detached_updater;
 
 #[cfg(unix)]
 pub use unix_common::{run_service_daemon, run_service_host_worker};

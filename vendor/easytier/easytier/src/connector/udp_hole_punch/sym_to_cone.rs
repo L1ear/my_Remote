@@ -225,7 +225,7 @@ impl PunchSymToConeHoleClient {
         let cur_epoch = crate::common::network::network_change_epoch();
         let rlocked = self.udp_array.read().await;
         if let Some((epoch, udp_array)) = rlocked.as_ref() {
-            if *epoch == cur_epoch {
+            if *epoch == cur_epoch && udp_array.socket_count() >= UDP_ARRAY_SIZE_FOR_HARD_SYM {
                 return Ok(udp_array.clone());
             }
         }
@@ -234,6 +234,14 @@ impl PunchSymToConeHoleClient {
         let mut wlocked = self.udp_array.write().await;
         if let Some((epoch, udp_array)) = wlocked.as_ref() {
             if *epoch == cur_epoch {
+                if udp_array.socket_count() < UDP_ARRAY_SIZE_FOR_HARD_SYM {
+                    tracing::warn!(
+                        active_sockets = udp_array.socket_count(),
+                        target = UDP_ARRAY_SIZE_FOR_HARD_SYM,
+                        "udp socket array depleted, replenishing missing sockets"
+                    );
+                    udp_array.start().await?;
+                }
                 return Ok(udp_array.clone());
             }
             tracing::warn!(
@@ -551,14 +559,10 @@ impl PunchSymToConeHoleClient {
             "select_punch_listener response missing listener_mapped_addr"
         ))?;
 
-        // my_Remote Patch 11c: skip impossible direct-connect probe when remote is confirmed
-        // PortRestricted (saves 400ms on round 0!); keep fast 150ms probe for FullCone/UPnP/Unknown.
-        let remote_is_port_restricted = matches!(
-            dst_nat_info,
-            UdpNatType::Cone(crate::proto::common::NatType::PortRestricted)
-        );
+        // my_Remote Patch 14: always keep the fast 150ms round-0 direct-connect probe even when
+        // STUN reports PortRestricted, because select_punch_listener(prefer_port_mapping: true)
+        // may have opened an externally reachable UPnP/IGD or NAT-PMP port forward.
         if round == 0
-            && !remote_is_port_restricted
             && self.try_direct_connect.load(Ordering::Relaxed)
             && let Ok(Ok(tunnel)) = tokio::time::timeout(
                 Duration::from_millis(150),
@@ -589,6 +593,7 @@ impl PunchSymToConeHoleClient {
             round,
             remote_mapped = %remote_addr_std,
             ?public_ips,
+            active_sockets = udp_array.socket_count(),
             stun_min_port = stun_info.min_port,
             stun_max_port = stun_info.max_port,
             ?my_nat_info,

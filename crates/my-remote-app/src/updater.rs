@@ -138,6 +138,14 @@ pub fn effective_github_repo(configured: &str) -> Option<String> {
         .or_else(|| normalize_github_repo(DEFAULT_GITHUB_REPO))
 }
 
+/// 返回编译期锁定的官方 GitHub 仓库（不受低权限用户配置影响，供 root/SYSTEM 守护服务独立验签）。
+pub(crate) fn official_github_repo() -> String {
+    BUILD_GITHUB_REPO
+        .and_then(normalize_github_repo)
+        .or_else(|| normalize_github_repo(DEFAULT_GITHUB_REPO))
+        .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string())
+}
+
 /// 当前二进制是否内嵌了有效的 Ed25519 公钥（嵌入后强制验签）
 pub fn embedded_signing_pubkey() -> Option<String> {
     let raw = BUILD_UPDATE_PUBKEY_B64?.trim();
@@ -387,6 +395,38 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
         .context("初始化 HTTP 更新客户端失败")
 }
 
+/// 由高权限守护服务直接通过 HTTPS（TLS 证书校验）向官方 GitHub Releases 拉取权威 `latest.json`，
+/// 绝不经过外部镜像篡改源，附带短重试以应对偶发 TLS 抖动。
+pub(crate) async fn fetch_official_manifest_direct(repo: &str) -> Result<ReleaseManifest> {
+    let clean_repo =
+        normalize_github_repo(repo).ok_or_else(|| anyhow!("无效的官方 GitHub 仓库: {repo}"))?;
+    let url = format!("https://github.com/{clean_repo}/releases/latest/download/latest.json");
+    let client = build_http_client(15)?;
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..3 {
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<ReleaseManifest>().await {
+                Ok(m) => return Ok(m),
+                Err(e) => last_err = Some(anyhow!("解析官方 latest.json 失败: {e}")),
+            },
+            Ok(resp) => {
+                last_err = Some(anyhow!(
+                    "直连官方更新清单返回 HTTP {} ({url})",
+                    resp.status()
+                ));
+            }
+            Err(e) => {
+                last_err = Some(anyhow!("直连官方更新清单失败 ({url}): {e}"));
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("无法直连官方 GitHub Releases 清单")))
+}
+
 /// 从 GitHub Releases 检查是否存在适用于当前平台的更新版本
 pub async fn check_for_updates(
     repo: &str,
@@ -477,15 +517,21 @@ pub async fn check_for_updates(
 pub struct StagedUpdate {
     /// 本次更新专属创建的临时根目录（仅清理该目录，绝不碰其他目录）
     pub run_dir: PathBuf,
+    /// 原始已校验压缩包路径（供 root/SYSTEM 守护服务独立拷贝、复核 SHA-256 并亲自解压，彻底防 TOCTOU）
+    pub archive_path: PathBuf,
     /// 解压后包含新主程序的目录（位于 `run_dir` 内）
     pub staging_dir: PathBuf,
     /// 已校验主程序二进制的 SHA-256（供提权助手在复制落盘后复核，彻底防 TOCTOU）
     pub binary_sha256: String,
     /// 经严格白名单校验后的目标版本号
     pub version: String,
+    /// 目标平台键名（如 `macos-aarch64` / `windows-x86_64`）
+    pub platform_key: String,
+    /// 清单资产元数据（含官方 SHA-256、体积与可选 Ed25519 签名）
+    pub asset: PlatformAsset,
 }
 
-fn validate_safe_version_component(version: &str) -> Result<String> {
+pub(crate) fn validate_safe_version_component(version: &str) -> Result<String> {
     let clean = version.trim().trim_start_matches(['v', 'V']);
     ensure!(
         !clean.is_empty() && clean.len() <= 64,
@@ -511,7 +557,7 @@ fn update_temp_root_dir() -> PathBuf {
 }
 
 /// 在 `parent` 下原子创建一个全新、不可预测的专属子目录（拒绝复用或删除已存在的同名路径/符号链接）
-fn create_unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+pub(crate) fn create_unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
     if let Ok(meta) = fs::symlink_metadata(parent) {
         ensure!(
             !meta.file_type().is_symlink() && meta.is_dir(),
@@ -548,8 +594,8 @@ fn create_unique_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
     bail!("无法创建唯一的更新临时目录")
 }
 
-/// 仅校验并清理位于 `temp_dir()/my_remote_update/` 下的单次专属子目录（防符号链接与路径穿越）
-fn is_safe_cleanup_subdir(dir: &Path) -> bool {
+/// 仅校验并清理位于 `temp_dir()/my_remote_update/` 或 `<service_data_dir>/update_staging/` 下的单次专属子目录（防符号链接与路径穿越）
+pub(crate) fn is_safe_cleanup_subdir(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
@@ -562,35 +608,38 @@ fn is_safe_cleanup_subdir(dir: &Path) -> bool {
     if !(name.starts_with('v') || name.starts_with("backup-")) || !name.contains('-') {
         return false;
     }
-    let root = update_temp_root_dir();
-    let (Ok(canon_root), Ok(canon_parent)) = (
-        fs::canonicalize(&root),
-        dir.parent().map(fs::canonicalize).unwrap_or_else(|| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "missing parent",
-            ))
-        }),
-    ) else {
+    let Ok(canon_parent) = dir.parent().map(fs::canonicalize).unwrap_or_else(|| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing parent",
+        ))
+    }) else {
         return false;
     };
-    canon_parent == canon_root
+    let allowed_roots = [
+        update_temp_root_dir(),
+        crate::config::AppConfig::service_update_staging_root(),
+    ];
+    allowed_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .any(|canon_root| canon_parent == canon_root)
 }
 
-fn remove_owned_temp_dir(dir: &Path) {
+pub(crate) fn remove_owned_temp_dir(dir: &Path) {
     if is_safe_cleanup_subdir(dir) {
         let _ = fs::remove_dir_all(dir);
     }
 }
 
-struct ScopedOwnedTempDir(Option<PathBuf>);
+pub(crate) struct ScopedOwnedTempDir(Option<PathBuf>);
 
 impl ScopedOwnedTempDir {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self(Some(path))
     }
 
-    fn disarm(&mut self) -> PathBuf {
+    pub(crate) fn disarm(&mut self) -> PathBuf {
         self.0.take().expect("ScopedOwnedTempDir already disarmed")
     }
 }
@@ -603,7 +652,7 @@ impl Drop for ScopedOwnedTempDir {
     }
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String> {
     let mut f = File::open(path).with_context(|| format!("读取文件校验哈希失败: {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -745,13 +794,16 @@ where
     let run_dir = cleanup_guard.disarm();
     Ok(StagedUpdate {
         run_dir,
+        archive_path: pkg_path,
         staging_dir: real_staging_root,
         binary_sha256,
         version: clean_ver,
+        platform_key: update.platform_key.clone(),
+        asset: update.asset.clone(),
     })
 }
 
-fn main_binary_name() -> &'static str {
+pub(crate) fn main_binary_name() -> &'static str {
     #[cfg(windows)]
     {
         "my-remote-app.exe"
@@ -773,7 +825,7 @@ fn prev_binary_name() -> &'static str {
     }
 }
 
-fn find_staged_binary(root: &Path, bin_name: &str) -> Option<PathBuf> {
+pub(crate) fn find_staged_binary(root: &Path, bin_name: &str) -> Option<PathBuf> {
     let direct = root.join(bin_name);
     if direct.is_file() {
         return Some(direct);
@@ -791,7 +843,7 @@ fn find_staged_binary(root: &Path, bin_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn verify_staged_binary_header(path: &Path) -> Result<()> {
+pub(crate) fn verify_staged_binary_header(path: &Path) -> Result<()> {
     let mut f = File::open(path)?;
     let mut magic = [0u8; 4];
     let n = f.read(&mut magic)?;
@@ -819,7 +871,7 @@ fn verify_staged_binary_header(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn extract_archive_safely(archive: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn extract_archive_safely(archive: &Path, dest: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -876,7 +928,7 @@ try {
 }
 
 #[cfg(not(windows))]
-fn extract_archive_safely(archive: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn extract_archive_safely(archive: &Path, dest: &Path) -> Result<()> {
     let list = Command::new("tar")
         .args(["-tzf", &archive.to_string_lossy()])
         .output()
@@ -919,6 +971,42 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_apply_update_args(
+    staging_dir: &Path,
+    target_dir: &Path,
+    wait_pid: u32,
+    binary_sha256: &str,
+    version: &str,
+    cleanup_dir: &Path,
+    restart_service: bool,
+    relaunch_gui: bool,
+) -> Result<Vec<String>> {
+    let clean_ver = validate_safe_version_component(version)?;
+    let mut args = vec![
+        "apply-update".to_string(),
+        "--staging".to_string(),
+        staging_dir.to_string_lossy().to_string(),
+        "--target-dir".to_string(),
+        target_dir.to_string_lossy().to_string(),
+        "--wait-pid".to_string(),
+        wait_pid.to_string(),
+        "--expected-bin-sha256".to_string(),
+        binary_sha256.to_string(),
+        "--new-version".to_string(),
+        clean_ver,
+        "--cleanup-dir".to_string(),
+        cleanup_dir.to_string_lossy().to_string(),
+    ];
+    if restart_service {
+        args.push("--restart-service".to_string());
+    }
+    if relaunch_gui {
+        args.push("--relaunch-gui".to_string());
+    }
+    Ok(args)
+}
+
 /// 使用**当前已安装的可信主程序**（而非临时目录内刚解压的程序）启动原子更新助手，
 /// 并在需要重启系统服务或目标安装目录不可写时仅对已安装的可信二进制发起一次提权；
 /// 同时传入主程序 SHA-256 与本次专属临时目录，在复制到受保护目标目录后二次验签彻底防 TOCTOU。
@@ -934,30 +1022,17 @@ pub fn launch_apply_update_helper(
         .ok_or_else(|| anyhow!("无法定位程序安装目录"))?;
     let staged_bin = staged.staging_dir.join(main_binary_name());
     ensure!(staged_bin.is_file(), "暂存目录缺少新版主程序");
-    let clean_ver = validate_safe_version_component(&staged.version)?;
-
     let pid = std::process::id();
-    let mut args = vec![
-        "apply-update".to_string(),
-        "--staging".to_string(),
-        staged.staging_dir.to_string_lossy().to_string(),
-        "--target-dir".to_string(),
-        target_dir.to_string_lossy().to_string(),
-        "--wait-pid".to_string(),
-        pid.to_string(),
-        "--expected-bin-sha256".to_string(),
-        staged.binary_sha256.clone(),
-        "--new-version".to_string(),
-        clean_ver,
-        "--cleanup-dir".to_string(),
-        staged.run_dir.to_string_lossy().to_string(),
-    ];
-    if restart_service {
-        args.push("--restart-service".to_string());
-    }
-    if relaunch_gui {
-        args.push("--relaunch-gui".to_string());
-    }
+    let args = build_apply_update_args(
+        &staged.staging_dir,
+        target_dir,
+        pid,
+        &staged.binary_sha256,
+        &staged.version,
+        &staged.run_dir,
+        restart_service,
+        relaunch_gui,
+    )?;
 
     #[cfg(windows)]
     {
@@ -1093,6 +1168,23 @@ fn wait_for_parent_exit(pid: u32) {
             }
         }
     }
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return;
+    }
+    #[cfg(not(any(windows, unix)))]
     std::thread::sleep(Duration::from_millis(800));
 }
 
@@ -1337,23 +1429,48 @@ pub fn run_apply_update(
                 .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"));
             let launch_target = app_bundle.unwrap_or(target_bin.as_path());
             if crate::engine::is_process_elevated() {
+                // 优先通过 `/bin/launchctl asuser <uid> /usr/bin/open -a <bundle>` 在当前桌面用户的
+                // Aqua GUI bootstrap 会话中拉起新版 App（在 root LaunchDaemon 上下文中 100% 稳定），
+                // 失败时再回退 `su -l <user> -c "open -a ..."`。
+                let mut launched = false;
                 if let Ok(out) = Command::new("/usr/bin/stat")
-                    .args(["-f", "%Su", "/dev/console"])
+                    .args(["-f", "%u", "/dev/console"])
                     .output()
                 {
-                    let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !user.is_empty() && user != "root" && user != "loginwindow" {
-                        let _ = Command::new("/usr/bin/su")
-                            .args([
-                                "-l",
-                                &user,
-                                "-c",
-                                &format!(
-                                    "open -a '{}'",
-                                    launch_target.to_string_lossy().replace('\'', "'\\''")
-                                ),
-                            ])
-                            .spawn();
+                    let uid_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if let Ok(uid) = uid_str.parse::<u32>() {
+                        if uid != 0 {
+                            if let Ok(st) = Command::new("/bin/launchctl")
+                                .args(["asuser", &uid_str, "/usr/bin/open", "-a"])
+                                .arg(launch_target)
+                                .status()
+                            {
+                                if st.success() {
+                                    launched = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !launched {
+                    if let Ok(out) = Command::new("/usr/bin/stat")
+                        .args(["-f", "%Su", "/dev/console"])
+                        .output()
+                    {
+                        let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !user.is_empty() && user != "root" && user != "loginwindow" {
+                            let _ = Command::new("/usr/bin/su")
+                                .args([
+                                    "-l",
+                                    &user,
+                                    "-c",
+                                    &format!(
+                                        "open -a '{}'",
+                                        launch_target.to_string_lossy().replace('\'', "'\\''")
+                                    ),
+                                ])
+                                .spawn();
+                        }
                     }
                 }
             } else if let Some(bundle) = app_bundle {
@@ -1379,8 +1496,18 @@ pub fn run_apply_update(
         remove_owned_temp_dir(&dir);
     }
     drop(macos_backup_guard);
+    #[cfg(target_os = "macos")]
+    crate::service::cleanup_updater_plist_on_exit();
 
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_windows_session_zero() -> bool {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    let mut sid = 0u32;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid).is_ok() && sid == 0 }
 }
 
 #[cfg(windows)]
@@ -1404,6 +1531,11 @@ fn spawn_unelevated_gui(target_bin: &Path, target_dir: &Path) {
                     "降权拉起新版 GUI 失败，回退常规启动（可能导致低权限截图软件全局热键受 UIPI 隔离）: {e:#}"
                 );
             }
+        }
+        // 若当前在 Session 0（LocalSystem 无人值守守护服务），切勿回退在不可见的 Session 0 中拉起僵尸 GUI
+        if is_windows_session_zero() {
+            tracing::info!("当前处于 Session 0 且无活跃交互桌面会话，跳过重拉起 GUI");
+            return;
         }
     }
     let _ = Command::new(target_bin).current_dir(target_dir).spawn();
@@ -1467,15 +1599,17 @@ fn format_windows_command_line(exe: &Path, extra_args: &[&str]) -> String {
     cmd
 }
 
-/// 查找当前交互会话内的 `explorer.exe` 进程 PID（先试 `GetShellWindow`，若在隐藏桌面/无窗口上下文中返回 0 则回落 ToolHelp 快照）。
+/// 查找当前交互会话（若自身处于 Session 0 SYSTEM 服务上下文，则瞄准当前活跃控制台会话）内的 `explorer.exe` 进程 PID。
 #[cfg(windows)]
-fn find_session_explorer_pid() -> Option<u32> {
+fn find_session_explorer_pid() -> Option<(u32, bool)> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::RemoteDesktop::{
+        ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+    };
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
@@ -1491,19 +1625,33 @@ fn find_session_explorer_pid() -> Option<u32> {
     }
 
     unsafe {
-        let shell_hwnd = GetShellWindow();
-        if !shell_hwnd.0.is_null() {
-            let mut shell_pid = 0u32;
-            GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
-            if shell_pid != 0 {
-                return Some(shell_pid);
-            }
-        }
-
         let mut my_session = 0u32;
         if ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session).is_err() {
             return None;
         }
+        let from_session_zero = my_session == 0;
+
+        if !from_session_zero {
+            let shell_hwnd = GetShellWindow();
+            if !shell_hwnd.0.is_null() {
+                let mut shell_pid = 0u32;
+                GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+                if shell_pid != 0 {
+                    return Some((shell_pid, false));
+                }
+            }
+        }
+
+        let target_session = if from_session_zero {
+            let active = WTSGetActiveConsoleSessionId();
+            if active == 0xFFFF_FFFF {
+                return None;
+            }
+            active
+        } else {
+            my_session
+        };
+
         let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return None;
         };
@@ -1525,9 +1673,9 @@ fn find_session_explorer_pid() -> Option<u32> {
             if name.eq_ignore_ascii_case("explorer.exe") {
                 let mut proc_session = 0u32;
                 if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session).is_ok()
-                    && proc_session == my_session
+                    && proc_session == target_session
                 {
-                    return Some(entry.th32ProcessID);
+                    return Some((entry.th32ProcessID, from_session_zero));
                 }
             }
             if Process32NextW(snap.0, &mut entry).is_err() {
@@ -1538,11 +1686,11 @@ fn find_session_explorer_pid() -> Option<u32> {
     None
 }
 
-/// 从提权进程中借用同会话桌面 `explorer.exe` 的普通用户主令牌（Medium IL）启动目标进程，
-/// 防止主工作台继承管理员权限（High IL）进而因 Windows UIPI 拦截 PixPin 等截图工具的 F1 全局热键。
+/// 从提权进程（含 Session 0 LocalSystem 守护服务）中借用目标交互会话桌面 `explorer.exe` 的普通用户主令牌（Medium IL）启动目标进程，
+/// 既支持从 Session 0 跨会话精准拉起桌面 GUI，又防止主工作台继承管理员权限（High IL）导致 Windows UIPI 拦截全局热键。
 ///
 /// 返回 `Ok(true)` 表示已使用非提权令牌成功拉起子进程；
-/// 返回 `Ok(false)` 表示桌面 `explorer.exe` 本身亦处于提权状态（例如 UAC 已关闭），无需降权。
+/// 返回 `Ok(false)` 表示同会话桌面 `explorer.exe` 本身亦处于提权状态（例如 UAC 已关闭），无需降权。
 #[cfg(windows)]
 fn try_spawn_via_explorer_shell_token(
     target_bin: &Path,
@@ -1558,9 +1706,9 @@ fn try_spawn_via_explorer_shell_token(
         TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessWithTokenW, OpenProcess, OpenProcessToken, LOGON_WITH_PROFILE,
-        PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-        STARTUPINFOW,
+        CreateProcessAsUserW, CreateProcessWithTokenW, OpenProcess, OpenProcessToken,
+        LOGON_WITH_PROFILE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
     };
 
     struct HandleGuard(HANDLE);
@@ -1574,13 +1722,14 @@ fn try_spawn_via_explorer_shell_token(
         }
     }
 
-    let shell_pid =
-        find_session_explorer_pid().ok_or_else(|| anyhow!("当前会话未找到桌面 explorer.exe 进程"))?;
+    let (shell_pid, from_session_zero) = find_session_explorer_pid()
+        .ok_or_else(|| anyhow!("当前活跃桌面会话未找到 explorer.exe 进程"))?;
 
     let exe_wide: Vec<u16> = target_bin.as_os_str().encode_wide().chain(Some(0)).collect();
     let dir_wide: Vec<u16> = target_dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let cmd_str = format_windows_command_line(target_bin, extra_args);
     let mut cmd_wide: Vec<u16> = cmd_str.encode_utf16().chain(Some(0)).collect();
+    let mut desktop_wide: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
 
     unsafe {
         let shell_proc = HandleGuard(
@@ -1597,20 +1746,23 @@ fn try_spawn_via_explorer_shell_token(
         .context("OpenProcessToken(explorer.exe) 失败")?;
         let shell_token = HandleGuard(raw_shell_token);
 
-        // 若 explorer.exe 本身已是提权状态（UAC 关闭 / 内置 Administrator），直接跳过降权避免无意义重启
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut ret_len = 0u32;
-        if GetTokenInformation(
-            shell_token.0,
-            TokenElevation,
-            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut ret_len,
-        )
-        .is_ok()
-            && elevation.TokenIsElevated != 0
-        {
-            return Ok(false);
+        // 非 Session 0 场景下若 explorer.exe 本身已是提权状态（UAC 关闭 / 内置 Administrator），直接跳过降权避免无意义重启；
+        // 若当前在 Session 0（LocalSystem 守护服务），则必须切入交互会话令牌，绝不可回落到不可见的 Session 0！
+        if !from_session_zero {
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            if GetTokenInformation(
+                shell_token.0,
+                TokenElevation,
+                Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok()
+                && elevation.TokenIsElevated != 0
+            {
+                return Ok(false);
+            }
         }
 
         let mut raw_primary_token = HANDLE::default();
@@ -1631,10 +1783,15 @@ fn try_spawn_via_explorer_shell_token(
 
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: if from_session_zero {
+                PWSTR(desktop_wide.as_mut_ptr())
+            } else {
+                PWSTR::null()
+            },
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();
-        CreateProcessWithTokenW(
+        let res = CreateProcessWithTokenW(
             primary_token.0,
             LOGON_WITH_PROFILE,
             PCWSTR(exe_wide.as_ptr()),
@@ -1644,8 +1801,34 @@ fn try_spawn_via_explorer_shell_token(
             PCWSTR(dir_wide.as_ptr()),
             &si,
             &mut pi,
-        )
-        .context("CreateProcessWithTokenW 失败")?;
+        );
+        if let Err(token_err) = res {
+            if from_session_zero {
+                // 若 Secondary Logon 服务被禁用，Session 0 LocalSystem 回退使用 CreateProcessAsUserW 跨会话拉起
+                let mut cmd_wide_fallback: Vec<u16> =
+                    cmd_str.encode_utf16().chain(Some(0)).collect();
+                CreateProcessAsUserW(
+                    Some(primary_token.0),
+                    PCWSTR(exe_wide.as_ptr()),
+                    Some(PWSTR(cmd_wide_fallback.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    PROCESS_CREATION_FLAGS(0),
+                    None,
+                    PCWSTR(dir_wide.as_ptr()),
+                    &si,
+                    &mut pi,
+                )
+                .with_context(|| {
+                    format!(
+                        "CreateProcessWithTokenW ({token_err}) 与 CreateProcessAsUserW 跨会话启动 GUI 均失败"
+                    )
+                })?;
+            } else {
+                return Err(token_err).context("CreateProcessWithTokenW 失败");
+            }
+        }
         let _proc_guard = HandleGuard(pi.hProcess);
         let _thread_guard = HandleGuard(pi.hThread);
     }

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 const MAC_DAEMON_LABEL: &str = "io.github.l1ear.my-remote.daemon";
 const MAC_PLIST_PATH: &str = "/Library/LaunchDaemons/io.github.l1ear.my-remote.daemon.plist";
+const MAC_UPDATER_LABEL: &str = "io.github.l1ear.my-remote.updater";
+const MAC_UPDATER_PLIST_PATH: &str = "/Library/LaunchDaemons/io.github.l1ear.my-remote.updater.plist";
 
 fn escape_posix_sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -205,7 +207,9 @@ pub fn uninstall_service() -> Result<()> {
         .args(["bootout", &target])
         .output();
     let _ = std::fs::remove_file(MAC_PLIST_PATH);
+    let _ = std::fs::remove_file(MAC_UPDATER_PLIST_PATH);
     let _ = std::fs::remove_file(AppConfig::service_status_path());
+    let _ = std::fs::remove_file(AppConfig::service_update_ipc_path());
     let _ = std::fs::remove_file(AppConfig::service_config_path());
     tracing::info!("macOS LaunchDaemon 已停止并卸载");
     Ok(())
@@ -246,4 +250,104 @@ pub fn start_service_at_exe_and_verify(exe_path: &Path, health_wait: Duration) -
     }
     ensure!(running, "新版本系统守护服务启动后未能保持稳定运行");
     Ok(())
+}
+
+/// 由 root `LaunchDaemon` 拉起独立一次性 `io.github.l1ear.my-remote.updater` 任务执行 `apply-update`。
+/// 独立 LaunchDaemon job 完全脱离主服务进程组，主服务执行 `bootout` 停止时不会误杀正在替换二进制的更新器。
+pub(crate) fn spawn_detached_updater(exe_path: &Path, args: &[String]) -> Result<()> {
+    let log_path = AppConfig::service_log_path();
+    let mut prog_args_xml = format!(
+        "        <string>{}</string>\n",
+        xml_escape(&exe_path.to_string_lossy())
+    );
+    for a in args {
+        prog_args_xml.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
+    }
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+{prog_args}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>LaunchOnlyOnce</key>
+    <true/>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = MAC_UPDATER_LABEL,
+        prog_args = prog_args_xml,
+        log = xml_escape(&log_path.to_string_lossy()),
+    );
+
+    std::fs::write(MAC_UPDATER_PLIST_PATH, plist)
+        .with_context(|| format!("写入一次性更新 LaunchDaemon 配置失败: {MAC_UPDATER_PLIST_PATH}"))?;
+    run_chown_checked("root:wheel", Path::new(MAC_UPDATER_PLIST_PATH))?;
+    std::fs::set_permissions(
+        MAC_UPDATER_PLIST_PATH,
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .with_context(|| format!("设置一次性更新 LaunchDaemon 权限失败: {MAC_UPDATER_PLIST_PATH}"))?;
+
+    let target = format!("system/{MAC_UPDATER_LABEL}");
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &target])
+        .output();
+    std::thread::sleep(Duration::from_millis(150));
+
+    let boot = Command::new("/bin/launchctl")
+        .args(["bootstrap", "system", MAC_UPDATER_PLIST_PATH])
+        .output()
+        .context("调用 launchctl bootstrap 启动一次性更新任务失败")?;
+    if !boot.status.success() {
+        let kick = Command::new("/bin/launchctl")
+            .args(["kickstart", "-k", &target])
+            .output()
+            .context("调用 launchctl kickstart 启动一次性更新任务失败")?;
+        ensure!(
+            kick.status.success(),
+            "启动 macOS 独立更新任务失败: bootstrap={}, kickstart={}",
+            String::from_utf8_lossy(&boot.stderr).trim(),
+            String::from_utf8_lossy(&kick.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// 一次性更新助手退出前清理自己的临时 LaunchDaemon plist 文件。
+pub(crate) fn cleanup_updater_plist_on_exit() {
+    let _ = std::fs::remove_file(MAC_UPDATER_PLIST_PATH);
+}
+
+/// 主守护服务启动时清理超过 60 秒的过期一次性更新 plist（避免影响仍在做 3 秒健康校验的在途更新器）。
+pub(crate) fn cleanup_stale_updater_plist() {
+    let p = Path::new(MAC_UPDATER_PLIST_PATH);
+    let Ok(meta) = std::fs::metadata(p) else {
+        return;
+    };
+    let is_stale = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > Duration::from_secs(60));
+    if is_stale {
+        let target = format!("system/{MAC_UPDATER_LABEL}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &target])
+            .output();
+        let _ = std::fs::remove_file(p);
+    }
 }
