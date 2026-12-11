@@ -67,6 +67,10 @@ pub enum WebIpcCommand {
     },
     StartAssistance,
     StartLanPairing,
+    StartMobilePairing,
+    ApproveMobile,
+    CancelMobile,
+    RevokeMobile { id: String },
     AllowAssistance,
     StopAssistance,
     ConnectAssistance { code: String },
@@ -279,6 +283,7 @@ pub struct HubUiPayload {
     pub peers: Vec<PeerDto>,
     pub session: SessionDto,
     pub share: crate::assistance::ShareStatus,
+    pub mobile: crate::mobile_remote::MobileSnapshot,
     pub doctor_summary: Option<String>,
     pub toast: Option<ToastDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -892,6 +897,7 @@ pub fn build_hub_payload(
         autostart_enabled: snap.autostart_enabled,
         virtual_display,
         share: snap.share_status.clone(),
+        mobile: snap.mobile.clone(),
         local_node: LocalNodeDto {
             hostname: host_name,
             os_kind: local_os_kind,

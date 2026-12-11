@@ -133,6 +133,7 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
             under_control_client: None,
         },
         share_status: crate::assistance::ShareStatus::Idle,
+        mobile: Default::default(),
         peers: vec![
             PeerCardModel {
                 hostname: "STUDIO-4K".to_string(),
@@ -370,6 +371,10 @@ fn web_ipc_commands_deserialize_all_variants() {
         r#"{"cmd":"run_quick_doctor"}"#,
         r#"{"cmd":"connect_peer","target_name":"PC","target_ip":"10.126.126.2","view_only":false,"access_password":null}"#,
         r#"{"cmd":"start_assistance"}"#,
+        r#"{"cmd":"start_mobile_pairing"}"#,
+        r#"{"cmd":"approve_mobile"}"#,
+        r#"{"cmd":"cancel_mobile"}"#,
+        r#"{"cmd":"revoke_mobile","id":"phone-id"}"#,
         r#"{"cmd":"connect_assistance","code":"01234567"}"#,
         r#"{"cmd":"allow_assistance"}"#,
         r#"{"cmd":"stop_assistance"}"#,

@@ -3,6 +3,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod file_transfer;
+pub mod mobile;
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// 桌面远控统一协议版本（v16：显式双向子流头 `BiStreamHeader` + `HostCapabilities` 能力集，清理 v10–v15 历史兼容分支）

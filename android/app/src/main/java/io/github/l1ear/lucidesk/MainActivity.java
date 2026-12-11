@@ -38,8 +38,10 @@ import com.journeyapps.barcodescanner.ScanContract;
 import com.journeyapps.barcodescanner.ScanOptions;
 
 import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.IOException;
+import java.util.Map;
 
 public final class MainActivity extends FragmentActivity implements NativeSession.Listener {
     private static final int BACKGROUND = 0xfff2f5f8;
@@ -85,6 +87,8 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
     private RemoteView desktop;
     private NativeSession active;
     private SharedPreferences preferences;
+    private SharedPreferences bindings;
+    private LinearLayout boundDesktops;
     private boolean showingRelay;
     private boolean immersive;
     private final ActivityResultLauncher<ScanOptions> scanner =
@@ -94,6 +98,7 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
     public void onCreate(Bundle savedState) {
         super.onCreate(savedState);
         preferences = getSharedPreferences("connection", MODE_PRIVATE);
+        bindings = getSharedPreferences("bound_desktops", MODE_PRIVATE);
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BACKGROUND);
@@ -144,6 +149,11 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         scan.setOnClickListener(view -> scanConnection());
         fields.addView(scan);
         fields.addView(text("用 App 扫描电脑「设备 → 手机远控」里的连接码。", 14, MUTED_TEXT));
+
+        boundDesktops = new LinearLayout(this);
+        boundDesktops.setOrientation(LinearLayout.VERTICAL);
+        fields.addView(boundDesktops);
+        renderBoundDesktops();
 
         LinearLayout actions = new LinearLayout(this);
         Button manual = new Button(this);
@@ -291,8 +301,45 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
             .setBarcodeImageEnabled(false));
     }
 
+    private void renderBoundDesktops() {
+        boundDesktops.removeAllViews();
+        Map<String, ?> entries = bindings.getAll();
+        if (entries.isEmpty()) return;
+        boundDesktops.addView(text("已绑定电脑", 17, TEXT));
+        entries.keySet().stream().sorted().forEach(fingerprint -> {
+            if (!(entries.get(fingerprint) instanceof String saved)) return;
+            final String name;
+            try {
+                name = new JSONObject(saved).getJSONObject("desktop").optString("name", "电脑");
+            } catch (JSONException error) {
+                return;
+            }
+            LinearLayout row = new LinearLayout(this);
+            Button open = new Button(this);
+            open.setText(name.trim().isEmpty() ? "连接电脑" : name);
+            open.setEnabled(active == null);
+            open.setOnClickListener(view -> startSession(NativeSession.MOBILE_SAVED, saved, ""));
+            row.addView(open, new LinearLayout.LayoutParams(0, -2, 1));
+
+            Button remove = new Button(this);
+            remove.setText("移除");
+            remove.setContentDescription("从本机移除 " + name);
+            remove.setEnabled(active == null);
+            remove.setOnClickListener(view -> {
+                bindings.edit().remove(fingerprint).apply();
+                renderBoundDesktops();
+            });
+            row.addView(remove);
+            boundDesktops.addView(row);
+        });
+    }
+
     private void connectScanned(String value) {
         if (value == null || active != null) return;
+        if (value.startsWith("lucidesk://mobile/v1#")) {
+            startSession(NativeSession.MOBILE_PAIR, value, Build.MODEL);
+            return;
+        }
         final ConnectionInvite invitation;
         try {
             invitation = ConnectionInvite.parse(value);
@@ -371,14 +418,19 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(credential.getWindowToken(), 0);
         preferences.edit().putBoolean("relay", relay)
             .putString(relay ? "server" : "address", endpoint).apply();
+        startSession(relay ? NativeSession.LEGACY_RELAY : NativeSession.DIRECT, endpoint, code);
+        credential.setText("");
+    }
+
+    private void startSession(int mode, String endpoint, String code) {
+        if (active != null) return;
         try {
             NativeSession session = new NativeSession(this);
             active = session;
             desktop.setSession(session);
             setConnecting(true);
             setStatus("正在连接…");
-            session.start(relay, endpoint, code);
-            credential.setText("");
+            session.start(mode, endpoint, code);
         } catch (RuntimeException | LinkageError error) {
             disconnect(error.getMessage() == null ? "无法启动远控连接" : error.getMessage());
         }
@@ -392,6 +444,7 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         scan.setEnabled(!connecting);
         connect.setEnabled(!connecting);
         cancel.setVisibility(connecting ? View.VISIBLE : View.GONE);
+        renderBoundDesktops();
     }
 
     @Override
@@ -412,6 +465,13 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
                 case NativeSession.CLOSED -> disconnect(message.isEmpty() ? "已断开连接" : message);
             }
         });
+    }
+
+    @Override
+    public boolean onBound(String fingerprint, String savedDesktop) {
+        boolean stored = bindings.edit().putString(fingerprint, savedDesktop).commit();
+        if (stored) runOnUiThread(this::renderBoundDesktops);
+        return stored;
     }
 
     @Override

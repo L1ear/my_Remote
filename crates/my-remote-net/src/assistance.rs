@@ -20,7 +20,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct AssistanceSocket(WebSocketStream<MaybeTlsStream<TcpStream>>);
 
-fn websocket_url(server: &str) -> Result<Url> {
+pub(crate) fn websocket_url(server: &str) -> Result<Url> {
     let mut url = Url::parse(server.trim()).context("请输入协助服务器地址")?;
     let loopback = match url.host() {
         Some(Host::Domain("localhost")) => true,
@@ -50,7 +50,12 @@ fn websocket_url(server: &str) -> Result<Url> {
 
 impl AssistanceSocket {
     pub async fn connect(server: &str) -> Result<Self> {
-        let url = websocket_url(server)?;
+        Self::connect_path(server, ASSISTANCE_PATH).await
+    }
+
+    pub(crate) async fn connect_path(server: &str, path: &str) -> Result<Self> {
+        let mut url = websocket_url(server)?;
+        url.set_path(path);
         let _ = rustls::crypto::ring::default_provider().install_default();
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_SIZE))
@@ -66,21 +71,28 @@ impl AssistanceSocket {
     }
 
     pub async fn send(&mut self, signal: ClientSignal) -> Result<()> {
+        self.send_json(&signal).await
+    }
+
+    pub(crate) async fn send_json(&mut self, signal: &impl serde::Serialize) -> Result<()> {
         let text = serde_json::to_string(&signal)?;
         timeout(IO_TIMEOUT, self.0.send(Message::Text(text.into()))).await??;
         Ok(())
     }
 
     pub async fn receive(&mut self) -> Result<ServerSignal> {
+        match self.receive_json().await? {
+            ServerSignal::Error { message } => bail!("{message}"),
+            signal => Ok(signal),
+        }
+    }
+
+    pub(crate) async fn receive_json<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
         while let Some(message) = self.0.next().await {
             match message? {
-                Message::Text(text) => {
-                    return match serde_json::from_str(text.as_str())? {
-                        ServerSignal::Error { message } => bail!("{message}"),
-                        signal => Ok(signal),
-                    };
-                }
-                Message::Ping(_) | Message::Pong(_) => {}
+                Message::Text(text) => return Ok(serde_json::from_str(text.as_str())?),
+                Message::Ping(_) => self.0.flush().await?,
+                Message::Pong(_) => {}
                 Message::Close(_) => break,
                 _ => bail!("协助服务器发送了无效的信令"),
             }

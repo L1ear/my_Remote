@@ -1,9 +1,11 @@
+mod mobile;
+
 use anyhow::Result;
 use axum::{
     extract::{
         connect_info::ConnectInfo,
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        OriginalUri, State,
     },
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -43,6 +45,12 @@ struct Args {
     /// Accept X-Real-IP from a loopback reverse proxy that overwrites the header.
     #[arg(long)]
     trust_local_proxy: bool,
+    /// Optional public IPv4 UDP listener for mobile P2P discovery.
+    #[arg(long)]
+    mobile_udp_listen: Option<SocketAddr>,
+    /// Public UDP port when the listener sits behind port forwarding.
+    #[arg(long, requires = "mobile_udp_listen")]
+    mobile_udp_port: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -50,6 +58,7 @@ struct RelayState {
     pending: Arc<Mutex<HashMap<String, Option<oneshot::Sender<JoinRequest>>>>>,
     connections: Arc<Semaphore>,
     rate: Arc<Mutex<RateWindow>>,
+    mobile: mobile::MobileRelay,
     trust_local_proxy: bool,
 }
 
@@ -106,6 +115,7 @@ impl RelayState {
                 per_ip: HashMap::new(),
                 total: 0,
             })),
+            mobile: Default::default(),
             trust_local_proxy,
         }
     }
@@ -142,22 +152,31 @@ async fn main() -> Result<()> {
         "Lucidesk assistance relay listening on {}",
         listener.local_addr()?
     );
+    let mut state = RelayState::new(args.trust_local_proxy);
+    state.mobile = mobile::MobileRelay::new(args.mobile_udp_listen, args.mobile_udp_port).await?;
     axum::serve(
         listener,
-        router(args.trust_local_proxy).into_make_service_with_connect_info::<SocketAddr>(),
+        relay_router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
     Ok(())
 }
 
+#[cfg(test)]
 fn router(trust_local_proxy: bool) -> Router {
+    relay_router(RelayState::new(trust_local_proxy))
+}
+
+fn relay_router(state: RelayState) -> Router {
     Router::new()
         .route(ASSISTANCE_PATH, get(upgrade))
-        .with_state(RelayState::new(trust_local_proxy))
+        .route(my_remote_proto::mobile::RELAY_PATH, get(upgrade))
+        .with_state(state)
 }
 
 async fn upgrade(
     State(state): State<RelayState>,
+    OriginalUri(uri): OriginalUri,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -180,9 +199,16 @@ async fn upgrade(
     let Ok(permit) = state.connections.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let mobile = uri.path() == my_remote_proto::mobile::RELAY_PATH;
     ws.max_message_size(MAX_MESSAGE_SIZE)
         .max_frame_size(MAX_MESSAGE_SIZE)
-        .on_upgrade(move |socket| handle(socket, state, permit))
+        .on_upgrade(move |socket| async move {
+            if mobile {
+                state.mobile.handle(socket, permit).await;
+            } else {
+                handle(socket, state, permit).await;
+            }
+        })
         .into_response()
 }
 
@@ -301,6 +327,10 @@ async fn wait_for_decision(
 }
 
 async fn read_signal(socket: &mut WebSocket) -> Option<ClientSignal> {
+    read_json(socket).await
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(socket: &mut WebSocket) -> Option<T> {
     while let Some(Ok(message)) = socket.next().await {
         match message {
             Message::Text(text) => return serde_json::from_str(text.as_str()).ok(),
@@ -319,7 +349,11 @@ async fn send_message(socket: &mut WebSocket, message: Message) -> bool {
 }
 
 async fn send_signal(socket: &mut WebSocket, signal: ServerSignal) -> bool {
-    let Ok(text) = serde_json::to_string(&signal) else {
+    send_json(socket, &signal).await
+}
+
+async fn send_json(socket: &mut WebSocket, signal: &impl serde::Serialize) -> bool {
+    let Ok(text) = serde_json::to_string(signal) else {
         return false;
     };
     send_message(socket, Message::Text(text.into())).await

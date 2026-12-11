@@ -146,6 +146,32 @@ pub async fn run_host_server(
     serve_with_server(server, auth, shutdown, on_event).await
 }
 
+pub(crate) async fn serve_mobile(
+    connection: &my_remote_net::quic_transport::QuicConnection,
+    credential: String,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let hello = tokio::select! {
+        biased;
+        _ = shutdown.changed() => return Ok(()),
+        result = handshake::read_client_hello(connection) => result?,
+    };
+    let auth = HostAuthPolicy::Assistance(credential);
+    let announced = AtomicBool::new(false);
+    session::session_with_hello(
+        connection,
+        hello,
+        &auth,
+        Arc::new(Semaphore::new(1)),
+        shutdown,
+        None,
+        &announced,
+    ).await
+}
+
 pub(crate) async fn serve_assistance(
     server: &QuicHostServer,
     token: String,

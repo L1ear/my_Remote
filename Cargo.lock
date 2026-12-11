@@ -3963,6 +3963,7 @@ dependencies = [
  "my-remote-media",
  "my-remote-net",
  "my-remote-proto",
+ "serde_json",
  "tokio",
 ]
 
@@ -4018,6 +4019,7 @@ dependencies = [
  "my-remote-net",
  "my-remote-proto",
  "rand 0.8.8",
+ "serde",
  "serde_json",
  "tokio",
 ]
