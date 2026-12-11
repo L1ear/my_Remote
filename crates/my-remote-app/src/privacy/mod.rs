@@ -31,6 +31,7 @@ pub(crate) fn is_app_exiting() -> bool {
     APP_EXITING.load(Ordering::Acquire)
 }
 
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CurtainCoverage {
     Covering,
