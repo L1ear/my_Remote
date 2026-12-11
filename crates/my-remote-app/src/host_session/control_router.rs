@@ -55,7 +55,6 @@ pub(super) fn enrich_vdd_snapshot(
 
 pub(super) struct ControlContext {
     pub trusted_session: bool,
-    pub client_supports_v14: bool,
     pub cancel: CancellationToken,
     pub workers: TaskTracker,
     pub ctrl_out_tx: mpsc::Sender<ControlMsg>,
@@ -211,7 +210,7 @@ pub(super) async fn run_control_reader(
                 lock_unpoisoned(&ctx.privacy_ctrl).arm_immediate_lock_on_exit();
                 return Ok(());
             }
-            ControlMsg::QueryVirtualDisplayState if ctx.client_supports_v14 => {
+            ControlMsg::QueryVirtualDisplayState if ctx.trusted_session => {
                 let cur_warn = ctx.current_capture_warning();
                 let snap = enrich_vdd_snapshot(
                     ctx.display_coord
@@ -223,7 +222,7 @@ pub(super) async fn run_control_reader(
                     .send(ControlMsg::VirtualDisplayState(snap))
                     .await;
             }
-            ControlMsg::VirtualDisplayCommand(action) if ctx.client_supports_v14 => {
+            ControlMsg::VirtualDisplayCommand(action) if ctx.trusted_session => {
                 handle_virtual_display_command(&ctx, action).await?;
             }
             ControlMsg::SetMonitorResolution {
@@ -264,7 +263,7 @@ async fn handle_set_display_config(
         let priv_ref = ctx.privacy_ctrl.clone();
         let hdr_ref = ctx.primary_is_hdr.clone();
         let cancel_ref = ctx.cancel.clone();
-        let allow_auto_vdd = ctx.client_supports_v14;
+        let allow_auto_vdd = ctx.trusted_session;
         ctx.workers
             .spawn_blocking(move || {
                 if cancel_ref.is_cancelled() || coord_ref.is_closed() {
@@ -426,7 +425,7 @@ async fn handle_set_display_config(
     };
 
     #[cfg(windows)]
-    if !pushed_auto_vdd && ctx.client_supports_v14 {
+    if !pushed_auto_vdd && ctx.trusted_session {
         if let Some((tw, th)) = req_w.zip(req_h) {
             if (snap.current_width, snap.current_height) != (tw, th)
                 && snap
@@ -461,7 +460,7 @@ async fn handle_restore_original_display(ctx: &ControlContext) -> Result<()> {
         let cat_ref = ctx.display_catalog.clone();
         let priv_ref = ctx.privacy_ctrl.clone();
         let hdr_ref = ctx.primary_is_hdr.clone();
-        let allow_vdd_restore = ctx.client_supports_v14;
+        let allow_vdd_restore = ctx.trusted_session;
         ctx.workers
             .spawn_blocking(move || {
                 let exited_vdd = if allow_vdd_restore && coord_ref.is_exclusive() {
@@ -990,7 +989,7 @@ async fn handle_set_monitor_resolution(
             .send(ControlMsg::MonitorList(mon_list))
             .await;
     }
-    if ctx.client_supports_v14 {
+    if ctx.trusted_session {
         let _ = ctx
             .ctrl_out_tx
             .send(ControlMsg::VirtualDisplayState(vdd_snap))

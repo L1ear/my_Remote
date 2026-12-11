@@ -106,7 +106,7 @@ pub async fn connect(
     let conn = client.connect(addr).await?;
     let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
     let hello = ClientHello {
-        protocol_version: LEGACY_DESKTOP_PROTOCOL_VERSION,
+        protocol_version: DESKTOP_PROTOCOL_VERSION,
         client_name: format!("{:?} Viewer", PlatformOs::current()),
         client_os: PlatformOs::current(),
         auth_token: token.into(),
@@ -171,7 +171,7 @@ pub async fn connect(
     let clip_stream_sync = clipboard_sync.clone();
     let clip_stream_task = tokio::spawn(async move {
         if let Ok((mut clip_tx, clip_rx)) = clip_stream_conn.open_bi().await {
-            if crate::clipboard::activate_bulk_stream(&mut clip_tx)
+            if write_framed_msg(&mut clip_tx, &BiStreamHeader::ClipboardBulk)
                 .await
                 .is_ok()
             {

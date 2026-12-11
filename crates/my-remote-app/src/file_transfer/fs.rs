@@ -32,8 +32,23 @@ impl FileAccess {
         }
     }
 
+    pub(super) fn needs_thread_impersonation(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.user.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     #[cfg(windows)]
-    pub(super) async fn watch_logon(&self, stop: tokio_util::sync::CancellationToken) {
+    pub(super) async fn watch_logon(
+        &self,
+        stop: tokio_util::sync::CancellationToken,
+        on_invalidated: impl FnOnce() + Send,
+    ) {
         let Some(user) = self.user.as_ref().filter(|user| user.tracks_logon()) else {
             return;
         };
@@ -49,27 +64,45 @@ impl FileAccess {
                 tokio::task::spawn_blocking(move || user.verify_logon()).await,
                 Ok(Ok(()))
             ) {
+                on_invalidated();
                 stop.cancel();
                 break;
             }
         }
     }
 
-    pub(super) async fn run<T, F, Fut>(self, work: F) -> Result<T>
+    pub(super) async fn run_blocking<T, F>(self, work: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(Self) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<T>>,
+        F: FnOnce(Self) -> Result<T> + Send + 'static,
     {
-        let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            // All filesystem calls, including the staging file's Drop, stay
-            // on this thread. Tokio fs workers would lose the thread token.
             #[cfg(windows)]
             let _identity = self.user.as_ref().map(|user| user.enter()).transpose()?;
-            runtime.block_on(work(self))
+            work(self)
         })
         .await?
+    }
+
+    pub(super) async fn run_session_op<T, F, Fut>(self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Self, bool) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T>>,
+    {
+        if self.needs_thread_impersonation() {
+            let runtime = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                // All filesystem calls, including the staging file's Drop, stay
+                // on this thread. Tokio fs workers would lose the thread token.
+                #[cfg(windows)]
+                let _identity = self.user.as_ref().map(|user| user.enter()).transpose()?;
+                runtime.block_on(work(self, true))
+            })
+            .await?
+        } else {
+            work(self, false).await
+        }
     }
 
     fn home(&self) -> Result<PathBuf> {

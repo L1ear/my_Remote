@@ -25,10 +25,9 @@ use my_remote_media::display_orchestrator::EnableExclusiveOutcome;
 use my_remote_media::display_orchestrator::HostDisplayCoordinator;
 use my_remote_net::quic_transport::QuicConnection;
 use my_remote_proto::{
-    write_framed_msg, ControlMsg, HostWelcome, LinkMode, NatType, PlatformOs, RemoteMonitor,
-    SessionHudSnapshot, StreamQuality, FILE_TRANSFER_DESKTOP_PROTOCOL_VERSION,
-    MAX_ADDITIONAL_DISPLAYS, MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION,
-    STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION, VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION,
+    write_framed_msg, ControlMsg, HostCapabilities, HostWelcome, LinkMode, NatType, PlatformOs,
+    RemoteMonitor, SessionHudSnapshot, StreamQuality, DESKTOP_PROTOCOL_VERSION,
+    MAX_ADDITIONAL_DISPLAYS,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -133,15 +132,30 @@ pub(super) async fn session_with_hello(
         .map(|(_, c, _)| c.display_size())
         .unwrap_or_default();
 
+    let trusted_session = !matches!(auth, HostAuthPolicy::Assistance(_));
+    let host_cfg = crate::config::AppConfig::load_effective_for_host();
+    let allow_file_transfer =
+        matches!(auth, HostAuthPolicy::MeshTrusted { .. }) && host_cfg.allow_file_transfer;
+    let capabilities = HostCapabilities {
+        multi_monitor: trusted_session,
+        stream_quality: true,
+        file_transfer: allow_file_transfer,
+        virtual_display: trusted_session,
+        secondary_resolution: trusted_session,
+        clipboard_bulk: trusted_session,
+    };
+
     let active_mode = hello.preferred_color_mode;
     let welcome = HostWelcome {
         accepted: setup.is_ok(),
         reason: setup.as_ref().err().map(|e| format!("{e:#}")),
+        protocol_version: DESKTOP_PROTOCOL_VERSION,
         host_name: local_hostname(),
         host_os: PlatformOs::current(),
         display_width: width,
         display_height: height,
         active_color_mode: active_mode,
+        capabilities,
     };
     write_framed_msg(&mut ctrl_tx, &welcome).await?;
     if !welcome.accepted {
@@ -161,7 +175,6 @@ pub(super) async fn session_with_hello(
     let cancel = CancellationToken::new();
     let _cancel_drop_guard = cancel.clone().drop_guard();
     let video_workers = TaskTracker::new();
-    let trusted_session = !matches!(auth, HostAuthPolicy::Assistance(_));
 
     tracing::info!(
         "已接受远控连接 {} ({})，共享主屏 {}×{}，画质模式={:?}",
@@ -195,7 +208,6 @@ pub(super) async fn session_with_hello(
     let capture_warning = Arc::new(capture_warning_tx);
     let default_desktop_frame_ready = Arc::new(AtomicBool::new(!capture.is_on_secure_desktop()));
 
-    let host_cfg = crate::config::AppConfig::load_effective_for_host();
     let local_privacy_abort = Arc::new(AtomicBool::new(false));
     let abort_for_init = local_privacy_abort.clone();
     let init_priv_curtain = trusted_session && host_cfg.privacy_mode_default;
@@ -218,30 +230,13 @@ pub(super) async fn session_with_hello(
         ))
     });
 
-    let file_server = if matches!(auth, HostAuthPolicy::MeshTrusted { .. })
-        && hello.protocol_version >= FILE_TRANSFER_DESKTOP_PROTOCOL_VERSION
-        && host_cfg.allow_file_transfer
-    {
-        match crate::file_transfer::Server::new(cancel.clone()).await {
-            Ok(server) => {
-                let _ = ctrl_out_tx.try_send(ControlMsg::FileTransferAvailable);
-                Some(server)
-            }
-            Err(error) => {
-                tracing::warn!("当前被控会话的文件传输不可用: {error:#}");
-                None
-            }
-        }
+    let file_server = if allow_file_transfer {
+        Some(crate::file_transfer::Server::new(cancel.clone()).await)
     } else {
         None
     };
 
-    let client_supports_v11 =
-        trusted_session && hello.protocol_version >= MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION;
-    let client_supports_v14 =
-        trusted_session && hello.protocol_version >= VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION;
-
-    let initial_monitors = if client_supports_v11 {
+    let initial_monitors = if trusted_session {
         tokio::task::spawn_blocking(monitors::available)
             .await
             .unwrap_or_default()
@@ -250,14 +245,9 @@ pub(super) async fn session_with_hello(
     };
     let display_catalog: monitors::DisplayCatalog = Arc::new(RwLock::new(initial_monitors));
     let inputs = monitors::DisplayInputs::default();
-    let quality_by_display: Arc<[_]> =
-        if hello.protocol_version >= STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION {
-            (0..=MAX_ADDITIONAL_DISPLAYS)
-                .map(|_| watch::channel(StreamQuality::default()).0)
-                .collect()
-        } else {
-            Arc::from([])
-        };
+    let quality_by_display: Arc<[_]> = (0..=MAX_ADDITIONAL_DISPLAYS)
+        .map(|_| watch::channel(StreamQuality::default()).0)
+        .collect();
     let baked_cursors: BakedCursorMap = Arc::new(Mutex::new(HashMap::new()));
 
     let video_settings = VideoSettings {
@@ -281,67 +271,38 @@ pub(super) async fn session_with_hello(
         }
     }
 
-    let clip_stream_task = clipboard_sync.clone().map(|sync| {
-        let clip_stream_conn = conn.clone();
+    let substream_task = if trusted_session || file_server.is_some() {
+        let sub_conn = conn.clone();
         let cat_serve = display_catalog.clone();
         let inputs_serve = inputs.clone();
-        let cancel_clip = cancel.clone();
-        tokio::spawn(async move {
-            let accepted = tokio::select! {
-                _ = cancel_clip.cancelled() => return,
-                res = clip_stream_conn.accept_bi() => res,
-            };
-            match accepted {
-                Ok((clip_tx, clip_rx)) => {
-                    tracing::info!("剪贴板 Stream 3 双向通道已建立 (host)");
-                    let _ = clip_tx.set_priority(-10);
-                    let clipboard = async move {
-                        tokio::select! {
-                            _ = cancel_clip.cancelled() => {}
-                            res = sync.drive_bulk_io(clip_tx, clip_rx) => {
-                                if let Err(e) = res {
-                                    tracing::warn!("剪贴板流式通道异常结束 (host): {e:#}");
-                                }
-                            }
-                        }
-                    };
-                    if !client_supports_v11 && file_server.is_none() {
-                        clipboard.await;
-                    } else {
-                        let _ = tokio::join!(
-                            clipboard,
-                            monitors::serve(
-                                &clip_stream_conn,
-                                cat_serve,
-                                inputs_serve,
-                                secondary_video,
-                                file_server,
-                            ),
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!("等待剪贴板流式通道结束 (host): {e:#}");
-                }
-            }
-        })
-    });
+        let clip_serve = clipboard_sync.clone();
+        Some(tokio::spawn(async move {
+            let _ = monitors::serve_substreams(
+                &sub_conn,
+                trusted_session,
+                cat_serve,
+                inputs_serve,
+                secondary_video,
+                clip_serve,
+                file_server,
+            )
+            .await;
+        }))
+    } else {
+        None
+    };
 
     if trusted_session {
         let initial_snap = display_coord.display_snapshot((width, height));
         let _ = ctrl_out_tx.try_send(ControlMsg::DisplayState(initial_snap));
-        if client_supports_v11 {
-            let initial_priv = lock_unpoisoned(&privacy_ctrl).snapshot();
-            let _ = ctrl_out_tx.try_send(ControlMsg::PrivacyState(initial_priv));
-        }
-        if client_supports_v14 {
-            let initial_warn = capture_warning.borrow().clone();
-            let initial_vdd = enrich_vdd_snapshot(
-                display_coord.vdd_snapshot(primary_is_hdr.load(Ordering::Relaxed)),
-                initial_warn,
-            );
-            let _ = ctrl_out_tx.try_send(ControlMsg::VirtualDisplayState(initial_vdd));
-        }
+        let initial_priv = lock_unpoisoned(&privacy_ctrl).snapshot();
+        let _ = ctrl_out_tx.try_send(ControlMsg::PrivacyState(initial_priv));
+        let initial_warn = capture_warning.borrow().clone();
+        let initial_vdd = enrich_vdd_snapshot(
+            display_coord.vdd_snapshot(primary_is_hdr.load(Ordering::Relaxed)),
+            initial_warn,
+        );
+        let _ = ctrl_out_tx.try_send(ControlMsg::VirtualDisplayState(initial_vdd));
     }
 
     let ctrl_writer = async move {
@@ -363,7 +324,6 @@ pub(super) async fn session_with_hello(
         ctrl_rx,
         ControlContext {
             trusted_session,
-            client_supports_v14,
             cancel: cancel.clone(),
             workers: video_workers.clone(),
             ctrl_out_tx: ctrl_out_tx.clone(),
@@ -382,8 +342,7 @@ pub(super) async fn session_with_hello(
     );
 
     let (cursor_thread, cursor_watcher) = spawn_cursor_and_status_watcher(WatcherContext {
-        client_supports_v11,
-        client_supports_v14,
+        trusted_session,
         cancel: cancel.clone(),
         ctrl_out_tx: ctrl_out_tx.clone(),
         display_epoch: display_epoch.clone(),
@@ -472,12 +431,12 @@ pub(super) async fn session_with_hello(
             .await;
         }
     };
-    let wait_clip_stream = async {
-        if let Some(task) = clip_stream_task {
+    let wait_substreams = async {
+        if let Some(task) = substream_task {
             let _ = timeout(Duration::from_millis(350), task).await;
         }
     };
-    tokio::join!(wait_workers, wait_cursor, wait_clip_stream);
+    tokio::join!(wait_workers, wait_cursor, wait_substreams);
 
     // 3. 在隐私遮罩仍覆盖物理屏幕期间，由 HostDisplayCoordinator 执行确定性收尾
     let coord_cleanup = display_coord.clone();
@@ -486,15 +445,17 @@ pub(super) async fn session_with_hello(
     })
     .await;
 
-    // 4. 并行执行隐私锁屏撤罩与剪贴板后台线程释放（两者均移入 spawn_blocking，绝不阻塞 Tokio 异步线程）
+    // 4. 并行执行隐私锁屏撤罩与剪贴板后台线程优雅回收（绝不阻塞 Tokio 异步线程）
     lock_unpoisoned(&privacy_ctrl).refresh_curtain_now();
     let priv_cleanup = privacy_ctrl.clone();
     let privacy_join = tokio::task::spawn_blocking(move || {
         lock_unpoisoned(&priv_cleanup).finish_session();
     });
-    let clip_join = tokio::task::spawn_blocking(move || {
-        drop(clipboard_sync);
-    });
+    let clip_join = async {
+        if let Some(sync) = clipboard_sync {
+            sync.shutdown_and_join().await;
+        }
+    };
     let _ = tokio::join!(privacy_join, clip_join);
     drop(privacy_ctrl);
     res
@@ -555,8 +516,7 @@ async fn run_host_telemetry(
 }
 
 struct WatcherContext {
-    client_supports_v11: bool,
-    client_supports_v14: bool,
+    trusted_session: bool,
     cancel: CancellationToken,
     ctrl_out_tx: mpsc::Sender<ControlMsg>,
     display_epoch: Arc<AtomicU64>,
@@ -643,7 +603,7 @@ fn spawn_cursor_and_status_watcher(
                     }
 
                     tick_count = tick_count.wrapping_add(1);
-                    if ctx.client_supports_v11 && tick_count % 15 == 0 {
+                    if ctx.trusted_session && tick_count % 15 == 0 {
                         let priv_snap = lock_unpoisoned(&ctx.privacy_ctrl).snapshot();
                         if priv_snap.privacy_curtain_active != last_priv_active {
                             last_priv_active = priv_snap.privacy_curtain_active;
@@ -654,7 +614,7 @@ fn spawn_cursor_and_status_watcher(
                     }
 
                     #[cfg(windows)]
-                    if ctx.client_supports_v14 && tick_count % 10 == 0 {
+                    if ctx.trusted_session && tick_count % 10 == 0 {
                         if ctx.display_coord.has_deferred_exclusive() {
                             let ready_on_default =
                                 my_remote_media::win_desktop::query_input_desktop_state()
@@ -792,7 +752,7 @@ fn spawn_cursor_and_status_watcher(
                         }
                     }
 
-                    if ctx.client_supports_v14 && (tick_count % 15 == 0 || tick_count % 50 == 0) {
+                    if ctx.trusted_session && (tick_count % 15 == 0 || tick_count % 50 == 0) {
                         let vdd_reconciled = if tick_count % 50 == 0 {
                             ctx.display_coord.reconcile_live_state()
                         } else {

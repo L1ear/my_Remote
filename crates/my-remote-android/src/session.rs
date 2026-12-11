@@ -9,7 +9,7 @@ use my_remote_net::{
 use my_remote_proto::{
     assistance::valid_code, read_framed_msg, read_framed_msg_limited, write_framed_msg,
     ClientHello, ColorMode, ControlMsg, FrameCodec, HostWelcome, InputEvent, KeymapProfile,
-    PlatformOs, VideoFramePacket, LEGACY_DESKTOP_PROTOCOL_VERSION,
+    PlatformOs, VideoFramePacket, DESKTOP_PROTOCOL_VERSION,
 };
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -111,7 +111,7 @@ async fn run_viewer(
         write_framed_msg(
             &mut tx,
             &ClientHello {
-                protocol_version: LEGACY_DESKTOP_PROTOCOL_VERSION,
+                protocol_version: DESKTOP_PROTOCOL_VERSION,
                 client_name: CLIENT_NAME.into(),
                 client_os: PlatformOs::Other,
                 auth_token: token.into(),
@@ -298,18 +298,20 @@ mod tests {
             let (mut tx, mut rx) = conn.accept_bi().await?;
             let hello: ClientHello = read_framed_msg_limited(&mut rx, 4096).await?;
             assert_eq!(hello.auth_token, "test-token");
-            assert_eq!(hello.protocol_version, LEGACY_DESKTOP_PROTOCOL_VERSION);
+            assert_eq!(hello.protocol_version, DESKTOP_PROTOCOL_VERSION);
             assert_eq!(hello.preferred_color_mode, ColorMode::Yuv444);
             write_framed_msg(
                 &mut tx,
                 &HostWelcome {
                     accepted: true,
                     reason: None,
+                    protocol_version: DESKTOP_PROTOCOL_VERSION,
                     host_name: "Test desktop".into(),
                     host_os: PlatformOs::Windows,
                     display_width: 2,
                     display_height: 2,
                     active_color_mode: ColorMode::Yuv444,
+                    capabilities: my_remote_proto::HostCapabilities::default(),
                 },
             )
             .await?;

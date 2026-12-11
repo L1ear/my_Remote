@@ -307,7 +307,7 @@ mod tests {
             write_framed_msg(
                 &mut tx,
                 &ClientHello {
-                    protocol_version: LEGACY_DESKTOP_PROTOCOL_VERSION,
+                    protocol_version: DESKTOP_PROTOCOL_VERSION,
                     client_name: "Android".into(),
                     client_os: PlatformOs::Other,
                     auth_token: token.into(),

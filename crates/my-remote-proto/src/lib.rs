@@ -5,19 +5,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub mod file_transfer;
 
 pub const PROTOCOL_VERSION: u16 = 1;
-/// Legacy desktop protocol version accepted for single-monitor backward compatibility.
-pub const LEGACY_DESKTOP_PROTOCOL_VERSION: u16 = 10;
-/// v11 introduced multi-monitor streams and Windows privacy controls.
-pub const MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION: u16 = 11;
-pub const STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION: u16 = 12;
-/// v13 adds optional file transfer over the authenticated desktop connection.
-pub const FILE_TRANSFER_DESKTOP_PROTOCOL_VERSION: u16 = 13;
-/// v14 adds session virtual display control (exclusive virtual screen, extended virtual screens,
-/// remote driver install) and HDR status reporting.
-pub const VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION: u16 = 14;
-/// v15 adds preferred resolution for newly added virtual extended displays and per-secondary-monitor resolution switching.
-pub const SECONDARY_DISPLAY_CONFIG_PROTOCOL_VERSION: u16 = 15;
-pub const DESKTOP_PROTOCOL_VERSION: u16 = SECONDARY_DISPLAY_CONFIG_PROTOCOL_VERSION;
+/// 桌面远控统一协议版本（v16：显式双向子流头 `BiStreamHeader` + `HostCapabilities` 能力集，清理 v10–v15 历史兼容分支）
+pub const DESKTOP_PROTOCOL_VERSION: u16 = 16;
 /// Two bidirectional streams are reserved for session control and clipboard traffic.
 pub const MAX_ADDITIONAL_DISPLAYS: usize = 14;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
@@ -224,16 +213,50 @@ pub struct ClientHello {
     pub preferred_keymap: KeymapProfile,
 }
 
+/// v16 被控端在握手 `HostWelcome` 中显式宣告的会话能力集（替代分散的协议版本号比较）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HostCapabilities {
+    pub multi_monitor: bool,
+    pub stream_quality: bool,
+    pub file_transfer: bool,
+    pub virtual_display: bool,
+    pub secondary_resolution: bool,
+    pub clipboard_bulk: bool,
+}
+
+/// v16 双向子流显式类型头（在每条非控制双向流的首帧发送，彻底消除按顺序猜测的 Stream 3 与魔数选择器）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BiStreamHeader {
+    /// 低优先级剪贴板大文件/图片双向流
+    ClipboardBulk,
+    /// 独立副屏视频流（`display_id >= 2`）
+    SecondaryDisplay { display_id: u32 },
+    /// 按需打开的双向文件传输 RPC/数据流
+    FileTransfer,
+}
+
+/// 通知提示严重级别（供主控端 HUD / 状态提示做结构化着色，无需解析中文提示子串）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NoticeSeverity {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
 /// 握手响应
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostWelcome {
     pub accepted: bool,
     pub reason: Option<String>,
+    pub protocol_version: u16,
     pub host_name: String,
     pub host_os: PlatformOs,
     pub display_width: u32,
     pub display_height: u32,
     pub active_color_mode: ColorMode,
+    pub capabilities: HostCapabilities,
 }
 
 /// 远端主显示器支持的单个分辨率模式（去重后的宽高与最高刷新率）
@@ -461,20 +484,18 @@ pub enum ControlMsg {
     },
     /// 主控端请求立即锁定远端计算机屏幕并结束本次远控会话
     EndSessionAndLockNow,
-    /// v12 and newer. Display 1 is the primary stream.
+    /// 设置单个显示器的码率与帧率上限（Display 1 为主屏）
     SetStreamQuality {
         display_id: u32,
         quality: StreamQuality,
     },
-    /// Sent to v13 viewers when the host has enabled file transfer.
-    FileTransferAvailable,
-    /// v14+: 主控端主动查询远端虚拟显示器与 HDR 状态
+    /// 主控端主动查询远端虚拟显示器与 HDR 状态
     QueryVirtualDisplayState,
-    /// v14+: 被控端推送当前虚拟显示器与 HDR 状态
+    /// 被控端推送当前虚拟显示器与 HDR 状态
     VirtualDisplayState(RemoteVirtualDisplayState),
-    /// v14+: 主控端请求切换/新增/关闭远端虚拟显示器或安装驱动
+    /// 主控端请求切换/新增/关闭远端虚拟显示器或安装驱动
     VirtualDisplayCommand(VirtualDisplayAction),
-    /// v15+: 主控端请求实时切换指定副屏（`display_id >= 2`，含虚拟扩展副屏与物理副屏）的分辨率
+    /// 主控端请求实时切换指定副屏（`display_id >= 2`，含虚拟扩展副屏与物理副屏）的分辨率
     SetMonitorResolution {
         display_id: u32,
         width: u32,
@@ -699,10 +720,51 @@ mod display_tests {
     }
 
     #[test]
-    fn v14_virtual_display_control_msgs_roundtrip_and_preserve_legacy_discriminants() -> Result<()> {
-        // 确认旧协议消息（如 FileTransferAvailable）在追加 v14 变体后 bincode 序号严格不变 (20)
-        let ft_bytes = bincode::serialize(&ControlMsg::FileTransferAvailable)?;
-        assert_eq!(u32::from_le_bytes(ft_bytes[0..4].try_into()?), 20);
+    fn v16_protocol_messages_and_bi_stream_headers_roundtrip() -> Result<()> {
+        let caps = HostCapabilities {
+            multi_monitor: true,
+            stream_quality: true,
+            file_transfer: true,
+            virtual_display: true,
+            secondary_resolution: true,
+            clipboard_bulk: true,
+        };
+        let welcome = HostWelcome {
+            accepted: true,
+            reason: None,
+            protocol_version: DESKTOP_PROTOCOL_VERSION,
+            host_name: "TestHost".into(),
+            host_os: PlatformOs::Windows,
+            display_width: 2560,
+            display_height: 1440,
+            active_color_mode: ColorMode::BuildToLossless444,
+            capabilities: caps,
+        };
+        let w_bytes = bincode::serialize(&welcome)?;
+        let w_dec: HostWelcome = bincode::deserialize(&w_bytes)?;
+        assert_eq!(w_dec.protocol_version, DESKTOP_PROTOCOL_VERSION);
+        assert_eq!(w_dec.capabilities, caps);
+
+        for hdr in [
+            BiStreamHeader::ClipboardBulk,
+            BiStreamHeader::SecondaryDisplay { display_id: 2 },
+            BiStreamHeader::FileTransfer,
+        ] {
+            let encoded = bincode::serialize(&hdr)?;
+            let decoded: BiStreamHeader = bincode::deserialize(&encoded)?;
+            assert_eq!(decoded, hdr);
+        }
+
+        for sev in [
+            NoticeSeverity::Info,
+            NoticeSeverity::Success,
+            NoticeSeverity::Warning,
+            NoticeSeverity::Error,
+        ] {
+            let encoded = bincode::serialize(&sev)?;
+            let decoded: NoticeSeverity = bincode::deserialize(&encoded)?;
+            assert_eq!(decoded, sev);
+        }
 
         let state = RemoteVirtualDisplayState {
             supported: true,
@@ -750,7 +812,6 @@ mod display_tests {
             height: 1440,
         };
         let sec_bytes = bincode::serialize(&sec_res)?;
-        assert_eq!(u32::from_le_bytes(sec_bytes[0..4].try_into()?), 24);
         match bincode::deserialize::<ControlMsg>(&sec_bytes)? {
             ControlMsg::SetMonitorResolution {
                 display_id,

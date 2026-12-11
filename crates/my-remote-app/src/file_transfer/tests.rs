@@ -29,8 +29,8 @@ async fn loopback() -> Result<(Client, tokio::task::JoinHandle<Result<()>>)> {
                     let Ok((tx, mut rx)) = result else { break };
                     let handler = server.clone();
                     tasks.spawn(async move {
-                        let selector: u32 = read_framed_msg_limited(&mut rx, 16).await?;
-                        ensure!(selector == STREAM_SELECTOR);
+                        let header: BiStreamHeader = read_framed_msg_limited(&mut rx, 64).await?;
+                        ensure!(header == BiStreamHeader::FileTransfer);
                         handler.serve(tx, rx).await
                     });
                 }

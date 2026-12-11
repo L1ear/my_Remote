@@ -8,7 +8,6 @@ use my_remote_media::ScreenCapturer;
 use my_remote_net::quic_transport::{QuicConnection, QuicHostServer, RecvStream, SendStream};
 use my_remote_proto::{
     read_framed_msg_limited, ClientHello, KeymapProfile, PlatformOs, DESKTOP_PROTOCOL_VERSION,
-    LEGACY_DESKTOP_PROTOCOL_VERSION,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,8 +62,7 @@ pub(super) async fn accept_assistance_client(
 
 pub(super) fn verify_auth(policy: &HostAuthPolicy, hello: &ClientHello) -> Result<()> {
     ensure!(
-        (LEGACY_DESKTOP_PROTOCOL_VERSION..=DESKTOP_PROTOCOL_VERSION)
-            .contains(&hello.protocol_version),
+        hello.protocol_version == DESKTOP_PROTOCOL_VERSION,
         "桌面协议版本不匹配 (主控端=v{}, 被控端=v{}，请同步升级两端程序)",
         hello.protocol_version,
         DESKTOP_PROTOCOL_VERSION

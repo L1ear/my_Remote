@@ -7,13 +7,13 @@ use fs::{FileAccess, IncomingFile};
 use my_remote_net::quic_transport::{QuicConnection, RecvStream, SendStream};
 use my_remote_proto::file_transfer::{
     Directory, EntryKey, Reply, Request, Response, CHUNK_BYTES, REPLY_MAX_BYTES, REQUEST_MAX_BYTES,
-    STREAM_SELECTOR,
 };
-use my_remote_proto::{read_framed_msg_limited, write_framed_msg};
+use my_remote_proto::{read_framed_msg_limited, write_framed_msg, BiStreamHeader};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, Semaphore};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -22,34 +22,93 @@ const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const BULK_PRIORITY: i32 = -15;
 
 #[derive(Clone)]
-pub(super) struct Server {
+struct ResolvedHostAccess {
     access: FileAccess,
+    identity_stop: CancellationToken,
+}
+
+#[derive(Clone)]
+pub(super) struct Server {
+    access: Arc<Mutex<Option<ResolvedHostAccess>>>,
     slots: Arc<Semaphore>,
     stop: CancellationToken,
 }
 
 impl Server {
-    pub(super) async fn new(stop: CancellationToken) -> Result<Self> {
-        let access = tokio::task::spawn_blocking(FileAccess::for_host).await??;
-        #[cfg(windows)]
-        {
-            let (identity, lifetime) = (access.clone(), stop.clone());
-            tokio::spawn(async move { identity.watch_logon(lifetime).await });
-        }
-        Ok(Self {
-            access,
+    /// 构造文件传输服务端：优先在建连时解析桌面用户身份；若此时远端正处锁屏界面暂未登录，
+    /// 不再整场永久禁用，而是允许在用户解锁后的首次文件请求时惰性重试解析。
+    pub(super) async fn new(stop: CancellationToken) -> Self {
+        let server = Self {
+            access: Arc::new(Mutex::new(None)),
             slots: Arc::new(Semaphore::new(2)),
             stop,
-        })
+        };
+        if let Err(error) = server.resolve_or_refresh_access().await {
+            tracing::info!(
+                "会话初始化时桌面用户文件身份暂未就绪（将在后续请求按需重试）: {error:#}"
+            );
+        }
+        server
     }
 
     #[cfg(test)]
     pub(super) fn for_test(stop: CancellationToken) -> Self {
+        let identity_stop = stop.child_token();
         Self {
-            access: FileAccess::default(),
+            access: Arc::new(Mutex::new(Some(ResolvedHostAccess {
+                access: FileAccess::default(),
+                identity_stop,
+            }))),
             slots: Arc::new(Semaphore::new(2)),
             stop,
         }
+    }
+
+    async fn resolve_or_refresh_access(&self) -> Result<ResolvedHostAccess> {
+        {
+            let guard = self.access.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                if !existing.identity_stop.is_cancelled() {
+                    return Ok(existing.clone());
+                }
+            }
+        }
+
+        let fresh = tokio::task::spawn_blocking(FileAccess::for_host).await??;
+        let identity_stop = self.stop.child_token();
+        let entry = ResolvedHostAccess {
+            access: fresh.clone(),
+            identity_stop: identity_stop.clone(),
+        };
+
+        let installed = {
+            let mut guard = self.access.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                if !existing.identity_stop.is_cancelled() {
+                    return Ok(existing.clone());
+                }
+            }
+            *guard = Some(entry.clone());
+            true
+        };
+
+        #[cfg(windows)]
+        if installed {
+            let slot = self.access.clone();
+            let stop_watch = identity_stop.clone();
+            tokio::spawn(async move {
+                fresh
+                    .watch_logon(stop_watch, move || {
+                        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = None;
+                    })
+                    .await;
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = installed;
+
+        Ok(entry)
     }
 
     pub(super) async fn serve(&self, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
@@ -68,15 +127,23 @@ impl Server {
             send.finish()?;
             return Ok(());
         };
-        let stop = self.stop.clone();
-        self.access
-            .clone()
-            .run(move |access| async move {
+        let resolved = match self.resolve_or_refresh_access().await {
+            Ok(access) => access,
+            Err(error) => {
+                write_reply(&mut send, Err(error)).await?;
+                send.finish()?;
+                return Ok(());
+            }
+        };
+        let stop = resolved.identity_stop;
+        resolved
+            .access
+            .run_session_op(move |access, impersonated| async move {
                 let _permit = permit;
                 let result = tokio::select! {
                     biased;
-                    _ = stop.cancelled() => Err(anyhow!("远控会话已结束")),
-                    result = serve_request(&access, request, &mut send, &mut recv) => result,
+                    _ = stop.cancelled() => Err(anyhow!("远控会话已结束或桌面登录用户已切换")),
+                    result = serve_request(&access, request, &mut send, &mut recv, impersonated) => result,
                 };
                 if result.is_err() {
                     let _ = send.reset(0u32.into());
@@ -99,8 +166,43 @@ async fn serve_request(
     request: Request,
     send: &mut SendStream,
     recv: &mut RecvStream,
+    impersonated: bool,
 ) -> Result<()> {
-    let operation = match request {
+    let operation = if impersonated {
+        prepare_host_operation(access, request)
+    } else {
+        let access_clone = access.clone();
+        tokio::task::spawn_blocking(move || prepare_host_operation(&access_clone, request))
+            .await
+            .context("文件操作后台任务异常退出")?
+    };
+    match operation {
+        Err(error) => write_reply(send, Err(error)).await?,
+        Ok(HostOperation::Reply(reply)) => write_reply(send, Ok(reply)).await?,
+        Ok(HostOperation::Read(file, size)) => {
+            write_reply(send, Ok(Reply::Download { size })).await?;
+            send.set_priority(BULK_PRIORITY)?;
+            send_contents(file, size, send, &mut TransferProgress::default(), impersonated).await?;
+        }
+        Ok(HostOperation::Write(file, size)) => {
+            write_reply(send, Ok(Reply::Ready)).await?;
+            let result = receive_contents(
+                file,
+                size,
+                recv,
+                &mut TransferProgress::default(),
+                impersonated,
+            )
+            .await;
+            write_reply(send, result.map(|()| Reply::Saved)).await?;
+        }
+    }
+    send.finish()?;
+    Ok(())
+}
+
+fn prepare_host_operation(access: &FileAccess, request: Request) -> Result<HostOperation> {
+    match request {
         Request::List { path, after } => access
             .list(path.as_deref(), after.as_ref())
             .map(|listing| HostOperation::Reply(Reply::Directory(listing))),
@@ -115,23 +217,7 @@ async fn serve_request(
             name,
             size,
         } => IncomingFile::create(&directory, &name).map(|file| HostOperation::Write(file, size)),
-    };
-    match operation {
-        Err(error) => write_reply(send, Err(error)).await?,
-        Ok(HostOperation::Reply(reply)) => write_reply(send, Ok(reply)).await?,
-        Ok(HostOperation::Read(mut file, size)) => {
-            write_reply(send, Ok(Reply::Download { size })).await?;
-            send.set_priority(BULK_PRIORITY)?;
-            send_contents(&mut file, size, send, &mut TransferProgress::default()).await?;
-        }
-        Ok(HostOperation::Write(file, size)) => {
-            write_reply(send, Ok(Reply::Ready)).await?;
-            let result = receive_contents(file, size, recv, &mut TransferProgress::default()).await;
-            write_reply(send, result.map(|()| Reply::Saved)).await?;
-        }
     }
-    send.finish()?;
-    Ok(())
 }
 
 async fn write_reply(send: &mut SendStream, response: Result<Reply>) -> Result<()> {
@@ -159,7 +245,7 @@ impl Client {
     ) -> Result<Directory> {
         if !remote {
             return FileAccess::default()
-                .run(move |access| async move { access.list(path.as_deref(), after.as_ref()) })
+                .run_blocking(move |access| access.list(path.as_deref(), after.as_ref()))
                 .await;
         }
         match self.request(Request::List { path, after }).await? {
@@ -176,7 +262,7 @@ impl Client {
     ) -> Result<()> {
         if !remote {
             return FileAccess::default()
-                .run(move |_| async move { fs::create_directory(&directory, &name) })
+                .run_blocking(move |_| fs::create_directory(&directory, &name))
                 .await;
         }
         match self
@@ -205,21 +291,17 @@ impl Client {
         cancel: CancellationToken,
         mut progress: TransferProgress,
     ) -> Result<()> {
-        FileAccess::default()
-            .run(move |_| async move {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Err(anyhow!("传输已取消")),
-                    result = async {
-                        if upload {
-                            self.upload(local, remote, name, &mut progress).await
-                        } else {
-                            self.download(local, remote, name, &mut progress).await
-                        }
-                    } => result,
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow!("传输已取消")),
+            result = async {
+                if upload {
+                    self.upload(local, remote, name, &mut progress).await
+                } else {
+                    self.download(local, remote, name, &mut progress).await
                 }
-            })
-            .await
+            } => result,
+        }
     }
 
     async fn upload(
@@ -229,7 +311,9 @@ impl Client {
         name: String,
         progress: &mut TransferProgress,
     ) -> Result<()> {
-        let (mut file, size) = fs::open_file(&local, &name)?;
+        let local_name = name.clone();
+        let (file, size) =
+            tokio::task::spawn_blocking(move || fs::open_file(&local, &local_name)).await??;
         let mut stream = RequestStream::open(
             &self.0,
             Request::Upload {
@@ -244,7 +328,7 @@ impl Client {
             "远端未准备好接收"
         );
         stream.send.set_priority(BULK_PRIORITY)?;
-        send_contents(&mut file, size, &mut stream.send, progress).await?;
+        send_contents(file, size, &mut stream.send, progress, false).await?;
         stream.send.finish()?;
         ensure!(
             matches!(stream.reply().await?, Reply::Saved),
@@ -261,7 +345,10 @@ impl Client {
         name: String,
         progress: &mut TransferProgress,
     ) -> Result<()> {
-        let file = IncomingFile::create(&local, &name)?;
+        let local_name = name.clone();
+        let file =
+            tokio::task::spawn_blocking(move || IncomingFile::create(&local, &local_name))
+                .await??;
         let mut stream = RequestStream::open(
             &self.0,
             Request::Download {
@@ -274,7 +361,7 @@ impl Client {
         let Reply::Download { size } = stream.reply().await? else {
             bail!("远端返回了无效的文件结果");
         };
-        receive_contents(file, size, &mut stream.recv, progress).await?;
+        receive_contents(file, size, &mut stream.recv, progress, false).await?;
         stream.complete = true;
         Ok(())
     }
@@ -295,7 +382,7 @@ impl RequestStream {
                 recv,
                 complete: false,
             };
-            write_framed_msg(&mut stream.send, &STREAM_SELECTOR).await?;
+            write_framed_msg(&mut stream.send, &BiStreamHeader::FileTransfer).await?;
             write_framed_msg(&mut stream.send, &request).await?;
             Ok(stream)
         })
@@ -359,28 +446,49 @@ impl TransferProgress {
 }
 
 async fn send_contents(
-    file: &mut File,
+    mut file: File,
     size: u64,
     send: &mut SendStream,
     progress: &mut TransferProgress,
+    impersonated: bool,
 ) -> Result<()> {
     let mut buffer = vec![0; CHUNK_BYTES];
     let mut done = 0;
     progress.update(done, size);
-    while done < size {
+    if impersonated {
+        while done < size {
+            progress.wait().await?;
+            let chunk = (size - done).min(CHUNK_BYTES as u64) as usize;
+            file.read_exact(&mut buffer[..chunk])
+                .context("读取源文件失败，文件可能已变更")?;
+            send.write_all(&buffer[..chunk]).await?;
+            done += chunk as u64;
+            progress.update(done, size);
+        }
         progress.wait().await?;
-        let chunk = (size - done).min(CHUNK_BYTES as u64) as usize;
-        file.read_exact(&mut buffer[..chunk])
-            .context("读取源文件失败，文件可能已变更")?;
-        send.write_all(&buffer[..chunk]).await?;
-        done += chunk as u64;
-        progress.update(done, size);
+        ensure!(
+            file.read(&mut buffer[..1])? == 0,
+            "传输时源文件大小发生变化"
+        );
+    } else {
+        let mut async_file = tokio::fs::File::from_std(file);
+        while done < size {
+            progress.wait().await?;
+            let chunk = (size - done).min(CHUNK_BYTES as u64) as usize;
+            async_file
+                .read_exact(&mut buffer[..chunk])
+                .await
+                .context("读取源文件失败，文件可能已变更")?;
+            send.write_all(&buffer[..chunk]).await?;
+            done += chunk as u64;
+            progress.update(done, size);
+        }
+        progress.wait().await?;
+        ensure!(
+            async_file.read(&mut buffer[..1]).await? == 0,
+            "传输时源文件大小发生变化"
+        );
     }
-    progress.wait().await?;
-    ensure!(
-        file.read(&mut buffer[..1])? == 0,
-        "传输时源文件大小发生变化"
-    );
     Ok(())
 }
 
@@ -389,26 +497,58 @@ async fn receive_contents(
     size: u64,
     recv: &mut RecvStream,
     progress: &mut TransferProgress,
+    impersonated: bool,
 ) -> Result<()> {
     let mut buffer = vec![0; CHUNK_BYTES];
     let mut done = 0;
     progress.update(done, size);
-    while done < size {
+    if impersonated {
+        while done < size {
+            progress.wait().await?;
+            let chunk = (size - done).min(CHUNK_BYTES as u64) as usize;
+            recv.read_exact(&mut buffer[..chunk])
+                .await
+                .context("文件数据未完整接收")?;
+            file.file
+                .write_all(&buffer[..chunk])
+                .context("写入目标文件失败")?;
+            done += chunk as u64;
+            progress.update(done, size);
+        }
         progress.wait().await?;
-        let chunk = (size - done).min(CHUNK_BYTES as u64) as usize;
-        recv.read_exact(&mut buffer[..chunk])
-            .await
-            .context("文件数据未完整接收")?;
-        file.file
-            .write_all(&buffer[..chunk])
-            .context("写入目标文件失败")?;
-        done += chunk as u64;
-        progress.update(done, size);
+        ensure!(
+            recv.read(&mut buffer[..1]).await?.is_none(),
+            "文件数据超过声明的大小"
+        );
+        file.save()
+    } else {
+        {
+            let cloned = file
+                .file
+                .as_file()
+                .try_clone()
+                .context("复制目标临时文件句柄失败")?;
+            let mut async_file = tokio::fs::File::from_std(cloned);
+            while done < size {
+                progress.wait().await?;
+                let chunk = (size - done).min(CHUNK_BYTES as u64) as usize;
+                recv.read_exact(&mut buffer[..chunk])
+                    .await
+                    .context("文件数据未完整接收")?;
+                async_file
+                    .write_all(&buffer[..chunk])
+                    .await
+                    .context("写入目标文件失败")?;
+                done += chunk as u64;
+                progress.update(done, size);
+            }
+            async_file.flush().await.context("刷新目标临时文件失败")?;
+        }
+        progress.wait().await?;
+        ensure!(
+            recv.read(&mut buffer[..1]).await?.is_none(),
+            "文件数据超过声明的大小"
+        );
+        tokio::task::spawn_blocking(move || file.save()).await?
     }
-    progress.wait().await?;
-    ensure!(
-        recv.read(&mut buffer[..1]).await?.is_none(),
-        "文件数据超过声明的大小"
-    );
-    file.save()
 }

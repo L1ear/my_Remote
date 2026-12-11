@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// Selector on the bidirectional request stream, where display IDs start at 2.
-pub const STREAM_SELECTOR: u32 = 0;
 pub const REQUEST_MAX_BYTES: usize = 16 * 1024;
 pub const REPLY_MAX_BYTES: usize = 512 * 1024;
 pub const CHUNK_BYTES: usize = 128 * 1024;

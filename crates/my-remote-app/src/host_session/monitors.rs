@@ -2,15 +2,17 @@
 
 use super::video_pipeline::{video, VideoOutput, VideoSettings};
 use super::{lock_unpoisoned, read_unpoisoned, write_unpoisoned};
+use crate::clipboard::ClipboardSyncHandle;
 use crate::file_transfer;
 use anyhow::{ensure, Context, Result};
 use my_remote_media::ScreenCapturer;
 use my_remote_net::quic_transport::{QuicConnection, RecvStream, SendStream};
 use my_remote_proto::{
-    read_framed_msg_limited, write_framed_msg, DisplayInputArea, RemoteMonitor,
+    read_framed_msg_limited, write_framed_msg, BiStreamHeader, DisplayInputArea, RemoteMonitor,
     MAX_ADDITIONAL_DISPLAYS,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::{task::JoinSet, time::timeout};
@@ -195,14 +197,19 @@ impl Drop for OpenDisplay {
     }
 }
 
-pub(super) async fn serve(
+/// 统一 v16 双向子流路由器：读取首帧显式 `BiStreamHeader`，将剪贴板大文件流、副屏视频流与文件传输流彻底解耦，
+/// 消除按打开顺序赌注的 Stream 3 死锁与魔数选择器。
+pub(super) async fn serve_substreams(
     conn: &QuicConnection,
+    trusted_session: bool,
     catalog: DisplayCatalog,
     inputs: DisplayInputs,
     settings: VideoSettings,
+    clipboard_sync: Option<Arc<ClipboardSyncHandle>>,
     files: Option<file_transfer::Server>,
 ) -> Result<()> {
     let cancel = settings.cancel.clone();
+    let clipboard_bound = Arc::new(AtomicBool::new(false));
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
@@ -212,19 +219,41 @@ pub(super) async fn serve(
                 let catalog = catalog.clone();
                 let inputs = inputs.clone();
                 let settings = settings.clone();
+                let clipboard_sync = clipboard_sync.clone();
+                let clipboard_bound = clipboard_bound.clone();
                 let files = files.clone();
+                let cancel_sub = cancel.clone();
                 streams.spawn(async move {
                     let result = async {
-                        let id: u32 = timeout(
+                        let header: BiStreamHeader = timeout(
                             Duration::from_secs(5),
-                            read_framed_msg_limited(&mut recv, 16),
-                        ).await??;
-                        if id == my_remote_proto::file_transfer::STREAM_SELECTOR {
-                            files.context("当前会话未启用文件传输")?.serve(send, recv).await
-                        } else {
-                            stream(send, recv, id, &catalog, inputs, settings).await
+                            read_framed_msg_limited(&mut recv, 64),
+                        )
+                        .await??;
+                        match header {
+                            BiStreamHeader::ClipboardBulk => {
+                                let sync = clipboard_sync.context("当前会话未启用剪贴板大文件流")?;
+                                ensure!(
+                                    !clipboard_bound.swap(true, Ordering::AcqRel),
+                                    "剪贴板双向流已绑定，拒绝重复通道"
+                                );
+                                tracing::info!("剪贴板双向大文件通道已建立 (host)");
+                                let _ = send.set_priority(-10);
+                                tokio::select! {
+                                    _ = cancel_sub.cancelled() => Ok(()),
+                                    res = sync.drive_bulk_io(send, recv) => res,
+                                }
+                            }
+                            BiStreamHeader::SecondaryDisplay { display_id } => {
+                                ensure!(trusted_session, "临时协助会话不支持多屏扩展通道");
+                                stream(send, recv, display_id, &catalog, inputs, settings).await
+                            }
+                            BiStreamHeader::FileTransfer => {
+                                files.context("当前会话未启用文件传输")?.serve(send, recv).await
+                            }
                         }
-                    }.await;
+                    }
+                    .await;
                     if let Err(err) = result {
                         tracing::debug!("桌面会话子通道结束: {err:#}");
                     }
@@ -366,7 +395,7 @@ mod tests {
                 let _file_scope = stop.drop_guard();
                 tokio::select! {
                     res = primary => res,
-                    res = serve(&conn, catalog, host_inputs, settings, Some(files)) => res,
+                    res = serve_substreams(&conn, true, catalog, host_inputs, settings, None, Some(files)) => res,
                     _ = conn.closed() => Ok(()),
                 }
             });
@@ -384,7 +413,7 @@ mod tests {
 
             for _ in 0..2 {
                 let (mut display_tx, mut display_rx) = conn.open_bi().await?;
-                write_framed_msg(&mut display_tx, &2u32).await?;
+                write_framed_msg(&mut display_tx, &BiStreamHeader::SecondaryDisplay { display_id: 2 }).await?;
                 let reply: std::result::Result<(u32, u32), String> =
                     read_framed_msg(&mut display_rx).await?;
                 assert_eq!(reply, Ok((320, 180)));

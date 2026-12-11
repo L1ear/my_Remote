@@ -1573,7 +1573,7 @@ async fn run_viewer_session_task(
         (wake)(GuiWake::StateChanged);
     };
 
-    let mut conn = if assisted {
+    let conn = if assisted {
         set_stage("正在建立端到端加密协助会话…");
         if *cancel_rx.borrow() {
             return Ok(SessionEnd::ClosedByUser);
@@ -1672,28 +1672,15 @@ async fn run_viewer_session_task(
             .or_else(|| state.lock().unwrap().config.default_color_mode)
             .unwrap_or(ColorMode::BuildToLossless444)
     };
-    let mut hello = ClientHello {
-        // The assistance relay is bound to the approved connection.
-        protocol_version: if assisted {
-            MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION
-        } else {
-            DESKTOP_PROTOCOL_VERSION
-        },
+    let hello = ClientHello {
+        protocol_version: DESKTOP_PROTOCOL_VERSION,
         client_name: local_hostname(),
         client_os: PlatformOs::current(),
         auth_token,
         preferred_color_mode,
         preferred_keymap: KeymapProfile::Native,
     };
-    let (mut ctrl_tx, mut ctrl_rx, mut welcome) = exchange_desktop_hello(&conn, &hello).await?;
-    if !assisted {
-        if let Some(legacy_version) = legacy_host_version(&welcome) {
-            conn.close(0u32.into(), b"retry legacy desktop protocol");
-            hello.protocol_version = legacy_version;
-            conn = timeout(Duration::from_secs(10), client.connect(target_addr)).await??;
-            (ctrl_tx, ctrl_rx, welcome) = exchange_desktop_hello(&conn, &hello).await?;
-        }
-    }
+    let (mut ctrl_tx, mut ctrl_rx, welcome) = exchange_desktop_hello(&conn, &hello).await?;
     if !welcome.accepted {
         conn.close(0u32.into(), b"auth rejected");
         let reason = welcome.reason.unwrap_or_else(|| "被控端拒绝连接".to_string());
@@ -1708,6 +1695,7 @@ async fn run_viewer_session_task(
         return Err(anyhow!("{reason}"));
     }
 
+    let host_caps = welcome.capabilities;
     let desktop = (welcome.display_width, welcome.display_height);
     anyhow::ensure!(
         crate::desktop_size_supported(desktop),
@@ -1728,7 +1716,7 @@ async fn run_viewer_session_task(
 
     let stream_qualities = restore_stream_qualities(
         &mut ctrl_tx,
-        hello.protocol_version,
+        host_caps.stream_quality,
         remembered_peer.as_ref(),
     )
     .await?;
@@ -1810,14 +1798,12 @@ async fn run_viewer_session_task(
     let prev_clip = std::mem::replace(&mut *clipboard_slot.lock().unwrap(), clipboard_sync.clone());
     drop(prev_clip);
 
-    let clip_stream_task = if let Some(sync) = clipboard_sync.clone() {
-        // Reserve the clipboard stream before the GUI can open any secondary display streams,
-        // and immediately transmit a lightweight activation frame so QUIC delivers the STREAM
-        // frame to wake up the host's accept_bi() right away (otherwise host -> viewer files
-        // and images stay deadlocked until the viewer happens to copy bulk data first).
+    let clip_stream_task = if let Some(sync) = clipboard_sync.clone().filter(|_| host_caps.clipboard_bulk) {
+        // v16: 发送显式 `BiStreamHeader::ClipboardBulk` 立刻唤醒被控端统一子流路由器，
+        // 剪贴板流、副屏流与文件传输流完全独立互不阻塞。
         let (mut clip_tx, clip_rx) = conn.open_bi().await?;
-        crate::clipboard::activate_bulk_stream(&mut clip_tx).await?;
-        tracing::info!("剪贴板 Stream 3 双向通道已激活 (viewer)");
+        write_framed_msg(&mut clip_tx, &BiStreamHeader::ClipboardBulk).await?;
+        tracing::info!("剪贴板双向大文件通道已建立 (viewer)");
         Some(tokio::spawn(async move {
             let _ = clip_tx.set_priority(-10);
             if let Err(e) = sync.drive_bulk_io(clip_tx, clip_rx).await {
@@ -1875,14 +1861,14 @@ async fn run_viewer_session_task(
                     .as_ref()
                     .and_then(|p| p.auto_exclusive_virtual_display)
                     .unwrap_or(false),
-            supports_secondary_resolution: !assisted
-                && hello.protocol_version >= SECONDARY_DISPLAY_CONFIG_PROTOCOL_VERSION,
+            supports_secondary_resolution: !assisted && host_caps.secondary_resolution,
             monitors: Vec::new(),
             display_streams: HashMap::new(),
             stream_qualities,
             remote_cursor: ResolvedCursor::default(),
             clipboard_transfer: None,
-            file_transfer: None,
+            file_transfer: (!assisted && host_caps.file_transfer)
+                .then(|| crate::file_transfer::Client::new(conn.clone())),
         });
     }
     (wake)(GuiWake::StateChanged);
@@ -1901,7 +1887,6 @@ async fn run_viewer_session_task(
     let ctrl_rx_state = state.clone();
     let ctrl_rx_wake = wake.clone();
     let clip_for_recv = clipboard_sync.clone();
-    let file_connection = conn.clone();
     let ctrl_tx_for_recv = ctrl_cmd_tx.clone();
     let remembered_for_recv = remembered_peer;
     let ctrl_recv_task = tokio::spawn(async move {
@@ -1974,9 +1959,7 @@ async fn run_viewer_session_task(
                     }
                     (ctrl_rx_wake)(GuiWake::StateChanged);
                 }
-                Ok(ControlMsg::MonitorList(list))
-                    if hello.protocol_version >= MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION =>
-                {
+                Ok(ControlMsg::MonitorList(list)) if host_caps.multi_monitor => {
                     let mut displays = list;
                     displays.truncate(MAX_ADDITIONAL_DISPLAYS);
                     displays.retain(|m| {
@@ -2013,22 +1996,8 @@ async fn run_viewer_session_task(
                     let loss_pct = (snap.loss_rate as f64 * 100.0).clamp(0.0, 100.0);
                     *host_loss_for_recv.lock().unwrap() = Some((loss_pct, Instant::now()));
                 }
-                Ok(ControlMsg::FileTransferAvailable)
-                    if !assisted
-                        && hello.protocol_version >= FILE_TRANSFER_DESKTOP_PROTOCOL_VERSION =>
-                {
-                    if let SessionStatus::Connected(info) =
-                        &mut ctrl_rx_state.lock().unwrap().session_status
-                    {
-                        info.file_transfer = Some(crate::file_transfer::Client::new(
-                            file_connection.clone(),
-                        ));
-                    }
-                    (ctrl_rx_wake)(GuiWake::StateChanged);
-                }
                 Ok(ControlMsg::VirtualDisplayState(vds))
-                    if !assisted
-                        && hello.protocol_version >= VIRTUAL_DISPLAY_DESKTOP_PROTOCOL_VERSION =>
+                    if !assisted && host_caps.virtual_display =>
                 {
                     {
                         let mut st = ctrl_rx_state.lock().unwrap();
@@ -2291,23 +2260,6 @@ async fn run_viewer_session_task(
     result
 }
 
-fn legacy_host_version(welcome: &HostWelcome) -> Option<u16> {
-    if welcome.accepted {
-        return None;
-    }
-    let reason = welcome.reason.as_deref()?;
-    if !reason.starts_with("桌面协议版本不匹配 (") {
-        return None;
-    }
-    let (_, host_info) = reason.split_once("被控端=v")?;
-    let (version, _) = host_info.split_once('，')?;
-    let version = version.parse().ok()?;
-    match version {
-        LEGACY_DESKTOP_PROTOCOL_VERSION..DESKTOP_PROTOCOL_VERSION => Some(version),
-        _ => None,
-    }
-}
-
 async fn exchange_desktop_hello(
     conn: &QuicConnection,
     hello: &ClientHello,
@@ -2324,10 +2276,10 @@ async fn exchange_desktop_hello(
 
 async fn restore_stream_qualities(
     ctrl_tx: &mut (impl tokio::io::AsyncWrite + Unpin),
-    protocol_version: u16,
+    supports_stream_quality: bool,
     remembered_peer: Option<&SavedPeer>,
 ) -> Result<Option<HashMap<u32, StreamQuality>>> {
-    if protocol_version < STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION {
+    if !supports_stream_quality {
         return Ok(None);
     }
 
@@ -2443,7 +2395,7 @@ async fn receive_display(
         stream = conn.open_bi() => stream?,
     };
     let receive = async {
-        write_framed_msg(&mut request, &id).await?;
+        write_framed_msg(&mut request, &BiStreamHeader::SecondaryDisplay { display_id: id }).await?;
         let reply: Result<(u32, u32), String> = timeout(
             Duration::from_secs(8),
             read_framed_msg_limited(&mut stream, 4096),
@@ -3636,28 +3588,6 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
-    #[test]
-    fn legacy_version_retry_preserves_older_desktop_protocols() {
-        let mut welcome = HostWelcome {
-            accepted: false,
-            reason: None,
-            host_name: String::new(),
-            host_os: PlatformOs::current(),
-            display_width: 0,
-            display_height: 0,
-            active_color_mode: ColorMode::BuildToLossless444,
-        };
-        for version in [10, 11, 12, 13, 14, 15] {
-            welcome.reason = Some(format!(
-                "桌面协议版本不匹配 (主控端=v{DESKTOP_PROTOCOL_VERSION}, 被控端=v{version}，请同步升级两端程序)"
-            ));
-            let expected = (version < DESKTOP_PROTOCOL_VERSION).then_some(version);
-            assert_eq!(legacy_host_version(&welcome), expected);
-        }
-        welcome.reason = Some("私人网络凭证不匹配".into());
-        assert_eq!(legacy_host_version(&welcome), None);
-    }
-
     #[tokio::test]
     async fn saved_stream_qualities_are_sent_on_reconnect() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3692,7 +3622,7 @@ mod tests {
         let (mut tx, mut rx) = tokio::io::duplex(1024);
         let qualities = restore_stream_qualities(
             &mut tx,
-            STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION,
+            true,
             reloaded.find_saved_peer(peer_ip),
         )
         .await?;
@@ -3717,21 +3647,11 @@ mod tests {
         // The other device has an older config entry without any quality fields.
         let (mut tx, mut rx) = tokio::io::duplex(1024);
         assert_eq!(
-            restore_stream_qualities(
-                &mut tx,
-                STREAM_QUALITY_DESKTOP_PROTOCOL_VERSION,
-                reloaded.find_saved_peer(other_ip),
-            )
-            .await?,
+            restore_stream_qualities(&mut tx, true, reloaded.find_saved_peer(other_ip)).await?,
             Some(HashMap::new())
         );
         assert_eq!(
-            restore_stream_qualities(
-                &mut tx,
-                MULTI_MONITOR_DESKTOP_PROTOCOL_VERSION,
-                reloaded.find_saved_peer(peer_ip),
-            )
-            .await?,
+            restore_stream_qualities(&mut tx, false, reloaded.find_saved_peer(peer_ip)).await?,
             None
         );
         drop(tx);
@@ -3804,7 +3724,10 @@ mod tests {
                     .await?;
                 for visit in 0..2 {
                     let (mut tx, mut rx) = conn.accept_bi().await?;
-                    assert_eq!(read_framed_msg::<_, u32>(&mut rx).await?, 2);
+                    assert_eq!(
+                        read_framed_msg::<_, BiStreamHeader>(&mut rx).await?,
+                        BiStreamHeader::SecondaryDisplay { display_id: 2 }
+                    );
                     write_framed_msg(&mut tx, &Ok::<_, String>((320u32, 180u32))).await?;
                     assert!(rx.read(&mut [0u8; 1]).await?.is_none());
                     if visit == 0 {

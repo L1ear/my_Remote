@@ -682,11 +682,13 @@ async fn handle_host_session(
         } else {
             Some("协议版本或令牌不匹配".to_string())
         },
+        protocol_version: PROTOCOL_VERSION,
         host_name: format!("my-remote-host-{:?}", PlatformOs::current()),
         host_os: PlatformOs::current(),
         display_width: width,
         display_height: height,
         active_color_mode: ColorMode::Yuv444,
+        capabilities: my_remote_proto::HostCapabilities::default(),
     };
     write_framed_msg(&mut ctrl_tx, &welcome).await?;
     if !accepted {
