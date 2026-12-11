@@ -5,7 +5,7 @@ use crate::engine::{
     HostServiceStatus, MeshStatus, PeerCardModel, SessionStatus,
 };
 use crate::updater::UpdateStatus;
-use crate::win_service::WindowsServiceState;
+use crate::service::WindowsServiceState;
 use my_remote_media::cursor_capture::ResolvedCursor;
 use my_remote_proto::{ColorMode, LinkMode, PlatformOs, RemoteMonitor, StandardCursor};
 use std::path::Path;

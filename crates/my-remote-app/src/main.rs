@@ -21,19 +21,18 @@ mod assistance;
 mod autostart;
 mod clipboard;
 mod config;
-mod desktop;
 mod engine;
 mod file_transfer;
 mod gui;
+mod host_session;
 mod keyboard;
-mod macos_privacy;
+mod privacy;
+mod service;
 mod tray;
 mod updater;
 mod vdd_installer;
 mod viewer;
 mod win_kbd_hook;
-mod win_privacy;
-mod win_service;
 
 #[derive(Parser)]
 #[command(
@@ -328,12 +327,12 @@ fn main() -> Result<()> {
     init_logging(log_target);
 
     match cli.command {
-        Some(Commands::ServiceDaemon) => return win_service::run_service_daemon(),
+        Some(Commands::ServiceDaemon) => return service::run_service_daemon(),
         Some(Commands::ServiceHostWorker {
             bind,
             config,
             stop_event,
-        }) => return win_service::run_service_host_worker(bind, config, stop_event),
+        }) => return service::run_service_host_worker(bind, config, stop_event),
         Some(Commands::InstallService {
             from_config,
             owner_sid,
@@ -342,13 +341,13 @@ fn main() -> Result<()> {
                 Some(path) => config::AppConfig::load_from(path),
                 None => config::AppConfig::load(),
             };
-            return win_service::install_and_start_service_for_owner(
+            return service::install_and_start_service_for_owner(
                 &cfg,
                 owner_sid.as_deref(),
                 from_config.as_deref(),
             );
         }
-        Some(Commands::UninstallService) => return win_service::uninstall_service(),
+        Some(Commands::UninstallService) => return service::uninstall_service(),
         Some(Commands::UpdateKeygen) => {
             let (priv_b64, pub_b64) = updater::generate_signing_keypair()?;
             println!("=== my_Remote 自动更新 Ed25519 密钥对（请妥善保管私钥，切勿提交到 Git！）===");
@@ -450,12 +449,12 @@ fn main() -> Result<()> {
 
     match cli.command {
         None => {
-            let _ = desktop::physical_pixels();
+            let _ = host_session::physical_pixels();
             updater::schedule_post_update_cleanup();
             gui::run_gui(rt.handle().clone(), cli.minimized)
         }
         Some(Commands::Gui { minimized }) => {
-            let _ = desktop::physical_pixels();
+            let _ = host_session::physical_pixels();
             updater::schedule_post_update_cleanup();
             gui::run_gui(rt.handle().clone(), cli.minimized || minimized)
         }
@@ -502,8 +501,8 @@ fn main() -> Result<()> {
             | Commands::SignMacosBundle { .. },
         ) => unreachable!(),
         Some(Commands::DesktopHost { bind }) => {
-            desktop::physical_pixels()?;
-            rt.block_on(desktop::host(bind))
+            host_session::physical_pixels()?;
+            rt.block_on(host_session::host(bind))
         }
         Some(Commands::DesktopConnect {
             addr,
@@ -511,7 +510,7 @@ fn main() -> Result<()> {
             frames,
             view_only,
         }) => {
-            desktop::physical_pixels()?;
+            host_session::physical_pixels()?;
             rt.block_on(viewer::connect(addr, pair, frames, view_only))
         }
         Some(Commands::Doctor {

@@ -161,19 +161,26 @@ jobs:
       - name: Install system build deps (Linux)
         if: matrix.kind == 'linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            protobuf-compiler \
-            libprotobuf-dev \
-            pkg-config \
-            libx11-dev \
-            libxfixes-dev \
-            libxtst-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libasound2-dev \
-            libgtk-3-dev \
-            libwebkit2gtk-4.1-dev
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=5 update && \
+               sudo apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends \
+                 protobuf-compiler \
+                 libprotobuf-dev \
+                 pkg-config \
+                 libx11-dev \
+                 libxfixes-dev \
+                 libxtst-dev \
+                 libxkbcommon-dev \
+                 libwayland-dev \
+                 libasound2-dev \
+                 libgtk-3-dev \
+                 libwebkit2gtk-4.1-dev; then
+              exit 0
+            fi
+            echo "apt-get attempt ${attempt} failed; retrying in 10s..."
+            sleep 10
+          done
+          exit 1
 
       - name: Install protoc (Windows / macOS / Linux)
         uses: arduino/setup-protoc@v3

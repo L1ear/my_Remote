@@ -1,6 +1,10 @@
-use super::{video, ScreenCapturer, VideoOutput, VideoSettings};
+//! 被控端副屏目录管理、分辨率热切换与子流多路分发（副屏视频流 + 文件传输流）。
+
+use super::video_pipeline::{video, VideoOutput, VideoSettings};
+use super::{lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 use crate::file_transfer;
 use anyhow::{ensure, Context, Result};
+use my_remote_media::ScreenCapturer;
 use my_remote_net::quic_transport::{QuicConnection, RecvStream, SendStream};
 use my_remote_proto::{
     read_framed_msg_limited, write_framed_msg, DisplayInputArea, RemoteMonitor,
@@ -83,11 +87,10 @@ pub(super) fn available() -> Vec<(RemoteMonitor, DisplaySource)> {
 /// 动态重新枚举副屏列表并更新共享目录：保留仍在线副屏的原有 `id`，为新出现的虚拟屏分配最小空闲编号
 pub(super) fn refresh_catalog(catalog: &DisplayCatalog) -> Vec<RemoteMonitor> {
     let fresh = available();
-    let mut guard = catalog.write().unwrap();
+    let mut guard = write_unpoisoned(catalog);
     let mut used_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut updated: Vec<(RemoteMonitor, DisplaySource)> = Vec::with_capacity(fresh.len());
 
-    // 先保留已有副屏的稳定 id
     let mut pending: Vec<(RemoteMonitor, DisplaySource)> = Vec::new();
     for (mon, src) in fresh {
         if let Some((old_mon, _)) = guard.iter().find(|(_, old_src)| *old_src == src) {
@@ -105,7 +108,6 @@ pub(super) fn refresh_catalog(catalog: &DisplayCatalog) -> Vec<RemoteMonitor> {
         }
     }
 
-    // 为新增副屏分配最小可用 id (2..=MAX_ADDITIONAL_DISPLAYS+1)
     let max_id = MAX_ADDITIONAL_DISPLAYS as u32 + 1;
     for (mon, src) in pending {
         let Some(next_id) = (2..=max_id).find(|id| !used_ids.contains(id)) else {
@@ -135,9 +137,7 @@ pub(super) fn set_monitor_resolution(
     width: u32,
     height: u32,
 ) -> Result<Vec<RemoteMonitor>> {
-    let source = catalog
-        .read()
-        .unwrap()
+    let source = read_unpoisoned(catalog)
         .iter()
         .find(|(m, _)| m.id == display_id)
         .map(|(_, s)| *s)
@@ -166,8 +166,8 @@ pub(super) type InputArea = Arc<Mutex<Option<DisplayInputArea>>>;
 pub(super) type DisplayInputs = Arc<Mutex<HashMap<u32, InputArea>>>;
 
 pub(super) fn input_area(inputs: &DisplayInputs, id: u32) -> Option<DisplayInputArea> {
-    let area = inputs.lock().unwrap().get(&id)?.clone();
-    let current = *area.lock().unwrap();
+    let area = lock_unpoisoned(inputs).get(&id)?.clone();
+    let current = *lock_unpoisoned(&area);
     current
 }
 
@@ -181,7 +181,7 @@ impl OpenDisplay {
     fn register(inputs: DisplayInputs, id: u32) -> Result<Self> {
         let area = InputArea::default();
         {
-            let mut map = inputs.lock().unwrap();
+            let mut map = lock_unpoisoned(&inputs);
             ensure!(!map.contains_key(&id), "该副屏已打开");
             map.insert(id, area.clone());
         }
@@ -191,7 +191,7 @@ impl OpenDisplay {
 
 impl Drop for OpenDisplay {
     fn drop(&mut self) {
-        self.inputs.lock().unwrap().remove(&self.id);
+        lock_unpoisoned(&self.inputs).remove(&self.id);
     }
 }
 
@@ -202,9 +202,11 @@ pub(super) async fn serve(
     settings: VideoSettings,
     files: Option<file_transfer::Server>,
 ) -> Result<()> {
+    let cancel = settings.cancel.clone();
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
+            _ = cancel.cancelled() => break,
             incoming = conn.accept_bi() => {
                 let (send, mut recv) = incoming?;
                 let catalog = catalog.clone();
@@ -231,6 +233,8 @@ pub(super) async fn serve(
             Some(_) = streams.join_next(), if !streams.is_empty() => {}
         }
     }
+    streams.shutdown().await;
+    Ok(())
 }
 
 async fn stream(
@@ -241,11 +245,10 @@ async fn stream(
     inputs: DisplayInputs,
     settings: VideoSettings,
 ) -> Result<()> {
+    let cancel = settings.cancel.clone();
     let mut unexpected = [0u8; 1];
     let setup = async {
-        let source = catalog
-            .read()
-            .unwrap()
+        let source = read_unpoisoned(catalog)
             .iter()
             .find(|(monitor, _)| monitor.id == display_id)
             .map(|(_, source)| *source)
@@ -264,6 +267,7 @@ async fn stream(
     let setup = tokio::select! {
         setup = setup => setup,
         _ = recv.read(&mut unexpected) => return Ok(()),
+        _ = cancel.cancelled() => return Ok(()),
     };
 
     let welcome = setup
@@ -280,20 +284,21 @@ async fn stream(
             VideoOutput::Secondary { display_id, area: display.area.clone() },
         ) => result,
         _ = recv.read(&mut unexpected) => Ok(()),
+        _ = cancel.cancelled() => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
+    use crate::host_session::video_pipeline::{color_mode_to_u8, video_encoder_config};
     use my_remote_net::quic_transport::{QuicHostServer, QuicViewerClient};
     use my_remote_proto::{read_framed_msg, ColorMode, StreamQuality, VideoFramePacket};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
     #[test]
     fn stream_quality_sets_the_encoder_target_and_preserves_legacy_defaults() {
-        let defaults =
-            super::super::video_encoder_config(3840, 2160, Some(StreamQuality::default()));
+        let defaults = video_encoder_config(3840, 2160, Some(StreamQuality::default()));
         assert_eq!((defaults.bitrate_bps, defaults.max_fps), (8_000_000, 60));
         assert!(defaults.use_target_bitrate);
 
@@ -307,10 +312,10 @@ mod tests {
             ..quality
         }
         .is_supported());
-        let slower = super::super::video_encoder_config(3840, 2160, Some(quality));
+        let slower = video_encoder_config(3840, 2160, Some(quality));
         assert_eq!((slower.bitrate_bps, slower.max_fps), (4_000_000, 15));
 
-        let legacy = super::super::video_encoder_config(3840, 2160, None);
+        let legacy = video_encoder_config(3840, 2160, None);
         assert_eq!((legacy.bitrate_bps, legacy.max_fps), (36_000_000, 60));
         assert!(!legacy.use_target_bitrate);
     }
@@ -340,10 +345,9 @@ mod tests {
                     },
                     DisplaySource::Synthetic,
                 )]));
+                let stop = tokio_util::sync::CancellationToken::new();
                 let settings = VideoSettings {
-                    mode: Arc::new(AtomicU8::new(super::super::color_mode_to_u8(
-                        ColorMode::Yuv444,
-                    ))),
+                    mode: Arc::new(AtomicU8::new(color_mode_to_u8(ColorMode::Yuv444))),
                     last_input_us: Arc::new(AtomicU64::new(crate::now_us())),
                     left_button_down: Arc::new(AtomicBool::new(false)),
                     quality_by_display: Arc::from([
@@ -351,13 +355,13 @@ mod tests {
                         tokio::sync::watch::channel(StreamQuality {
                             bitrate_mbps: 4,
                             max_fps: 15,
-                        }).0,
+                        })
+                        .0,
                     ]),
                     baked_cursors: Arc::new(Mutex::new(HashMap::new())),
-                    stop: Arc::new(AtomicBool::new(false)),
+                    cancel: stop.clone(),
                     video_workers: tokio_util::task::TaskTracker::new(),
                 };
-                let stop = tokio_util::sync::CancellationToken::new();
                 let files = file_transfer::Server::for_test(stop.clone());
                 let _file_scope = stop.drop_guard();
                 tokio::select! {
@@ -398,7 +402,7 @@ mod tests {
                 );
                 display_tx.finish()?;
                 drop(display_rx);
-                while inputs.lock().unwrap().contains_key(&2) {
+                while lock_unpoisoned(&inputs).contains_key(&2) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
@@ -406,7 +410,6 @@ mod tests {
             write_framed_msg(&mut primary_tx, &3u32).await?;
             assert_eq!(read_framed_msg::<_, u32>(&mut primary_rx).await?, 3);
             conn.close(0u32.into(), b"test complete");
-            // The server may observe the close in either its control or stream loop.
             let _ = host.await?;
             Ok(())
         })

@@ -5,11 +5,11 @@ use crate::config::{
     derive_mesh_auth_token, guess_os_from_hostname, local_hostname, AppConfig, SavedPeer, ScaleMode,
     ServiceLiveStatus, WorkerLiveStatus, NEED_PASSWORD_MARKER,
 };
-use crate::desktop::{
+use crate::host_session::{
     run_host_server, HostAuthPolicy, HostStatusEvent, WRONG_PASSWORD_MARKER,
 };
 use crate::updater::{self, UpdateStatus};
-use crate::win_service::{self, WindowsServiceState};
+use crate::service::{self, WindowsServiceState};
 use anyhow::{anyhow, Result};
 use my_remote_media::cursor_capture::{RemoteCursorCache, ResolvedCursor};
 use my_remote_media::tile_codec::{
@@ -303,7 +303,7 @@ impl EngineUiSnapshot {
             config,
             is_elevated: is_process_elevated(),
             has_embedded_easytier: cfg!(feature = "embedded-easytier"),
-            win_service_state: win_service::query_service_state(),
+            win_service_state: service::query_service_state(),
             autostart_enabled: crate::autostart::is_enabled(),
             vdd_status: win_vdd::query_driver_status(),
             vdd_busy: false,
@@ -643,7 +643,7 @@ impl EngineRuntime {
     async fn stop_host(&mut self) {
         if let Some(h) = self.running_host.take() {
             let _ = h.shutdown_tx.send(true);
-            let _ = timeout(Duration::from_secs(2), h.task).await;
+            let _ = timeout(Duration::from_millis(3800), h.task).await;
         }
         self.state.lock().unwrap().host_status = HostServiceStatus::Off;
         self.notify(GuiWake::StateChanged);
@@ -670,7 +670,7 @@ impl EngineRuntime {
     async fn reconcile_background_services(&mut self) {
         // 统一走跨平台系统守护服务（Windows SCM / macOS LaunchDaemon / Linux systemd）管理虚拟网卡与 EasyTier；
         // GUI 不再以便携模式在用户进程内自行拉起 TUN 虚拟网卡。
-        let svc_state = win_service::query_service_state();
+        let svc_state = service::query_service_state();
         {
             let mut st = self.state.lock().unwrap();
             if st.win_service_state != svc_state {
@@ -680,7 +680,7 @@ impl EngineRuntime {
         if svc_state.is_active() {
             self.auto_sync_existing_creds_to_service();
             self.apply_system_service_live_status();
-            if win_service::service_manages_desktop_host() {
+            if service::service_manages_desktop_host() {
                 if self.running_host.is_some() {
                     self.stop_host().await;
                 }
@@ -764,14 +764,14 @@ impl EngineRuntime {
 
     /// 连接建立期间以 200ms 轻量刷新对端链路模式，确保 P2P 打洞成功瞬间触发 QUIC 快速竞速重探
     async fn refresh_peer_modes_fast(&mut self) {
-        if win_service::query_service_state().is_active() {
+        if service::query_service_state().is_active() {
             self.apply_system_service_live_status();
         }
     }
 
     fn apply_system_service_live_status(&mut self) {
         let live = ServiceLiveStatus::load_fresh(12);
-        let worker = if win_service::service_manages_desktop_host() {
+        let worker = if service::service_manages_desktop_host() {
             WorkerLiveStatus::load_fresh(12)
         } else {
             None
@@ -871,7 +871,7 @@ impl EngineRuntime {
                         temporary_for_session: false,
                     }
                 };
-                if win_service::service_manages_desktop_host() {
+                if service::service_manages_desktop_host() {
                     st.host_status = if svc.allow_incoming {
                         HostServiceStatus::SystemServiceManaged {
                             addr: host_addr,
@@ -896,7 +896,7 @@ impl EngineRuntime {
             } else {
                 st.mesh_status = MeshStatus::Starting("系统服务正在初始化组网...".to_string());
             }
-            if win_service::service_manages_desktop_host() {
+            if service::service_manages_desktop_host() {
                 st.host_status = HostServiceStatus::SystemServiceManaged {
                     addr: None,
                     under_control_client: None,
@@ -1061,13 +1061,13 @@ impl EngineRuntime {
 
         // 确保系统守护服务（或外部 EasyTier 网卡）已分配虚拟 IP；若服务正在初始化则最多等待 10 秒
         if self.current_mesh_ip().is_none() {
-            let svc_active = win_service::query_service_state().is_active();
+            let svc_active = service::query_service_state().is_active();
             if !svc_active && detect_external_easytier_ip().is_none() {
                 self.state.lock().unwrap().session_status = SessionStatus::Idle;
                 self.set_toast(
                     format!(
                         "{}未运行，请先点击左下角「安装并启动服务」或在「设置 → 系统服务」开启",
-                        win_service::platform_service_label()
+                        service::platform_service_label()
                     ),
                     true,
                 );
@@ -2791,7 +2791,7 @@ async fn engine_loop(
                         let _ = rt.config.save();
                         rt.config.sync_to_service_config_if_present();
                         rt.state.lock().unwrap().config = rt.config.clone();
-                        if win_service::query_service_state().is_active() {
+                        if service::query_service_state().is_active() {
                             rt.set_toast(
                                 if enabled {
                                     "已同步系统服务切为后台常驻组网模式"
@@ -2815,8 +2815,8 @@ async fn engine_loop(
                         let _ = rt.config.save();
                         rt.config.sync_to_service_config_if_present();
                         rt.state.lock().unwrap().config = rt.config.clone();
-                        if win_service::query_service_state().is_active() {
-                            if win_service::service_manages_desktop_host() {
+                        if service::query_service_state().is_active() {
+                            if service::service_manages_desktop_host() {
                                 rt.set_toast(
                                     if enabled {
                                         "已同步系统服务开启允许被控（支持锁屏/UAC）"
@@ -3239,7 +3239,7 @@ async fn engine_loop(
                         rt.stop_host().await;
                         let cfg_clone = rt.config.clone();
                         let res = tokio::task::spawn_blocking(move || {
-                            win_service::install_and_start_service(&cfg_clone)
+                            service::install_and_start_service(&cfg_clone)
                         })
                         .await;
                         match res {
@@ -3248,7 +3248,7 @@ async fn engine_loop(
                                 rt.set_toast(
                                     format!(
                                         "{}已安装并启动！虚拟组网现由系统后台服务自动守护",
-                                        win_service::platform_service_label()
+                                        service::platform_service_label()
                                     ),
                                     false,
                                 );
@@ -3266,12 +3266,12 @@ async fn engine_loop(
                         rt.cancel_or_disconnect_session().await;
                         rt.stop_host().await;
                         let res =
-                            tokio::task::spawn_blocking(win_service::uninstall_service).await;
+                            tokio::task::spawn_blocking(service::uninstall_service).await;
                         match res {
                             Ok(Ok(())) => {
                                 rt.synced_user_creds_to_svc = false;
                                 rt.set_toast(
-                                    format!("{}已停止并卸载", win_service::platform_service_label()),
+                                    format!("{}已停止并卸载", service::platform_service_label()),
                                     false,
                                 );
                             }
@@ -3537,7 +3537,7 @@ async fn engine_loop(
                                     (wake_c)(GuiWake::StateChanged);
 
                                     let restart_svc =
-                                        win_service::query_service_state().is_installed();
+                                        service::query_service_state().is_installed();
                                     let elevated = is_process_elevated();
                                     let launch_res = tokio::task::spawn_blocking(move || {
                                         updater::launch_apply_update_helper(

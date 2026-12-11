@@ -12,7 +12,7 @@ use crate::engine::{
     EngineUiSnapshot, HostServiceStatus, MeshStatus, PeerCardModel, SessionStatus,
 };
 use crate::updater::{self, UpdateStatus};
-use crate::win_service::{self, WindowsServiceState};
+use crate::service::{self, WindowsServiceState};
 use my_remote_media::win_vdd::VirtualDisplayDriverStatus;
 use my_remote_proto::{LinkMode, DESKTOP_PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
@@ -693,7 +693,7 @@ pub fn build_hub_payload(
     let (svc_state_str, svc_badge_txt, svc_badge_tone) = match snap.win_service_state {
         WindowsServiceState::Running => (
             "running",
-            win_service::platform_service_short_badge(),
+            service::platform_service_short_badge(),
             "green",
         ),
         WindowsServiceState::Starting => ("starting", "启动中...", "accent"),
@@ -970,7 +970,7 @@ pub fn build_hub_payload(
             installed: snap.win_service_state.is_installed(),
             badge_text: svc_badge_txt,
             badge_tone: svc_badge_tone,
-            platform_label: win_service::platform_service_label(),
+            platform_label: service::platform_service_label(),
             service_config_path: AppConfig::service_config_path().display().to_string(),
             service_log_path: AppConfig::service_log_path().display().to_string(),
         },

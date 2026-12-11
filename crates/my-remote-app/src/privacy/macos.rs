@@ -1,5 +1,11 @@
 //! macOS 被控端隐私屏保（多显示器顶层黑幕 + `ScreenCaptureKit` 过滤同步）、
 //! 本地物理外设防误触守卫（`CGEventTap`）与断开连接自动锁屏引擎。
+//!
+//! Phase 2 修复项：
+//! 1. `CFRunLoopRef` 经 `CFRetain` 持有并在 `CFRunLoopStop` 后 `CFRelease`，彻底消灭 UAF；
+//! 2. `run_on_main_queue` 采用 `while` + deadline 抵御 `Condvar` 虚假唤醒，并检查 `is_app_exiting()` 避免退出期主线程死锁；
+//! 3. `CGEventTap` 工作线程启动失败时回滚已建遮罩窗并返回错误，不再静默 `.ok()` 吞错；
+//! 4. `teardown_inner` 严格幂等（消除 `shutdown` + `Drop` 双重销毁），`SACLockScreenImmediate` 通过 `OnceLock` 缓存避免反复 `dlopen` 泄漏。
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -108,15 +114,19 @@ impl MacosLocalInputGuard {
 }
 
 #[cfg(target_os = "macos")]
-pub mod imp {
+pub(crate) use imp::MacosPrivacyBackend;
+
+#[cfg(target_os = "macos")]
+mod imp {
     use super::{
         MacosInputDecision, MacosLocalInputGuard, CG_FLAG_CONTROL, MACOS_INJECTED_EVENT_TAG,
     };
+    use crate::privacy::{is_app_exiting, CurtainCoverage, PrivacyBackend, PrivacyCurtainHandle};
     use anyhow::{anyhow, ensure, Result};
     use std::ffi::{c_char, c_void};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -157,9 +167,43 @@ pub mod imp {
     const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
     const CG_FLAG_COMMAND: u64 = 0x0010_0000;
 
-    // NSWindowCollectionBehavior: CanJoinAllSpaces | Stationary | IgnoresCycle | FullScreenAuxiliary
     const CURTAIN_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
     const NS_BACKING_STORE_BUFFERED: usize = 2;
+
+    pub(crate) struct MacosPrivacyBackend;
+
+    impl PrivacyBackend for MacosPrivacyBackend {
+        fn supports_privacy_curtain(&self) -> bool {
+            supports_privacy_curtain()
+        }
+
+        fn supports_auto_lock(&self) -> bool {
+            true
+        }
+
+        fn curtain_unsupported_reason(&self) -> &'static str {
+            "被控端需 macOS 12.3+ 桌面界面运行且已授予「屏幕录制」权限才能开启无黑屏隐私屏保"
+        }
+
+        fn auto_lock_unsupported_reason(&self) -> &'static str {
+            "当前仅 Windows 与 macOS 被控端支持断开自动锁屏"
+        }
+
+        fn start_curtain(
+            &self,
+            local_abort: Arc<AtomicBool>,
+        ) -> Result<(Box<dyn PrivacyCurtainHandle>, String)> {
+            let (rt, mon_count) = CurtainRuntime::start(local_abort)?;
+            let notice = format!(
+                "已在 {mon_count} 块物理屏幕开启隐私遮挡（现场按 Ctrl+Option+Esc 可立即结束并锁屏）"
+            );
+            Ok((Box::new(rt), notice))
+        }
+
+        fn lock_and_confirm(&self) -> Result<bool> {
+            lock_screen_and_confirm(Duration::from_millis(1200))
+        }
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, PartialEq)]
@@ -255,6 +299,7 @@ pub mod imp {
             c_str: *const c_char,
             encoding: u32,
         ) -> CFStringRef;
+        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
         fn CFRelease(cf: CFTypeRef);
     }
 
@@ -278,6 +323,7 @@ pub mod imp {
     }
 
     static INPUT_GUARD: MacosLocalInputGuard = MacosLocalInputGuard::new();
+    static SAC_LOCK_FN: OnceLock<Option<usize>> = OnceLock::new();
 
     struct AutoreleasePool(*mut c_void);
     impl AutoreleasePool {
@@ -320,19 +366,15 @@ pub mod imp {
     }
 
     fn is_cocoa_app_running() -> bool {
-        unsafe { !NSApp.is_null() && msg_bool(NSApp, b"isRunning\0") != 0 }
+        !is_app_exiting() && unsafe { !NSApp.is_null() && msg_bool(NSApp, b"isRunning\0") != 0 }
     }
 
-    pub fn supports_privacy_curtain() -> bool {
+    fn supports_privacy_curtain() -> bool {
         is_cocoa_app_running()
             && my_remote_media::macos_capture::is_privacy_curtain_capture_supported()
     }
 
-    pub fn supports_auto_lock() -> bool {
-        true
-    }
-
-    pub fn is_session_screen_locked() -> bool {
+    fn is_session_screen_locked() -> bool {
         unsafe {
             let dict = CGSessionCopyCurrentDictionary();
             if dict.is_null() {
@@ -354,24 +396,35 @@ pub mod imp {
         }
     }
 
-    pub fn lock_screen_and_confirm(timeout: Duration) -> Result<bool> {
-        unsafe {
-            let mut invoked_sac = false;
+    fn resolve_sac_lock_fn() -> Option<unsafe extern "C" fn()> {
+        let addr = *SAC_LOCK_FN.get_or_init(|| unsafe {
             for path in [
-                c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login".as_ptr(),
+                c"/System/Library/PrivateFrameworks/login.framework/Versions/Current/login"
+                    .as_ptr(),
                 c"/System/Library/PrivateFrameworks/login.framework/login".as_ptr(),
             ] {
-                let handle = libc::dlopen(path, libc::RTLD_LAZY);
+                let handle = libc::dlopen(path, libc::RTLD_LAZY | libc::RTLD_NODELETE);
                 if !handle.is_null() {
                     let sym = libc::dlsym(handle, c"SACLockScreenImmediate".as_ptr());
                     if !sym.is_null() {
-                        let lock_fn: unsafe extern "C" fn() = std::mem::transmute(sym);
-                        lock_fn();
-                        invoked_sac = true;
-                        break;
+                        return Some(sym as usize);
                     }
+                    libc::dlclose(handle);
                 }
             }
+            None
+        });
+        addr.map(|p| unsafe { std::mem::transmute(p) })
+    }
+
+    fn lock_screen_and_confirm(timeout: Duration) -> Result<bool> {
+        unsafe {
+            let invoked_sac = if let Some(lock_fn) = resolve_sac_lock_fn() {
+                lock_fn();
+                true
+            } else {
+                false
+            };
 
             let deadline = Instant::now() + timeout;
             let mut sent_hotkey_fallback = false;
@@ -394,7 +447,6 @@ pub mod imp {
     }
 
     unsafe fn post_lock_shortcut_fallback() {
-        // Ctrl + Cmd + Q (kVK_ANSI_Q = 0x0C)
         let down = CGEventCreateKeyboardEvent(ptr::null_mut(), 0x0C, true);
         if !down.is_null() {
             CGEventSetFlags(down, CG_FLAG_CONTROL | CG_FLAG_COMMAND);
@@ -419,10 +471,10 @@ pub mod imp {
 
     extern "C" fn run_main_queue_trampoline<T: Send + 'static>(raw: *mut c_void) {
         let arc = unsafe { Arc::from_raw(raw as *const MainQueueCall<T>) };
-        let f_opt = arc.func.lock().unwrap().take();
+        let f_opt = arc.func.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(f) = f_opt {
             let out = f();
-            *arc.result.lock().unwrap() = Some(out);
+            *arc.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
             arc.cv.notify_all();
         }
     }
@@ -430,7 +482,10 @@ pub mod imp {
     fn run_on_main_queue<T: Send + 'static>(
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T> {
-        ensure!(is_cocoa_app_running(), "当前非 macOS 图形主循环模式，无法操作隐私遮罩窗口");
+        ensure!(
+            is_cocoa_app_running(),
+            "当前非 macOS 图形主循环运行态（或正在退出），跳过主线程隐私遮罩操作"
+        );
         if unsafe { pthread_main_np() } != 0 {
             return Ok(f());
         }
@@ -444,20 +499,27 @@ pub mod imp {
             let main_q = ptr::addr_of!(_dispatch_main_q).cast_mut();
             dispatch_async_f(main_q, raw, run_main_queue_trampoline::<T>);
         }
-        let mut guard = state.result.lock().unwrap();
-        if guard.is_none() {
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut guard = state.result.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            if is_app_exiting() {
+                break;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let wait_slice = remaining.min(Duration::from_millis(150));
             let (ng, _) = state
                 .cv
-                .wait_timeout(guard, Duration::from_millis(1800))
-                .unwrap();
+                .wait_timeout(guard, wait_slice)
+                .unwrap_or_else(|e| e.into_inner());
             guard = ng;
         }
         guard
             .take()
-            .ok_or_else(|| anyhow!("等待 macOS 主线程创建隐私遮罩窗口超时"))
+            .ok_or_else(|| anyhow!("等待 macOS 主线程执行隐私遮罩操作超时或应用正在退出"))
     }
 
-    /// 读取全部活跃非镜像显示器并转换为 AppKit 全局左下角原点 `NSRect`
     fn query_appkit_display_rects() -> Vec<(CGDirectDisplayID, CGRect)> {
         let mut ids = [0u32; 16];
         let mut count = 0u32;
@@ -534,7 +596,7 @@ pub mod imp {
             msg_id(win_cls, b"alloc\0"),
             sel(b"initWithContentRect:styleMask:backing:defer:\0"),
             rect,
-            0, // NSWindowStyleMaskBorderless
+            0,
             NS_BACKING_STORE_BUFFERED,
             0,
         );
@@ -606,11 +668,12 @@ pub mod imp {
         if label.is_null() {
             return;
         }
-        let dim_gray = white_alpha_fn(color_cls, sel(b"colorWithCalibratedWhite:alpha:\0"), 0.42, 1.0);
+        let dim_gray =
+            white_alpha_fn(color_cls, sel(b"colorWithCalibratedWhite:alpha:\0"), 0.42, 1.0);
         if !dim_gray.is_null() {
             set_obj_fn(label, sel(b"setTextColor:\0"), dim_gray);
         }
-        set_isize_fn(label, sel(b"setAlignment:\0"), 1); // NSTextAlignmentCenter
+        set_isize_fn(label, sel(b"setAlignment:\0"), 1);
         let lw = rect.size.width.min(640.0);
         let lh = 28.0;
         set_frame_fn(
@@ -677,7 +740,7 @@ pub mod imp {
         if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
             || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
         {
-            let port = *ctx.tap_port.lock().unwrap() as CFMachPortRef;
+            let port = *ctx.tap_port.lock().unwrap_or_else(|e| e.into_inner()) as CFMachPortRef;
             if !port.is_null() {
                 CGEventTapEnable(port, true);
             }
@@ -722,15 +785,16 @@ pub mod imp {
         held
     }
 
-    pub struct CurtainRuntime {
+    struct CurtainRuntime {
         entries: Arc<Mutex<Vec<CurtainWindowEntry>>>,
         stop_flag: Arc<AtomicBool>,
         worker_runloop: Arc<Mutex<usize>>,
         worker_handle: Option<JoinHandle<()>>,
+        torn_down: bool,
     }
 
     impl CurtainRuntime {
-        pub fn start(local_abort_flag: Arc<AtomicBool>) -> Result<(Self, usize)> {
+        fn start(local_abort_flag: Arc<AtomicBool>) -> Result<(Self, usize)> {
             ensure!(
                 supports_privacy_curtain(),
                 "被控端需 macOS 12.3+ 且已授予「屏幕录制」权限才能开启无黑屏隐私屏保"
@@ -748,7 +812,8 @@ pub mod imp {
             ensure!(!created.is_empty(), "创建 macOS 隐私遮罩窗口失败");
 
             let win_ids: Vec<u32> = created.iter().map(|e| e.window_id).collect();
-            if let Err(err) = my_remote_media::macos_capture::set_excluded_curtain_windows(&win_ids) {
+            if let Err(err) = my_remote_media::macos_capture::set_excluded_curtain_windows(&win_ids)
+            {
                 let cleanup = created;
                 let _ = run_on_main_queue(move || unsafe {
                     destroy_curtain_windows_on_main(&cleanup);
@@ -758,9 +823,16 @@ pub mod imp {
             }
 
             let to_reveal = created.clone();
-            run_on_main_queue(move || unsafe {
+            if let Err(err) = run_on_main_queue(move || unsafe {
                 reveal_curtain_windows_on_main(&to_reveal);
-            })?;
+            }) {
+                let cleanup = created;
+                let _ = run_on_main_queue(move || unsafe {
+                    destroy_curtain_windows_on_main(&cleanup);
+                });
+                my_remote_media::macos_capture::clear_excluded_curtain_windows();
+                return Err(err);
+            }
 
             let mon_count = created.len();
             let entries = Arc::new(Mutex::new(created));
@@ -772,12 +844,25 @@ pub mod imp {
             let entries_bg = entries.clone();
             let stop_bg = stop_flag.clone();
             let rl_bg = worker_runloop.clone();
-            let worker_handle = std::thread::Builder::new()
+            let worker_handle = match std::thread::Builder::new()
                 .name("lucidesk-macos-privacy".to_string())
                 .spawn(move || {
                     run_privacy_worker_loop(entries_bg, stop_bg, rl_bg, local_abort_flag);
-                })
-                .ok();
+                }) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    INPUT_GUARD.deactivate();
+                    let remaining =
+                        std::mem::take(&mut *entries.lock().unwrap_or_else(|p| p.into_inner()));
+                    if !remaining.is_empty() {
+                        let _ = run_on_main_queue(move || unsafe {
+                            destroy_curtain_windows_on_main(&remaining);
+                        });
+                    }
+                    my_remote_media::macos_capture::clear_excluded_curtain_windows();
+                    return Err(anyhow!("启动 macOS 隐私屏保事件监听线程失败: {e}"));
+                }
+            };
 
             Ok((
                 Self {
@@ -785,33 +870,47 @@ pub mod imp {
                     stop_flag,
                     worker_runloop,
                     worker_handle,
+                    torn_down: false,
                 },
                 mon_count,
             ))
         }
 
-        pub fn is_covering_unlocked_desktop(&self) -> bool {
-            !is_session_screen_locked() && !self.entries.lock().unwrap().is_empty()
-        }
-
-        pub fn prepare_for_system_lock(&self) {
-            INPUT_GUARD.deactivate();
-        }
-
-        pub fn shutdown(mut self) {
+        fn teardown_inner(&mut self) {
+            if self.torn_down {
+                return;
+            }
+            self.torn_down = true;
             self.stop_flag.store(true, Ordering::Release);
             INPUT_GUARD.deactivate();
-            let rl_ptr = *self.worker_runloop.lock().unwrap();
-            if rl_ptr != 0 {
+
+            // 在锁内 CFRetain 后释放锁再 CFRunLoopStop + CFRelease，彻底消除与 worker 退出的 UAF 竞态
+            let retained_rl = {
+                let guard = self.worker_runloop.lock().unwrap_or_else(|e| e.into_inner());
+                let ptr = *guard as CFRunLoopRef;
+                if !ptr.is_null() {
+                    unsafe {
+                        CFRetain(ptr.cast());
+                    }
+                    ptr
+                } else {
+                    ptr::null_mut()
+                }
+            };
+            if !retained_rl.is_null() {
                 unsafe {
-                    CFRunLoopStop(rl_ptr as CFRunLoopRef);
+                    CFRunLoopStop(retained_rl);
+                    CFRelease(retained_rl.cast());
                 }
             }
+
             if let Some(h) = self.worker_handle.take() {
                 let _ = h.join();
             }
-            let remaining = std::mem::take(&mut *self.entries.lock().unwrap());
-            if !remaining.is_empty() {
+            let remaining = std::mem::take(
+                &mut *self.entries.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            if !remaining.is_empty() && !is_app_exiting() {
                 let _ = run_on_main_queue(move || unsafe {
                     destroy_curtain_windows_on_main(&remaining);
                 });
@@ -820,26 +919,34 @@ pub mod imp {
         }
     }
 
-    impl Drop for CurtainRuntime {
-        fn drop(&mut self) {
-            self.stop_flag.store(true, Ordering::Release);
-            INPUT_GUARD.deactivate();
-            let rl_ptr = *self.worker_runloop.lock().unwrap();
-            if rl_ptr != 0 {
-                unsafe {
-                    CFRunLoopStop(rl_ptr as CFRunLoopRef);
+    impl PrivacyCurtainHandle for CurtainRuntime {
+        fn coverage(&self) -> CurtainCoverage {
+            let has_entries = !self
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if !is_session_screen_locked() && has_entries {
+                CurtainCoverage::Covering
+            } else {
+                CurtainCoverage::Suspended {
+                    notice: "当前处于 macOS 锁屏界面，解锁返回桌面后自动维持遮罩".to_string(),
                 }
             }
-            if let Some(h) = self.worker_handle.take() {
-                let _ = h.join();
-            }
-            let remaining = std::mem::take(&mut *self.entries.lock().unwrap());
-            if !remaining.is_empty() {
-                let _ = run_on_main_queue(move || unsafe {
-                    destroy_curtain_windows_on_main(&remaining);
-                });
-            }
-            my_remote_media::macos_capture::clear_excluded_curtain_windows();
+        }
+
+        fn prepare_for_system_lock(&self) {
+            INPUT_GUARD.deactivate();
+        }
+
+        fn shutdown(mut self: Box<Self>) {
+            self.teardown_inner();
+        }
+    }
+
+    impl Drop for CurtainRuntime {
+        fn drop(&mut self) {
+            self.teardown_inner();
         }
     }
 
@@ -872,7 +979,13 @@ pub mod imp {
 
         unsafe {
             let rl = CFRunLoopGetCurrent();
-            *rl_slot.lock().unwrap() = rl as usize;
+            {
+                let mut slot = rl_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if !rl.is_null() {
+                    CFRetain(rl.cast());
+                    *slot = rl as usize;
+                }
+            }
 
             let mut tap_port: CFMachPortRef = ptr::null_mut();
             let mut tap_source: CFRunLoopSourceRef = ptr::null_mut();
@@ -893,7 +1006,7 @@ pub mod imp {
                     if !port.is_null() {
                         let src = CFMachPortCreateRunLoopSource(ptr::null(), port, 0);
                         if !src.is_null() {
-                            *ctx.tap_port.lock().unwrap() = port as usize;
+                            *ctx.tap_port.lock().unwrap_or_else(|e| e.into_inner()) = port as usize;
                             CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
                             CGEventTapEnable(port, true);
                             *tap_port = port;
@@ -916,26 +1029,37 @@ pub mod imp {
                 reconcile_display_topology(&entries);
             }
 
-            *rl_slot.lock().unwrap() = 0;
+            let stored_rl = {
+                let mut slot = rl_slot.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = *slot as CFRunLoopRef;
+                *slot = 0;
+                prev
+            };
             if !tap_source.is_null() {
                 CFRunLoopRemoveSource(rl, tap_source, kCFRunLoopCommonModes);
                 CFRelease(tap_source.cast());
             }
             if !tap_port.is_null() {
-                *ctx.tap_port.lock().unwrap() = 0;
+                *ctx.tap_port.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                 CGEventTapEnable(tap_port, false);
                 CFMachPortInvalidate(tap_port);
                 CFRelease(tap_port.cast());
+            }
+            if !stored_rl.is_null() {
+                CFRelease(stored_rl.cast());
             }
         }
     }
 
     fn reconcile_display_topology(entries_arc: &Arc<Mutex<Vec<CurtainWindowEntry>>>) {
+        if is_app_exiting() {
+            return;
+        }
         let desired = query_appkit_display_rects();
         if desired.is_empty() {
             return;
         }
-        let current = entries_arc.lock().unwrap().clone();
+        let current = entries_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let same = current.len() == desired.len()
             && current
                 .iter()
@@ -959,7 +1083,10 @@ pub mod imp {
         let ids: Vec<u32> = new_entries.iter().map(|e| e.window_id).collect();
         if my_remote_media::macos_capture::set_excluded_curtain_windows(&ids).is_ok() {
             let reveal_copy = new_entries.clone();
-            let old_entries = std::mem::replace(&mut *entries_arc.lock().unwrap(), new_entries);
+            let old_entries = std::mem::replace(
+                &mut *entries_arc.lock().unwrap_or_else(|e| e.into_inner()),
+                new_entries,
+            );
             let _ = run_on_main_queue(move || unsafe {
                 reveal_curtain_windows_on_main(&reveal_copy);
                 destroy_curtain_windows_on_main(&old_entries);
@@ -981,7 +1108,6 @@ mod tests {
         let guard = MacosLocalInputGuard::new();
         guard.activate_with_held_keys(&[]);
 
-        // 携带 Lucidesk 远控签名的键鼠事件 100% 放行
         assert_eq!(
             guard.decide_pointer_event(MACOS_INJECTED_EVENT_TAG),
             MacosInputDecision::PassThrough
@@ -990,8 +1116,6 @@ mod tests {
             guard.decide_key_event(MACOS_INJECTED_EVENT_TAG, 0x00, true, false, 0),
             MacosInputDecision::PassThrough
         );
-
-        // 现场物理键鼠移动/点击/普通按键全部拦截
         assert_eq!(guard.decide_pointer_event(0), MacosInputDecision::Swallow);
         assert_eq!(
             guard.decide_key_event(0, 0x00, true, false, 0),
@@ -1012,9 +1136,8 @@ mod tests {
     #[test]
     fn macos_input_guard_releases_pre_held_keys_once_and_fires_ctrl_option_esc() {
         let guard = MacosLocalInputGuard::new();
-        guard.activate_with_held_keys(&[0x08]); // 'c' 键在开启前已按下
+        guard.activate_with_held_keys(&[0x08]);
 
-        // 预按住的物理键首次松开允许放行以防卡键，再次松开则拦截
         assert_eq!(
             guard.decide_key_event(0, 0x08, false, false, 0),
             MacosInputDecision::PassThrough
@@ -1024,7 +1147,6 @@ mod tests {
             MacosInputDecision::Swallow
         );
 
-        // 现场按下 Ctrl + Option + Esc（MacBook 原生）或 Ctrl + Option + End（外接键盘）触发紧急中止锁屏
         let chord = CG_FLAG_CONTROL | CG_FLAG_ALTERNATE;
         assert_eq!(
             guard.decide_key_event(0, MAC_VK_ESCAPE, true, false, chord),

@@ -1,5 +1,5 @@
 use crate::{
-    desktop::{serve_assistance, HostStatusEvent},
+    host_session::{serve_assistance, HostStatusEvent},
 };
 use anyhow::{bail, Context, Result};
 use my_remote_net::{

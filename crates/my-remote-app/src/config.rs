@@ -643,18 +643,6 @@ impl WorkerLiveStatus {
             None
         }
     }
-
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn save(&self) {
-        let path = AppConfig::service_worker_status_path();
-        if let Ok(json) = serde_json::to_string(self) {
-            if let Err(e) =
-                write_atomic_preserving_acl(&path, json.as_bytes(), AtomicWriteOptions::status_public())
-            {
-                tracing::debug!("原子写入 worker_status.json 失败: {e:#}");
-            }
-        }
-    }
 }
 
 #[cfg(test)]

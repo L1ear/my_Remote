@@ -1165,7 +1165,7 @@ pub fn run_apply_update(
     // 1. 若安装了系统守护服务，先优雅停止服务释放所有句柄
     let mut service_was_stopped = false;
     if restart_service {
-        match crate::win_service::stop_service_for_update() {
+        match crate::service::stop_service_for_update() {
             Ok(stopped) => service_was_stopped = stopped,
             Err(e) => {
                 tracing::warn!("停止系统守护服务时出现异常（继续尝试原子重命名替换）: {e:#}");
@@ -1200,7 +1200,7 @@ pub fn run_apply_update(
                 }
                 Err(e) => {
                     if service_was_stopped {
-                        let _ = crate::win_service::start_service_at_exe_and_verify(
+                        let _ = crate::service::start_service_at_exe_and_verify(
                             &target_bin,
                             Duration::ZERO,
                         );
@@ -1234,7 +1234,7 @@ pub fn run_apply_update(
         }
         if service_was_stopped {
             let _ =
-                crate::win_service::start_service_at_exe_and_verify(&target_bin, Duration::ZERO);
+                crate::service::start_service_at_exe_and_verify(&target_bin, Duration::ZERO);
         }
         return Err(anyhow!("写入或校验新版本主程序失败（已自动回滚旧版）: {e:#}"));
     }
@@ -1299,14 +1299,14 @@ pub fn run_apply_update(
     let _ = &validated_new_ver;
 
     // 4. 若启用了系统服务，启动新服务并做 3 秒健康存活检测；崩溃则自动回滚旧版本！
-    if service_was_stopped || (restart_service && crate::win_service::query_service_state().is_installed()) {
-        if let Err(e) = crate::win_service::start_service_at_exe_and_verify(
+    if service_was_stopped || (restart_service && crate::service::query_service_state().is_installed()) {
+        if let Err(e) = crate::service::start_service_at_exe_and_verify(
             &target_bin,
             Duration::from_secs(3),
         ) {
             tracing::error!("新版本系统服务健康校验未通过，正在自动回滚旧版本: {e:#}");
             if backed_up && prev_bin.exists() {
-                let _ = crate::win_service::stop_service_for_update();
+                let _ = crate::service::stop_service_for_update();
                 let broken = backup_dir.join("my-remote-app.broken.exe");
                 let _ = fs::remove_file(&broken);
                 let _ = fs::rename(&target_bin, &broken);
@@ -1317,7 +1317,7 @@ pub fn run_apply_update(
                 if let Some(app_bundle) = &macos_app_bundle {
                     let _ = sign_macos_app_bundle(app_bundle);
                 }
-                let _ = crate::win_service::start_service_at_exe_and_verify(
+                let _ = crate::service::start_service_at_exe_and_verify(
                     &target_bin,
                     Duration::from_secs(2),
                 );

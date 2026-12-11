@@ -895,6 +895,7 @@ impl HybridGuiController {
     }
 
     fn shutdown_all(&mut self) {
+        crate::privacy::mark_app_exiting();
         self.file_window = None;
         self.drop_session_windows(false);
         self.engine.send(EngineCommand::Shutdown);
