@@ -16,9 +16,9 @@ use crate::assistance::{self, ShareStatus};
 use crate::config::{
     derive_mesh_auth_token, guess_os_from_hostname, local_hostname, AppConfig, ServiceLiveStatus,
 };
-use crate::service;
+use crate::{mobile_remote::MobileHost, service};
 use crate::updater::{self, UpdateStatus};
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 use my_remote_media::win_vdd;
 use my_remote_net::quic_transport::QuicViewerClient;
 use my_remote_net::run_network_doctor;
@@ -73,6 +73,7 @@ struct EngineRuntime {
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     running_host: Option<RunningHost>,
     active_share: Option<ActiveShare>,
+    mobile: Option<MobileHost>,
     active_session: Option<ActiveSessionTask>,
     next_session_id: u64,
     latest_peer_modes: Arc<Mutex<HashMap<String, LinkMode>>>,
@@ -465,6 +466,36 @@ impl EngineRuntime {
         self.active_share = Some(ActiveShare { stop, allow, task });
     }
 
+    fn ensure_mobile(&mut self) -> anyhow::Result<&MobileHost> {
+        anyhow::ensure!(self.config.allow_incoming, "请先开启「允许被控」");
+        if self.mobile.is_none() {
+            let state = self.state.clone();
+            let wake = self.wake.clone();
+            let update = Arc::new(move |mobile| {
+                lock_unpoisoned(&state).mobile = mobile;
+                wake(GuiWake::StateChanged);
+            });
+            self.mobile = Some(MobileHost::start(self.config.mobile_relay_endpoint(), update)?);
+        }
+        self.mobile.as_ref().context("手机远控未启动")
+    }
+
+    fn restore_mobile(&mut self) {
+        if self.config.allow_incoming && MobileHost::has_store() {
+            if let Err(error) = self.ensure_mobile() {
+                self.set_toast(format!("手机远控恢复失败: {error:#}"), true);
+            }
+        }
+    }
+
+    async fn stop_mobile(&mut self) {
+        if let Some(host) = self.mobile.take() {
+            host.stop().await;
+            lock_unpoisoned(&self.state).mobile = Default::default();
+            self.notify(GuiWake::StateChanged);
+        }
+    }
+
     async fn stop_assistance(&mut self) {
         if let Some(active) = self.active_share.take() {
             let _ = active.stop.send(true);
@@ -709,6 +740,7 @@ pub(super) async fn engine_loop(
         wake,
         running_host: None,
         active_share: None,
+        mobile: None,
         active_session: None,
         next_session_id: 0,
         latest_peer_modes: Arc::new(Mutex::new(HashMap::new())),
@@ -724,6 +756,8 @@ pub(super) async fn engine_loop(
     });
 
     rt.reconcile_background_services().await;
+
+    rt.restore_mobile();
 
     if rt.config.auto_check_updates
         && updater::effective_github_repo(&rt.config.update_repo).is_some()
@@ -754,9 +788,13 @@ pub(super) async fn engine_loop(
                 match cmd {
                     EngineCommand::ApplyConfigDraft { draft, silent } => {
                         let prev_allow_incoming = rt.config.allow_incoming;
+                        let prev_mobile_endpoint = rt.config.mobile_relay_endpoint().to_owned();
                         peer_store::apply_config_draft(&mut rt.config, &draft);
                         if prev_allow_incoming && !rt.config.allow_incoming {
                             rt.stop_assistance().await;
+                        }
+                        if !rt.config.allow_incoming || prev_mobile_endpoint != rt.config.mobile_relay_endpoint() {
+                            rt.stop_mobile().await;
                         }
                         if let Err(e) = rt.config.save() {
                             rt.set_toast(format!("保存配置失败: {e:#}"), true);
@@ -769,6 +807,7 @@ pub(super) async fn engine_loop(
                                 rt.set_toast("配置已保存并同步到系统服务", false);
                             }
                         }
+                        rt.restore_mobile();
                         rt.reconcile_background_services().await;
                     }
                     EngineCommand::ToggleAlwaysOnMesh(enabled) => {
@@ -800,6 +839,11 @@ pub(super) async fn engine_loop(
                             rt.stop_assistance().await;
                         }
                         rt.config.allow_incoming = enabled;
+                        if enabled {
+                            rt.restore_mobile();
+                        } else {
+                            rt.stop_mobile().await;
+                        }
                         let _ = rt.config.save();
                         rt.config.sync_to_service_config_if_present();
                         lock_unpoisoned(&rt.state).config = rt.config.clone();
@@ -913,6 +957,30 @@ pub(super) async fn engine_loop(
                         }
                     }
                     EngineCommand::StopAssistance => rt.stop_assistance().await,
+                    EngineCommand::StartMobilePairing => {
+                        if let Err(error) = rt.ensure_mobile().and_then(MobileHost::pair) {
+                            rt.set_toast(format!("生成手机远控码失败: {error:#}"), true);
+                        }
+                    }
+                    EngineCommand::ApproveMobile => {
+                        if let Some(host) = &rt.mobile {
+                            if let Err(error) = host.approve() {
+                                rt.set_toast(format!("绑定手机失败: {error:#}"), true);
+                            }
+                        }
+                    }
+                    EngineCommand::CancelMobile => {
+                        if let Some(host) = &rt.mobile {
+                            host.cancel();
+                        }
+                    }
+                    EngineCommand::RevokeMobile { id } => {
+                        if let Some(host) = &rt.mobile {
+                            if let Err(error) = host.revoke(&id) {
+                                rt.set_toast(format!("解除手机绑定失败: {error:#}"), true);
+                            }
+                        }
+                    }
                     EngineCommand::ConnectAssistance(code) => rt.connect_assistance(code).await,
                     EngineCommand::SetViewOnly(vo) => {
                         if let SessionStatus::Connected(info) =
@@ -1439,6 +1507,10 @@ pub(super) async fn engine_loop(
                         let Some(upd) = available else {
                             continue;
                         };
+                        if lock_unpoisoned(&rt.state).mobile.active {
+                            rt.set_toast("请先结束手机远控再安装更新", true);
+                            continue;
+                        }
                         if matches!(
                             lock_unpoisoned(&rt.state).share_status,
                             ShareStatus::Connecting | ShareStatus::Active
@@ -1496,6 +1568,7 @@ pub(super) async fn engine_loop(
                         );
                     }
                     EngineCommand::Shutdown => {
+                        rt.stop_mobile().await;
                         rt.stop_assistance().await;
                         rt.cancel_or_disconnect_session().await;
                         rt.stop_host().await;
@@ -1606,6 +1679,7 @@ mod tests {
             wake: Arc::new(|_| {}),
             running_host: None,
             active_share: None,
+            mobile: None,
             active_session: None,
             next_session_id: 0,
             latest_peer_modes: Arc::new(Mutex::new(HashMap::new())),

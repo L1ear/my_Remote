@@ -198,6 +198,15 @@ impl AppConfig {
         }
     }
 
+    pub fn mobile_relay_endpoint(&self) -> &str {
+        let published = option_env!("LUCIDESK_MOBILE_RELAY_URL").unwrap_or_default().trim();
+        if published.is_empty() {
+            self.assistance_endpoint()
+        } else {
+            published
+        }
+    }
+
     pub fn has_network_credentials(&self) -> bool {
         !self.network_name.trim().is_empty() && !self.network_secret.trim().is_empty()
     }

@@ -16,6 +16,7 @@ mod file_transfer;
 mod gui;
 mod host_session;
 mod keyboard;
+mod mobile_remote;
 mod privacy;
 mod service;
 mod tray;

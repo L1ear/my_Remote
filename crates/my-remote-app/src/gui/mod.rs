@@ -1236,6 +1236,18 @@ impl HybridGuiController {
                 WebIpcCommand::StartLanPairing => {
                     self.engine.send(EngineCommand::StartLanPairing);
                 }
+                WebIpcCommand::StartMobilePairing => {
+                    self.engine.send(EngineCommand::StartMobilePairing);
+                }
+                WebIpcCommand::ApproveMobile => {
+                    self.engine.send(EngineCommand::ApproveMobile);
+                }
+                WebIpcCommand::CancelMobile => {
+                    self.engine.send(EngineCommand::CancelMobile);
+                }
+                WebIpcCommand::RevokeMobile { id } => {
+                    self.engine.send(EngineCommand::RevokeMobile { id });
+                }
                 WebIpcCommand::AllowAssistance => {
                     self.engine.send(EngineCommand::AllowAssistance);
                 }

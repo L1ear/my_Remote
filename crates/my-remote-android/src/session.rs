@@ -4,10 +4,12 @@ use my_remote_media::tile_codec::{
 };
 use my_remote_net::{
     assistance::{bind_bridge, request},
+    mobile::{self, DIRECT_TIMEOUT},
     quic_transport::{QuicConnection, QuicViewerClient, RecvStream, DEFAULT_QUIC_PORT},
 };
 use my_remote_proto::{
     assistance::valid_code, read_framed_msg, read_framed_msg_limited, write_framed_msg,
+    mobile::{Auth, Decision, Desktop, Invite, SavedDesktop},
     ClientHello, ColorMode, ControlMsg, FrameCodec, HostWelcome, InputEvent, KeymapProfile,
     PlatformOs, VideoFramePacket, DESKTOP_PROTOCOL_VERSION,
 };
@@ -25,9 +27,29 @@ const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 pub(crate) enum Target {
     Direct { address: SocketAddrV4, pair: String },
     Assistance { server: String, code: String },
+    MobilePair { invite: Invite, phone: String },
+    MobileSaved(SavedDesktop),
 }
 
 impl Target {
+    pub(crate) fn parse_mode(mode: i32, address: &str, credential: &str) -> Result<Self> {
+        match mode {
+            0 | 1 => Self::parse(mode == 1, address, credential),
+            2 => Ok(Self::MobilePair {
+                invite: mobile::parse_invite(address)?,
+                phone: credential.chars().take(48).collect(),
+            }),
+            3 => {
+                ensure!(address.len() <= 1024, "保存的电脑信息过长");
+                let saved: SavedDesktop = serde_json::from_str(address).context("保存的电脑信息损坏")?;
+                mobile::validate_desktop(&saved.desktop)?;
+                ensure!(mobile::valid_credential(&saved.credential), "保存的手机凭据无效");
+                Ok(Self::MobileSaved(saved))
+            }
+            _ => bail!("未知的连接类型"),
+        }
+    }
+
     pub(crate) fn parse(relay: bool, address: &str, credential: &str) -> Result<Self> {
         let address = address.trim();
         let credential = credential.trim();
@@ -58,6 +80,8 @@ impl Target {
 
 pub(crate) trait Listener {
     fn waiting_for_approval(&mut self) -> Result<()>;
+    fn transport(&mut self, _message: &str) -> Result<()> { Ok(()) }
+    fn save_binding(&mut self, _saved: &SavedDesktop) -> Result<()> { Ok(()) }
     fn connected(&mut self, host: &HostWelcome) -> Result<()>;
     fn frame(&mut self, width: u32, height: u32, tiles: &[DecodedBgraTile]) -> Result<()>;
 }
@@ -71,6 +95,16 @@ pub(crate) async fn run(
         Target::Direct { address, pair } => {
             let (client, token) = QuicViewerClient::from_pairing_code(&pair)?;
             run_viewer(client, address.into(), token, commands, listener).await
+        }
+        Target::MobilePair { invite, phone } => {
+            let credential = mobile::random_credential();
+            let auth = Auth::Pair { code: invite.code, phone, credential: credential.clone() };
+            let saved = SavedDesktop { desktop: invite.desktop, credential };
+            run_mobile(saved, auth, true, commands, listener).await
+        }
+        Target::MobileSaved(saved) => {
+            let auth = Auth::Reconnect { credential: saved.credential.clone() };
+            run_mobile(saved, auth, false, commands, listener).await
         }
         Target::Assistance { server, code } => {
             listener.waiting_for_approval()?;
@@ -93,11 +127,105 @@ pub(crate) async fn run(
     }
 }
 
+async fn run_mobile(
+    saved: SavedDesktop,
+    auth: Auth,
+    pairing: bool,
+    commands: mpsc::Receiver<Vec<InputEvent>>,
+    listener: &mut impl Listener,
+) -> Result<()> {
+    let Desktop { fingerprint, direct, relay, .. } = &saved.desktop;
+    let client = QuicViewerClient::new_pinned(fingerprint)?;
+    listener.transport("正在尝试直连…")?;
+    let local_result = match direct {
+        Some(address) => timeout(DIRECT_TIMEOUT, client.connect((*address).into())).await.ok().and_then(Result::ok),
+        None => None,
+    };
+    if let Some(conn) = local_result {
+        return run_mobile_session(conn, &saved, &auth, pairing, commands, listener).await;
+    }
+    let relay = relay.as_ref().context("局域网直连失败，当前版本未预置手机中继")?;
+    listener.transport("正在联系电脑…")?;
+    let proof = match &auth {
+        Auth::Pair { code, .. } => mobile::hex_digest(code.as_bytes()),
+        Auth::Reconnect { credential } => mobile::hex_digest(credential.as_bytes()),
+    };
+    let mut socket = mobile::join(&relay.endpoint, &relay.route, proof).await?;
+    let direct = timeout(CONNECT_TIMEOUT, mobile::negotiate(&relay.endpoint, &mut socket))
+        .await
+        .context("等待中继响应超时")??;
+    let loopback = mobile::loopback(client.local_addr()?.port());
+    let relay_bridge = bind_bridge(loopback).await?;
+    let relay_address = relay_bridge.local_addr()?;
+
+    let session = async {
+        if let Some(direct) = direct {
+            listener.transport("正在尝试跨网直连…")?;
+            let bridge = bind_bridge(loopback).await?;
+            let address = bridge.local_addr()?;
+            let forward = direct.forward(bridge);
+            tokio::pin!(forward);
+            let connected = tokio::select! {
+                result = timeout(DIRECT_TIMEOUT, client.connect(address)) => result.ok().and_then(Result::ok),
+                _ = &mut forward => None,
+            };
+            if let Some(conn) = connected {
+                return tokio::select! {
+                    result = run_mobile_session(conn, &saved, &auth, pairing, commands, listener) => result,
+                    _ = &mut forward => bail!("跨网直连已断开"),
+                };
+            }
+        }
+        listener.transport("直连未建立，正在使用中继…")?;
+        let conn = timeout(CONNECT_TIMEOUT, client.connect(relay_address))
+            .await
+            .context("中继连接电脑超时")??;
+        run_mobile_session(conn, &saved, &auth, pairing, commands, listener).await
+    };
+    tokio::select! {
+        result = socket.forward(relay_bridge) => {
+            result?;
+            bail!("手机中继已断开");
+        }
+        result = session => result,
+    }
+}
+
+async fn run_mobile_session(
+    conn: QuicConnection,
+    saved: &SavedDesktop,
+    auth: &Auth,
+    pairing: bool,
+    commands: mpsc::Receiver<Vec<InputEvent>>,
+    listener: &mut impl Listener,
+) -> Result<()> {
+    let connection = ViewerConnection(conn);
+    let (mut tx, mut rx) = connection.0.open_bi().await?;
+    write_framed_msg(&mut tx, auth).await?;
+    tx.finish()?;
+    let mut decision: Decision = timeout(CONNECT_TIMEOUT, read_framed_msg_limited(&mut rx, 1024)).await??;
+    if matches!(decision, Decision::WaitingForApproval) && pairing {
+        listener.waiting_for_approval()?;
+        decision = timeout(Duration::from_secs(125), read_framed_msg_limited(&mut rx, 1024))
+            .await
+            .context("等待电脑确认超时")??;
+    }
+    match decision {
+        Decision::Accepted => {}
+        Decision::Rejected(reason) => bail!("{reason}"),
+        Decision::WaitingForApproval => bail!("电脑未完成授权"),
+    }
+    if pairing {
+        listener.save_binding(saved)?;
+    }
+    run_viewer_connected(&connection.0, &saved.credential, commands, listener).await
+}
+
 async fn run_viewer(
     client: QuicViewerClient,
     address: SocketAddr,
     token: &str,
-    mut commands: mpsc::Receiver<Vec<InputEvent>>,
+    commands: mpsc::Receiver<Vec<InputEvent>>,
     listener: &mut impl Listener,
 ) -> Result<()> {
     let connection = ViewerConnection(
@@ -105,7 +233,15 @@ async fn run_viewer(
             .await
             .context("连接电脑超时")??,
     );
-    let conn = &connection.0;
+    run_viewer_connected(&connection.0, token, commands, listener).await
+}
+
+async fn run_viewer_connected(
+    conn: &QuicConnection,
+    token: &str,
+    mut commands: mpsc::Receiver<Vec<InputEvent>>,
+    listener: &mut impl Listener,
+) -> Result<()> {
     let (mut ctrl_send, mut ctrl_recv, welcome) = timeout(CONNECT_TIMEOUT, async {
         let (mut tx, mut rx) = conn.open_bi().await?;
         write_framed_msg(
