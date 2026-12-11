@@ -136,7 +136,7 @@ pub(super) async fn fetch_desktop_preview(
         )
         .await
         {
-            Err(_) => return Err(PreviewFetchError::Other(anyhow!("等待对端截图超时"))),
+            Err(_) => return Err(PreviewFetchError::Other(anyhow!("等待对端壁纸超时"))),
             Ok(Err(_)) => return Err(PreviewFetchError::Legacy),
             Ok(Ok(p)) => p,
         };
@@ -190,9 +190,9 @@ pub(super) fn to_update(
         DesktopPreviewStatus::Ok => ("ok", None),
         DesktopPreviewStatus::NeedPassword => ("password", Some("对方已启用访问密码，连接验证后即可查看")),
         DesktopPreviewStatus::Unauthorized => ("unauthorized", Some("私人网络凭证不一致，无法预览")),
-        DesktopPreviewStatus::Disabled => ("disabled", Some("对方已关闭桌面预览")),
+        DesktopPreviewStatus::Disabled => ("disabled", Some("对方已关闭壁纸预览")),
         DesktopPreviewStatus::InSession => ("busy", Some("该设备正在被远程控制")),
-        DesktopPreviewStatus::Unavailable => ("unavailable", Some("对方屏幕暂不可用（可能已锁屏或显示器休眠）")),
+        DesktopPreviewStatus::Unavailable => ("unavailable", Some("暂未获取到对方的系统桌面壁纸")),
     };
     let image = (state == "ok" && !resp.jpeg.is_empty()).then(|| {
         format!(

@@ -44,7 +44,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Event, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Fullscreen, Icon as WinitIcon, Window, WindowBuilder, WindowId};
+use winit::window::{Fullscreen, Icon as WinitIcon, Window, WindowBuilder, WindowButtons, WindowId};
 
 #[cfg(test)]
 use platform::{
@@ -1129,7 +1129,8 @@ impl HybridGuiController {
                     }
                 }
                 WebIpcCommand::WindowResize { dir } => {
-                    if !self.hub_window.is_maximized()
+                    if self.hub_window.is_resizable()
+                        && !self.hub_window.is_maximized()
                         && (self.hub_focused || platform::allow_unfocused_hub_drag())
                         && platform::is_primary_mouse_down()
                     {
@@ -1142,6 +1143,9 @@ impl HybridGuiController {
                     self.hub_window.set_minimized(true);
                 }
                 WebIpcCommand::WindowToggleMaximize => {
+                    if !self.hub_window.is_resizable() {
+                        continue;
+                    }
                     let next = !self.hub_window.is_maximized();
                     self.hub_window.set_maximized(next);
                     self.hub_maximized = self.hub_window.is_maximized();
@@ -2223,12 +2227,14 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
     let event_loop = el_builder.build()?;
     platform::configure_event_loop_post_build(&event_loop);
 
-    let initial_logical = LogicalSize::new(1180.0, 740.0);
+    // 主工作台采用固定尺寸（类似 UU 远程），保证桌面壁纸预览区与卡片始终保持最佳比例；远控会话窗口仍自由缩放/全屏
+    let initial_logical = LogicalSize::new(1000.0, 740.0);
     let mut wb = configure_frameless_window(
         WindowBuilder::new()
             .with_title(APP_TITLE)
             .with_inner_size(initial_logical)
-            .with_min_inner_size(LogicalSize::new(880.0, 560.0)),
+            .with_resizable(false)
+            .with_enabled_buttons(WindowButtons::MINIMIZE | WindowButtons::CLOSE),
     );
     if start_minimized && platform::start_minimized_hides_initial_window() {
         wb = wb.with_visible(false);
