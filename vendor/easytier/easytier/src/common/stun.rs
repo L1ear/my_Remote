@@ -199,28 +199,83 @@ impl StunClient {
         }
     }
 
+    fn encode_bind_request(
+        tid: u32,
+        change_ip: bool,
+        change_port: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let mut message =
+            Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
+        message.add_attribute(ChangeRequest::new(change_ip, change_port));
+        let mut encoder = MessageEncoder::new();
+        let msg = encoder
+            .encode_into_bytes(message)
+            .with_context(|| "encode stun message")?;
+        Ok(msg)
+    }
+
     #[tracing::instrument(skip(self, buf))]
     async fn wait_stun_response<'a, const N: usize>(
         &self,
         buf: &'a mut [u8; N],
-        tids: &Vec<u32>,
-        expected_ip_changed: bool,
-        expected_port_changed: bool,
+        tids: &mut Vec<u32>,
+        change_ip: bool,
+        change_port: bool,
         stun_host: &SocketAddr,
     ) -> Result<(Message<Attribute>, SocketAddr), Error> {
+        // my_Remote Patch 13: stagger retry packets instead of sending back-to-back at t=0
+        // so normal 20-50ms replies send half as many packets (avoiding STUN rate limits),
+        // while dropped packets get a fresh retry 220ms later within the same 700ms deadline.
+        const RETRANSMIT_INTERVAL: Duration = Duration::from_millis(220);
+
         let mut now = tokio::time::Instant::now();
         let deadline = now + self.resp_timeout;
+        let mut remaining_retries = self.req_repeat.saturating_sub(1);
+        let mut next_retransmit = if remaining_retries > 0 {
+            Some(now + RETRANSMIT_INTERVAL)
+        } else {
+            None
+        };
 
         while now < deadline {
-            let mut locked_receiver = self.stun_packet_receiver.lock().await;
-            let stun_packet_raw = tokio::time::timeout(deadline - now, locked_receiver.recv())
-                .await?
-                .with_context(|| "recv stun packet from broadcast channel error")?;
+            if remaining_retries > 0 && next_retransmit.is_some_and(|t| now >= t) {
+                let tid = rand::random::<u32>();
+                let msg = Self::encode_bind_request(tid, change_ip, change_port)?;
+                tids.push(tid);
+                let _ = self.socket.send_to(msg.as_slice(), stun_host).await;
+                remaining_retries -= 1;
+                next_retransmit = if remaining_retries > 0 {
+                    Some(now + RETRANSMIT_INTERVAL)
+                } else {
+                    None
+                };
+            }
+
+            let step_deadline = next_retransmit.map(|t| t.min(deadline)).unwrap_or(deadline);
+            let wait_dur = step_deadline.saturating_duration_since(now);
+            let recv_res = {
+                let mut locked_receiver = self.stun_packet_receiver.lock().await;
+                tokio::time::timeout(wait_dur, locked_receiver.recv()).await
+            };
             now = tokio::time::Instant::now();
+
+            let stun_packet_raw = match recv_res {
+                Ok(Ok(pkt)) => pkt,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(e)) => {
+                    return Err(anyhow::Error::from(e)
+                        .context("recv stun packet from broadcast channel error")
+                        .into());
+                }
+                Err(_) => {
+                    // Timeout reached either for retransmit or overall deadline; loop header handles both.
+                    continue;
+                }
+            };
 
             let (len, remote_addr) = (stun_packet_raw.data.len(), stun_packet_raw.addr);
 
-            if len < 20 {
+            if len < 20 || len > N {
                 continue;
             }
 
@@ -291,35 +346,19 @@ impl StunClient {
         change_port: bool,
     ) -> Result<BindRequestResponse, Error> {
         let stun_host = self.stun_server;
-        // repeat req in case of packet loss
-        let mut tids = vec![];
-        for _ in 0..self.req_repeat {
-            let tid = rand::random::<u32>();
-            // let tid = 1;
-            let mut buf = [0u8; 28];
-            // memset buf
-            unsafe { std::ptr::write_bytes(buf.as_mut_ptr(), 0, buf.len()) };
-
-            let mut message =
-                Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
-            message.add_attribute(ChangeRequest::new(change_ip, change_port));
-
-            // Encodes the message
-            let mut encoder = MessageEncoder::new();
-            let msg = encoder
-                .encode_into_bytes(message.clone())
-                .with_context(|| "encode stun message")?;
-            tids.push(tid);
-            tracing::trace!(?message, ?msg, tid, "send stun request");
-            self.socket.send_to(msg.as_slice(), &stun_host).await?;
-        }
+        let mut tids = Vec::with_capacity(self.req_repeat as usize);
+        let tid = rand::random::<u32>();
+        let msg = Self::encode_bind_request(tid, change_ip, change_port)?;
+        tids.push(tid);
+        tracing::trace!(?msg, tid, "send stun request");
+        self.socket.send_to(msg.as_slice(), &stun_host).await?;
 
         let now = Instant::now();
 
         tracing::trace!("waiting stun response");
         let mut buf = [0; 1620];
         let (msg, recv_addr) = self
-            .wait_stun_response(&mut buf, &tids, change_ip, change_port, &stun_host)
+            .wait_stun_response(&mut buf, &mut tids, change_ip, change_port, &stun_host)
             .await?;
 
         let changed_socket_addr = Self::extract_changed_addr(&msg);
@@ -1069,26 +1108,32 @@ impl StunInfoCollectorTrait for StunInfoCollector {
     ) -> Result<SocketAddr, Error> {
         self.start_stun_routine();
 
-        let mut stun_servers = self
+        let cached_servers = self
             .udp_nat_test_result
             .read()
             .unwrap()
             .clone()
             .map(|x| x.collect_available_stun_server())
             .unwrap_or_default();
+        let had_cached = !cached_servers.is_empty();
+        let mut stun_servers = cached_servers;
 
-        if stun_servers.is_empty() {
-            // Resolve 1 IP per domain across up to 4 distinct STUN providers so racing the
-            // first 2 servers spans 2 independent providers instead of 2 IPs of one host.
+        // my_Remote Patch 13: always ensure >= 3 diverse STUN candidates across configured
+        // providers so high packet-loss / rate-limited cached IPs never exhaust the race.
+        if stun_servers.len() < 4 {
             let mut host_resolver =
                 HostResolverIter::new(self.stun_servers.read().unwrap().clone(), 1, false);
             while let Some(addr) = host_resolver.next().await {
-                stun_servers.push(addr);
+                if !stun_servers.contains(&addr) {
+                    stun_servers.push(addr);
+                }
                 if stun_servers.len() >= 4 {
                     break;
                 }
             }
         }
+
+        stun_servers = diversify_stun_servers_by_prefix(stun_servers);
 
         if stun_servers.is_empty() {
             return Err(Error::NotFound);
@@ -1096,36 +1141,41 @@ impl StunInfoCollectorTrait for StunInfoCollector {
 
         let mut client_builder = StunClientBuilder::new(udp.clone());
 
-        // my_Remote Patch 10c: race up to 2 STUN servers in parallel and return the first valid mapping
-        // (~15-30ms instead of stalling serially if the first server drops packets).
-        let mut race = JoinSet::new();
-        for &server in stun_servers.iter().take(2) {
-            let client = client_builder.new_stun_client(server);
-            race.spawn(async move { (server, client.bind_request(false, false).await) });
+        // Race up to 3 diverse STUN providers in parallel and return the first valid mapping.
+        if let Some(mapped) = race_stun_servers(&client_builder, &stun_servers[..stun_servers.len().min(3)]).await {
+            client_builder.stop().await;
+            return Ok(mapped);
         }
-        while let Some(res) = race.join_next().await {
-            if let Ok((_srv, Ok(ret))) = res {
-                if let Some(mapped_addr) = ret.mapped_socket_addr {
-                    race.abort_all();
+
+        // Fallback wave 1: race any remaining candidate servers.
+        if stun_servers.len() > 3 {
+            if let Some(mapped) = race_stun_servers(&client_builder, &stun_servers[3..]).await {
+                client_builder.stop().await;
+                return Ok(mapped);
+            }
+        }
+
+        // Fallback wave 2: if cached servers all dropped/rate-limited, resolve fresh IPs per domain.
+        if had_cached {
+            let mut fresh = Vec::new();
+            let mut host_resolver =
+                HostResolverIter::new(self.stun_servers.read().unwrap().clone(), 1, false);
+            while let Some(addr) = host_resolver.next().await {
+                if !stun_servers.contains(&addr) && !fresh.contains(&addr) {
+                    fresh.push(addr);
+                }
+                if fresh.len() >= 3 {
+                    break;
+                }
+            }
+            if !fresh.is_empty() {
+                if let Some(mapped) = race_stun_servers(&client_builder, &fresh).await {
                     client_builder.stop().await;
-                    return Ok(mapped_addr);
+                    return Ok(mapped);
                 }
             }
         }
-        for server in stun_servers.iter().skip(2) {
-            let Ok(ret) = client_builder
-                .new_stun_client(*server)
-                .bind_request(false, false)
-                .await
-            else {
-                tracing::warn!(?server, "stun bind request failed");
-                continue;
-            };
-            if let Some(mapped_addr) = ret.mapped_socket_addr {
-                client_builder.stop().await;
-                return Ok(mapped_addr);
-            }
-        }
+
         client_builder.stop().await;
 
         Err(Error::NotFound)
@@ -1178,6 +1228,60 @@ impl StunInfoCollectorTrait for StunInfoCollector {
         self.public_ipv6.store(None);
         self.update_stun_info();
     }
+}
+
+/// Reorder STUN server addresses so servers from distinct `/16` IPv4 prefixes come first,
+/// maximizing provider diversity during parallel port-mapping races.
+fn diversify_stun_servers_by_prefix(servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut primary = Vec::with_capacity(servers.len());
+    let mut secondary = Vec::new();
+    let mut seen_prefixes = BTreeSet::new();
+    for addr in servers {
+        let prefix = match addr.ip() {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Some((o[0], o[1]))
+            }
+            IpAddr::V6(_) => None,
+        };
+        if let Some(p) = prefix {
+            if seen_prefixes.insert(p) {
+                primary.push(addr);
+            } else {
+                secondary.push(addr);
+            }
+        } else {
+            primary.push(addr);
+        }
+    }
+    primary.extend(secondary);
+    primary
+}
+
+async fn race_stun_servers(
+    client_builder: &StunClientBuilder,
+    servers: &[SocketAddr],
+) -> Option<SocketAddr> {
+    let mut race = JoinSet::new();
+    for &server in servers {
+        let client = client_builder.new_stun_client(server);
+        race.spawn(async move { (server, client.bind_request(false, false).await) });
+    }
+    while let Some(res) = race.join_next().await {
+        match res {
+            Ok((_srv, Ok(ret))) => {
+                if let Some(mapped_addr) = ret.mapped_socket_addr {
+                    race.abort_all();
+                    return Some(mapped_addr);
+                }
+            }
+            Ok((server, Err(_))) => {
+                tracing::debug!(?server, "stun bind request failed during parallel race");
+            }
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 impl StunInfoCollector {
@@ -1808,5 +1912,25 @@ mod tests {
         assert!(cleared.public_ip.is_empty());
         assert_eq!(cleared.udp_nat_type, NatType::Unknown as i32);
         assert_eq!(cleared.tcp_nat_type, NatType::Unknown as i32);
+    }
+
+    #[test]
+    fn diversify_stun_servers_spreads_providers_before_duplicates() {
+        let input: Vec<SocketAddr> = vec![
+            "111.206.174.2:3478".parse().unwrap(),
+            "111.206.174.3:3478".parse().unwrap(),
+            "106.12.71.140:3478".parse().unwrap(),
+            "175.6.157.107:3478".parse().unwrap(),
+        ];
+        let out = diversify_stun_servers_by_prefix(input);
+        assert_eq!(
+            out,
+            vec![
+                "111.206.174.2:3478".parse().unwrap(),
+                "106.12.71.140:3478".parse().unwrap(),
+                "175.6.157.107:3478".parse().unwrap(),
+                "111.206.174.3:3478".parse().unwrap(),
+            ]
+        );
     }
 }

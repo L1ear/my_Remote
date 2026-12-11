@@ -325,6 +325,52 @@ fn windows_iface_meta(if_index: u32) -> (String, u32, bool) {
     (desc, row.dwType, is_oper_up)
 }
 
+#[cfg(target_os = "windows")]
+fn windows_default_gateway_if_indices() -> std::collections::HashSet<u32> {
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetIpForwardTable, MIB_IPFORWARDROW, MIB_IPFORWARDTABLE,
+    };
+
+    let mut indices = std::collections::HashSet::new();
+    let mut size: u32 = 0;
+    let first = unsafe { GetIpForwardTable(None, &mut size, false) };
+    if first != ERROR_INSUFFICIENT_BUFFER.0 && first != NO_ERROR.0 {
+        return indices;
+    }
+    if (size as usize) < std::mem::size_of::<MIB_IPFORWARDTABLE>() {
+        return indices;
+    }
+
+    let words = (size as usize).div_ceil(std::mem::size_of::<u32>());
+    let mut buf = vec![0u32; words];
+    let ret = unsafe {
+        GetIpForwardTable(
+            Some(buf.as_mut_ptr().cast::<MIB_IPFORWARDTABLE>()),
+            &mut size,
+            false,
+        )
+    };
+    if ret != NO_ERROR.0 {
+        return indices;
+    }
+
+    let table_ptr = buf.as_ptr().cast::<MIB_IPFORWARDTABLE>();
+    let count = unsafe { (*table_ptr).dwNumEntries as usize };
+    let header_bytes = std::mem::offset_of!(MIB_IPFORWARDTABLE, table);
+    let max_entries =
+        (size as usize).saturating_sub(header_bytes) / std::mem::size_of::<MIB_IPFORWARDROW>();
+    let safe_count = count.min(max_entries);
+    let rows_ptr = unsafe { std::ptr::addr_of!((*table_ptr).table).cast::<MIB_IPFORWARDROW>() };
+    for i in 0..safe_count {
+        let row = unsafe { &*rows_ptr.add(i) };
+        if row.dwForwardDest == 0 && row.dwForwardMask == 0 && row.dwForwardIfIndex > 0 {
+            indices.insert(row.dwForwardIfIndex);
+        }
+    }
+    indices
+}
+
 #[allow(dead_code)]
 static PRIMARY_PHYS_IFACE_CACHE: std::sync::OnceLock<
     std::sync::Mutex<(
@@ -456,6 +502,7 @@ pub fn primary_physical_ipv4_iface_with_index() -> Option<(String, u32, std::net
 
     #[cfg(target_os = "windows")]
     let chosen = {
+        let default_gw_indices = windows_default_gateway_if_indices();
         let mut best: Option<(i32, String, u32, std::net::Ipv4Addr)> = None;
         if let Ok(ifaces) = SystemNetworkInterface::show() {
             for iface in ifaces {
@@ -476,17 +523,22 @@ pub fn primary_physical_ipv4_iface_with_index() -> Option<(String, u32, std::net
                 if !has_nonzero_mac {
                     continue;
                 }
+                let has_default_gw = default_gw_indices.contains(&iface.index);
                 for addr in iface.addr {
                     let SystemAddr::V4(v4) = addr else { continue };
                     if is_ignored_ipv4(v4.ip) {
                         continue;
                     }
-                    // Prefer wired Ethernet (6) over Wi-Fi (71) over others
-                    let score = match if_type {
+                    // Prefer physical adapters with a default IPv4 gateway (+50),
+                    // then wired Ethernet (6) over Wi-Fi (71) over others.
+                    let mut score = match if_type {
                         6 => 100,
                         71 => 80,
                         _ => 50,
                     };
+                    if has_default_gw {
+                        score += 50;
+                    }
                     if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
                         best = Some((score, iface.name.clone(), iface.index, v4.ip));
                     }
@@ -695,6 +747,7 @@ impl IPCollector {
             let cached_ip_list = self.cached_ip_list.clone();
             let initial = Self::do_collect_local_ip_addrs(self.net_ns.clone()).await;
             let mut last_iface_v4s = sorted_ipv4_addrs(&initial.interface_ipv4s);
+            let mut last_net_epoch = network_change_epoch();
             *cached_ip_list.write().await = initial;
             let net_ns = self.net_ns.clone();
             let stun_info_collector = self.stun_info_collector.clone();
@@ -703,7 +756,10 @@ impl IPCollector {
                 loop {
                     let latest_local = Self::do_collect_local_ip_addrs(net_ns.clone()).await;
                     let cur_iface_v4s = sorted_ipv4_addrs(&latest_local.interface_ipv4s);
-                    let network_changed = cur_iface_v4s != last_iface_v4s;
+                    let cur_net_epoch = network_change_epoch();
+                    let iface_list_changed = cur_iface_v4s != last_iface_v4s;
+                    let external_epoch_changed = cur_net_epoch != last_net_epoch;
+                    let network_changed = iface_list_changed || external_epoch_changed;
 
                     if network_changed {
                         let old_ips: Vec<std::net::Ipv4Addr> = last_iface_v4s
@@ -719,10 +775,16 @@ impl IPCollector {
                         tracing::warn!(
                             ?old_ips,
                             ?new_ips,
-                            "my_Remote Patch 12a: local IPv4 interfaces changed, invalidating NIC/STUN caches"
+                            external_epoch_changed,
+                            "my_Remote Patch 12a/13: physical network changed, invalidating NIC/STUN caches"
                         );
                         last_iface_v4s = cur_iface_v4s;
-                        notify_network_changed();
+                        // Avoid double-bumping epoch if an external OS watcher already bumped it.
+                        last_net_epoch = if external_epoch_changed {
+                            cur_net_epoch
+                        } else {
+                            notify_network_changed()
+                        };
                         stun_info_collector.on_network_changed();
                         // Overwrite cached_ip_list immediately with fresh local NICs and cleared public IPs
                         *cached_ip_list.write().await = latest_local;

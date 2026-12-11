@@ -68,6 +68,15 @@
   - Patch 12d：配置了 UDP STUN 时禁止 `get_stun_info()` 在 `udp_public_ips` 为空时回退合并海外 TCP STUN，且 `get_udp_port_mapping_with_socket` 跨不同 STUN 域名各取 1 IP 竞速。
   - Patch 12e：`bind_device = true` 时优先注入当前主物理网卡 IPv4，若切换瞬间无任何可用物理 IPv4 则拒绝非回环连接回退默认路由，彻底杜绝漏进 Clash TUN。
 
+## Patch 13：`easytier/src/common/{network,stun}.rs`（联动 `my-remote-net/src/{net_watch,nic_filter}.rs`）— 消除 OS 路由噪声误杀打洞监听、STUN 多厂商容错与 Windows 默认网关加权
+- **实测问题**：
+  1. `v0.15.5` 引入的 `net_watch` 直接监听原始内核路由事件并在未过滤 `RTM_MISS`/ARP/虚拟网卡变更且未校验物理出口指纹的情况下调用 `notify_network_changed()`，导致 macOS 每 0.25~3s 飙升 `NETWORK_CHANGE_EPOCH`（8 分钟 848 次），持续处决正在使用的 `UdpHolePunchListener` 并导致 Symmetric 端（如 Windows）陷入 `failed to find listener` 与每轮换端口死循环、无法完成 P2P 打洞；Windows/Linux 也存在虚拟网卡与参数更新误触发风险。
+  2. `StunInfoCollector::get_udp_port_mapping_with_socket` 当缓存仅有 1~2 个高丢包/限速 STUN IP 时不会补充解析其他 STUN 域名，`StunClient::bind_request` 背靠背 0ms 双发易撞限速，导致创建打洞监听频繁在 760ms 报 `Not found`。
+  3. Windows 端 `primary_physical_ipv4_iface_with_index` 未加权默认 IPv4 网关接口，存在多有线/仅局域网口压过带外网网关 Wi-Fi 口的风险。
+- **修复内容**：
+  - Patch 13a：`IPCollector` 同步感知外部 `NETWORK_CHANGE_EPOCH` 变更（配合 `net_watch` 物理出口指纹校验后零误报），确保真实切网/切网关时同步触发 `StunInfoCollector::on_network_changed()` 且避免重复递增代际号；Windows `primary_physical_ipv4_iface_with_index` 通过 `GetIpForwardTable` 对默认路由物理接口加权 `+50`。
+  - Patch 13b：`StunClient::bind_request` 改为首包立发 + 220ms 错峰重传（正常场景减少 50% STUN 发包，容错 `RecvError::Lagged`）；`get_udp_port_mapping_with_socket` 始终补充解析至多 4 个跨域名候选、按 `/16` 前缀打散厂商顺序并发竞速 3 路，全超时后自动补解析新 IP 兜底。
+
 ---
 
 ## 查看全部补丁差异

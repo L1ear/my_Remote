@@ -99,6 +99,240 @@ pub fn select_best_physical_nic() -> Result<NicInfo> {
         .ok_or_else(|| anyhow!("未找到可用的真实物理 IPv4 出口网卡"))
 }
 
+/// 真实物理 IPv4 网络出口指纹（用于判断 OS 网络变更事件是否真的改变了物理网卡/IP/默认网关）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PhysicalNetworkFingerprint {
+    /// 已排序去重的物理 IPv4 网卡：(if_index, name, ipv4, has_gateway)
+    pub physical_v4_nics: Vec<(u32, String, Ipv4Addr, bool)>,
+    /// 已排序去重的物理默认 IPv4 网关：(if_index, gateway_ipv4)
+    pub default_v4_gateways: Vec<(u32, Ipv4Addr)>,
+}
+
+/// 采样当前真实物理 IPv4 网络出口指纹（忽略虚拟/代理/TUN/Loopback/APIPA 网卡）。
+pub fn capture_physical_network_fingerprint() -> PhysicalNetworkFingerprint {
+    let mut fp = capture_physical_network_fingerprint_platform();
+    fp.physical_v4_nics.sort();
+    fp.physical_v4_nics.dedup();
+    fp.default_v4_gateways.sort();
+    fp.default_v4_gateways.dedup();
+    fp
+}
+
+#[cfg(windows)]
+fn capture_physical_network_fingerprint_platform() -> PhysicalNetworkFingerprint {
+    use ipconfig::{IfType, OperStatus};
+    use std::net::IpAddr;
+
+    let Ok(adapters) = ipconfig::get_adapters() else {
+        return PhysicalNetworkFingerprint::default();
+    };
+    let ipv4_index_map = windows_ipv4_if_index_map();
+    let mut fp = PhysicalNetworkFingerprint::default();
+
+    for adapter in adapters {
+        if adapter.oper_status() != OperStatus::IfOperStatusUp {
+            continue;
+        }
+        let if_type = adapter.if_type();
+        if matches!(if_type, IfType::Tunnel | IfType::SoftwareLoopback) {
+            continue;
+        }
+        let name = adapter.friendly_name().to_string();
+        let desc = adapter.description().to_string();
+        if detect_virtual_keyword(&name, &desc).is_some() {
+            continue;
+        }
+        let alias_if_index = windows_resolve_if_index_by_alias(&name);
+        let fallback_v6_index = adapter.ipv6_if_index();
+        let v4_gateways: Vec<Ipv4Addr> = adapter
+            .gateways()
+            .iter()
+            .filter_map(|g| match *g {
+                IpAddr::V4(gw) if !gw.is_unspecified() && classify_ipv4(gw).is_none() => Some(gw),
+                _ => None,
+            })
+            .collect();
+        let has_gateway = !v4_gateways.is_empty();
+
+        let mut adapter_if_index = 0u32;
+        for ip in adapter.ip_addresses() {
+            let IpAddr::V4(v4) = *ip else { continue };
+            if classify_ipv4(v4).is_some() {
+                continue;
+            }
+            let if_index = ipv4_index_map
+                .get(&v4)
+                .copied()
+                .filter(|&idx| idx > 0)
+                .or(alias_if_index)
+                .unwrap_or(fallback_v6_index);
+            if if_index == 0 {
+                continue;
+            }
+            adapter_if_index = if_index;
+            fp.physical_v4_nics
+                .push((if_index, name.clone(), v4, has_gateway));
+        }
+
+        if adapter_if_index > 0 {
+            for gw in v4_gateways {
+                fp.default_v4_gateways.push((adapter_if_index, gw));
+            }
+        }
+    }
+
+    fp
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_default_route_output(text: &str) -> Option<(String, Ipv4Addr)> {
+    let mut iface = None;
+    let mut gw = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("interface:") {
+            let dev = rest.trim();
+            if !dev.is_empty() {
+                iface = Some(dev.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("gateway:") {
+            if let Ok(ip) = rest.trim().parse::<Ipv4Addr>() {
+                if !ip.is_unspecified() && classify_ipv4(ip).is_none() {
+                    gw = Some(ip);
+                }
+            }
+        }
+    }
+    let dev = iface?;
+    let ip = gw?;
+    if is_unix_virtual_iface_name(&dev) {
+        return None;
+    }
+    Some((dev, ip))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_route_default_gateways(text: &str) -> Vec<(String, Ipv4Addr)> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let iface = cols[0];
+        let dest = cols[1];
+        let gw_hex = cols[2];
+        let flags = u32::from_str_radix(cols[3], 16).unwrap_or(0);
+        // RTF_UP (0x1) | RTF_GATEWAY (0x2)
+        if dest != "00000000" || (flags & 0x3) != 0x3 || is_unix_virtual_iface_name(iface) {
+            continue;
+        }
+        if let Ok(raw) = u32::from_str_radix(gw_hex, 16) {
+            let ip = Ipv4Addr::from(raw.to_ne_bytes());
+            if !ip.is_unspecified() && classify_ipv4(ip).is_none() {
+                out.push((iface.to_string(), ip));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(unix, test))]
+fn is_unix_virtual_iface_name(name: &str) -> bool {
+    if detect_virtual_keyword(name, "").is_some() {
+        return true;
+    }
+    [
+        "lo", "tun", "tap", "br-", "bridge", "veth", "virbr", "awdl", "llw", "gif", "stf",
+        "anpi", "nan", "wg",
+    ]
+    .iter()
+    .any(|pfx| name.starts_with(pfx))
+}
+
+#[cfg(unix)]
+fn capture_physical_network_fingerprint_platform() -> PhysicalNetworkFingerprint {
+    use std::ffi::CString;
+    use std::net::IpAddr;
+
+    let mut fp = PhysicalNetworkFingerprint::default();
+    let Ok(addrs) = if_addrs::get_if_addrs() else {
+        return fp;
+    };
+
+    for iface in addrs {
+        let IpAddr::V4(v4) = iface.addr.ip() else {
+            continue;
+        };
+        if classify_ipv4(v4).is_some() {
+            continue;
+        }
+        let name = iface.name;
+        if is_unix_virtual_iface_name(&name) {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new(&format!("/sys/class/net/{name}/tun_flags")).exists() {
+            continue;
+        }
+        let if_index = CString::new(name.as_str())
+            .ok()
+            .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+            .unwrap_or(0);
+        if if_index == 0 {
+            continue;
+        }
+        let has_gateway = unix_iface_has_scoped_gateway(&name, if_index, v4);
+        fp.physical_v4_nics.push((if_index, name, v4, has_gateway));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "default"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some((dev, gw)) = parse_macos_default_route_output(&text) {
+                    let idx = CString::new(dev.as_str())
+                        .ok()
+                        .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+                        .unwrap_or(0);
+                    if idx > 0 {
+                        fp.default_v4_gateways.push((idx, gw));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/net/route") {
+            for (dev, gw) in parse_linux_proc_route_default_gateways(&text) {
+                if std::path::Path::new(&format!("/sys/class/net/{dev}/tun_flags")).exists() {
+                    continue;
+                }
+                let idx = CString::new(dev.as_str())
+                    .ok()
+                    .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+                    .unwrap_or(0);
+                if idx > 0 {
+                    fp.default_v4_gateways.push((idx, gw));
+                }
+            }
+        }
+    }
+
+    fp
+}
+
+#[cfg(not(any(windows, unix)))]
+fn capture_physical_network_fingerprint_platform() -> PhysicalNetworkFingerprint {
+    PhysicalNetworkFingerprint::default()
+}
+
 #[cfg(windows)]
 fn windows_ipv4_if_index_map() -> std::collections::HashMap<Ipv4Addr, u32> {
     use std::collections::HashMap;
@@ -430,6 +664,44 @@ mod tests {
         assert!(classify_ipv4(Ipv4Addr::new(192, 168, 1, 10)).is_none());
         assert!(detect_virtual_keyword("Meta", "Clash TUN").is_some());
         assert!(detect_virtual_keyword("Ethernet", "Realtek PCIe GbE").is_none());
+    }
+
+    #[test]
+    fn parse_macos_default_route_ignores_virtual_and_extracts_physical_gw() {
+        let physical = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.168.1.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+        assert_eq!(
+            parse_macos_default_route_output(physical),
+            Some(("en0".to_string(), Ipv4Addr::new(192, 168, 1, 1)))
+        );
+
+        let tun = "\
+    gateway: 198.18.0.1
+  interface: utun4
+";
+        assert_eq!(parse_macos_default_route_output(tun), None);
+    }
+
+    #[test]
+    fn parse_linux_proc_route_extracts_physical_default_gateways() {
+        let gw_hex = format!("{:08X}", u32::from_ne_bytes([192, 168, 1, 1]));
+        let tun_hex = format!("{:08X}", u32::from_ne_bytes([198, 18, 0, 1]));
+        let sample = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             eth0\t00000000\t{gw_hex}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+             tun0\t00000000\t{tun_hex}\t0003\t0\t0\t50\t00000000\t0\t0\t0\n\
+             eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+        );
+        assert_eq!(
+            parse_linux_proc_route_default_gateways(&sample),
+            vec![("eth0".to_string(), Ipv4Addr::new(192, 168, 1, 1))]
+        );
     }
 
     #[cfg(windows)]
