@@ -118,10 +118,11 @@ fn android_download_uses_releases_unless_an_https_url_is_provided() {
 }
 
 fn canvas_rgba(light: bool) -> (u8, u8, u8, u8) {
+    // 与 hub.html 的 `--canvas` 保持一致，避免首帧底色闪烁
     if light {
-        (255, 255, 255, 255) // #FFFFFF Apple systemBackground
+        (246, 247, 249, 255) // #F6F7F9
     } else {
-        (28, 28, 30, 255) // #1C1C1E Apple systemBackground (dark)
+        (30, 30, 33, 255) // #1E1E21
     }
 }
 

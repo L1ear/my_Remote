@@ -288,6 +288,65 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert!(html.contains("data:image/svg+xml;base64,"));
 }
 
+/// 将主工作台 Hub 在多种典型状态下的首帧 HTML 导出到 `UI_SNAPSHOT_DIR/hub_*.html`，
+/// 供无头浏览器截图做视觉回归（未设置环境变量时直接跳过）。
+#[test]
+fn hub_html_preview_dump() {
+    let Ok(out_dir) = std::env::var("UI_SNAPSHOT_DIR") else {
+        return;
+    };
+    let out_dir = Path::new(&out_dir);
+    std::fs::create_dir_all(out_dir).unwrap();
+
+    let dump = |name: &str, snap: &EngineUiSnapshot, light: bool| {
+        let payload = ipc::build_hub_payload(
+            snap,
+            if light {
+                state::ThemeMode::Light
+            } else {
+                state::ThemeMode::Dark
+            },
+            light,
+            theme::AccentPreset::Blue,
+            false,
+            true,
+        );
+        let html = webview_hub::render_initial_hub_html(&payload);
+        std::fs::write(out_dir.join(format!("hub_{name}.html")), html).unwrap();
+    };
+
+    let populated = mock_populated_snapshot();
+    dump("devices_light", &populated, true);
+    dump("devices_dark", &populated, false);
+
+    let mut connected = mock_populated_snapshot();
+    connected.session_status = SessionStatus::Connected(mock_connected_info());
+    connected.update_status = UpdateStatus::Downloading {
+        version: "0.16.0".into(),
+        downloaded: 18 * 1024 * 1024,
+        total: 42 * 1024 * 1024,
+    };
+    dump("connected_light", &connected, true);
+
+    let mut empty = mock_populated_snapshot();
+    empty.config.network_name.clear();
+    empty.config.network_secret.clear();
+    empty.config.saved_peers.clear();
+    empty.peers.clear();
+    empty.mesh_status = MeshStatus::Stopped;
+    dump("empty_light", &empty, true);
+
+    let mut connecting = mock_populated_snapshot();
+    connecting.session_status = SessionStatus::Connecting {
+        target_name: "STUDIO-4K".to_string(),
+        target_ip: "10.126.126.2".to_string(),
+        stage: "正在触发按需 P2P 打洞并建立加密连接…".to_string(),
+        stage_kind: ConnectStage::PunchingP2p,
+        assisted: false,
+    };
+    dump("connecting_dark", &connecting, false);
+}
+
 #[test]
 fn web_ipc_commands_deserialize_all_variants() {
     let cmds = [
