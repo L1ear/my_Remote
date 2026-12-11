@@ -1069,10 +1069,25 @@ fn parse_linux_fehbg(contents: &str) -> Option<PathBuf> {
     None
 }
 
+/// 解析 `#RRGGBB` 十六进制纯色壁纸（如 GNOME `primary-color` 返回 `'#2c001e'`）
+#[cfg(any(target_os = "linux", test))]
+fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
+    let s = raw.trim().trim_matches('\'').trim_matches('"');
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
 #[cfg(target_os = "linux")]
 mod linux_wallpaper {
     use super::{
-        parse_file_url_to_path, parse_linux_fehbg, parse_linux_plasma_wallpaper, WallpaperSource,
+        parse_file_url_to_path, parse_hex_rgb, parse_linux_fehbg, parse_linux_plasma_wallpaper,
+        WallpaperSource,
     };
     use anyhow::{anyhow, Result};
     use std::path::PathBuf;
@@ -1142,6 +1157,19 @@ mod linux_wallpaper {
                             return Ok(WallpaperSource::File(p));
                         }
                     }
+                }
+            }
+        }
+
+        // 5. GNOME / Cinnamon / MATE 纯色桌面背景兜底
+        for schema in [
+            "org.gnome.desktop.background",
+            "org.cinnamon.desktop.background",
+            "org.mate.background",
+        ] {
+            if let Some(val) = run_cmd("gsettings", &["get", schema, "primary-color"]) {
+                if let Some(rgb) = parse_hex_rgb(&val) {
+                    return Ok(WallpaperSource::SolidColor(rgb));
                 }
             }
         }
@@ -1275,6 +1303,8 @@ mod tests {
             parse_linux_fehbg("#!/bin/sh\nfeh --no-fehbg --bg-fill '/home/u/bg.jpg'\n"),
             Some(PathBuf::from("/home/u/bg.jpg"))
         );
+        assert_eq!(parse_hex_rgb("'#2c001e'"), Some([0x2c, 0x00, 0x1e]));
+        assert_eq!(parse_hex_rgb("#fff"), None);
     }
 
     #[test]
