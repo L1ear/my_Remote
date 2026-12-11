@@ -85,6 +85,16 @@
   - 将 `UdpSocketArray` 接收缓冲扩大至 2048 字节、忽略瞬态 `10054`/`10040`/`WouldBlock`/`Interrupted` 错误、为 Windows 回退套接字补齐 `disable_connection_reset`、`prepare_udp_array` 自动补足缺失套接字并在 0 套接字发送时报错重建，同时在 `sym_to_cone punch attempt` 日志中输出 `active_sockets`。
   - 恢复第 0 轮 150ms `try_direct_connect` 探测（不因 `PortRestricted` 跳过），使对称 NAT 面对开启 UPnP/IGD 映射的对端可 1-RTT 秒连。
 
+## Patch 15：`easytier/src/connector/udp_hole_punch/{sym_to_cone,mod,common}.rs` — 素数步长梳状探测（71 步长）+ 企业防火墙 IPS 友好限速与冷却退避
+- **实测问题**：
+  1. 企业防火墙 / 运营商 PBA-CGNAT 为每个目标 IP 维护独立 `+1` 连续端口计数器（实测同目标连续 5 个 socket 分配 `17971..17975`，而不同目标分布于 `2836` / `3766` / `17970`）；原版 Round 0/1 向 STUN 观测端口上下扫 800 包必然扑空，Round 2 起以 `2×700=1400` 包/0.9s 的高突发随机盲扫不仅平均需 2,000~5,000 包才命中，还极易触发企业防火墙 UDP 端口扫描 IPS 动态拉黑，且 24s 固定退避不断刷新 IPS 封禁计时器导致永久失联。
+- **修复内容**：
+  - `PunchSymToConeHoleServer` 将探测序列表重构为**素数步长 71 梳状陪集**（`< 84` 个并发 socket，陪集间按黄金分割步长 37 均匀分散、陪集内随机打乱防特征识别，且 Coset 0 优先覆盖热点段 `1024..=24000`）：
+    - Round 0 仅发 **340 包（~0.38s）**即在数学上 **100% 必中** `1024..=24000` 内任意 84 端口连续块；
+    - Round 0–2 累计仅 **920 包（<2s）**即 **100% 覆盖全部 `1024..=65535`** 连续块（同时对纯随机对称 NAT 保持完全相同的生日攻击命中率）；
+  - 仅在 `span <= 400` 的共享紧池启用静态边缘带，宽跨度按目标 IP 分配 NAT 直接进入 Round 0 梳状探测；
+  - `send_punch_packet_hard_sym` 改为单趟轻柔 900 pps 限速、远端监听端口变化或超时时重置 `port_idx = 0`，并将长尾退避扩展至 `45s / 90s / 180s` 避免持续刷新企业 IPS 黑名单。
+
 ---
 
 ## 查看全部补丁差异

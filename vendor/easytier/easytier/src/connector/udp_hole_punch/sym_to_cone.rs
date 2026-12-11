@@ -1,6 +1,5 @@
 use std::{
     net::Ipv4Addr,
-    ops::{Div, Mul},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -38,6 +37,57 @@ use crate::{
 use super::common::{PunchHoleServerCommon, UdpNatType, UdpSocketArray};
 
 const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
+/// Prime stride < UDP_ARRAY_SIZE_FOR_HARD_SYM (84) so every contiguous 84-port block
+/// `[P ..= P + 83]` (e.g. per-destination `+1` enterprise/CGNAT allocators) is mathematically
+/// guaranteed to intersect Coset 0 (`<= 324` probes for `1024..=24000`, `<= 909` for `1024..=65535`),
+/// while preserving identical birthday-paradox odds against purely random Symmetric NATs.
+const HARD_SYM_COMB_STRIDE: usize = 71;
+const HARD_SYM_HOT_LOW_PORT_MAX: u16 = 24_000;
+
+/// Build a full bijection of `1..=65535` organized as maximally-dispersed prime-strided cosets:
+/// - Coset 0 (`offset = 0`): shuffled `{1024..=24000}` first (`<= 324` ports), then shuffled `{24001..=65535}` (`<= 585` ports);
+/// - Cosets `1..71`: golden-ratio-stepped offsets `(i * 37) % 71`, each shuffled internally so traffic never looks like a linear scan;
+/// - Privileged ports `1..1024` appended last (shuffled) to preserve a full `1..=65535` bijection.
+pub(crate) fn build_strided_comb_ports(stride: usize) -> Vec<u16> {
+    let mut rng = rand::thread_rng();
+    let mut result = Vec::with_capacity(65_535);
+    // Step 37 is coprime to 71 (~0.521), placing Coset 1 at the exact midpoint between Coset 0 points.
+    let offset_step = if stride == 71 { 37 } else { 1 };
+
+    for coset_idx in 0..stride {
+        let offset = (coset_idx * offset_step) % stride;
+        let mut hot_low = Vec::new();
+        let mut upper = Vec::new();
+        let mut port = 1024usize + offset;
+        while port <= 65_535 {
+            let p = port as u16;
+            if p <= HARD_SYM_HOT_LOW_PORT_MAX {
+                hot_low.push(p);
+            } else {
+                upper.push(p);
+            }
+            port += stride;
+        }
+        hot_low.shuffle(&mut rng);
+        upper.shuffle(&mut rng);
+        result.extend(hot_low);
+        result.extend(upper);
+    }
+
+    let mut privileged: Vec<u16> = (1..1024).collect();
+    privileged.shuffle(&mut rng);
+    result.extend(privileged);
+    result
+}
+
+pub(crate) fn hard_sym_round_probe_budget(round: u32) -> usize {
+    match round {
+        0 => 340, // covers 100% of Coset 0 hot range 1024..=24000 (324 ports) in ~0.38s
+        1 => 300, // covers first half of Coset 0 upper range 24001..=65535
+        2 => 280, // completes 100% of Coset 0 across all 1024..=65535 (total 920 >= 909)
+        _ => 180, // gentle IPS-safe sweep of Cosets 1..70
+    }
+}
 
 pub(crate) struct PunchSymToConeHoleServer {
     common: Arc<PunchHoleServerCommon>,
@@ -47,8 +97,7 @@ pub(crate) struct PunchSymToConeHoleServer {
 
 impl PunchSymToConeHoleServer {
     pub(crate) fn new(common: Arc<PunchHoleServerCommon>) -> Self {
-        let mut shuffled_port_vec: Vec<u16> = (1..=65535).collect();
-        shuffled_port_vec.shuffle(&mut rand::thread_rng());
+        let shuffled_port_vec = build_strided_comb_ports(HARD_SYM_COMB_STRIDE);
 
         Self {
             common,
@@ -166,34 +215,25 @@ impl PunchSymToConeHoleServer {
 
         let transaction_id = request.transaction_id;
         let last_port_index = request.port_index as usize;
+        let max_packets = hard_sym_round_probe_budget(request.round);
 
-        let round = std::cmp::max(request.round, 1);
+        // my_Remote Patch 15: single gentle pass over prime-strided comb ports (900 pps) instead of
+        // 2x 700-port (1400-pkt) bursts that tripped enterprise firewall UDP port-scan IPS blacklists.
+        // Subsequent rounds sweep maximally-dispersed half-stride cosets for packet-loss resilience.
+        let next_port_index = send_symmetric_hole_punch_packet(
+            &self.shuffled_port_vec,
+            listener.clone(),
+            transaction_id,
+            &public_ips,
+            last_port_index,
+            max_packets,
+        )
+        .await
+        .with_context(|| "failed to send symmetric hole punch packet randomly")?;
 
-        // send max k1 packets if we are predicting the dst port
-        let max_k1: u32 = 180;
-        // send max k2 packets if we are sending to random port
-        let mut max_k2: u32 = rand::thread_rng().gen_range(600..800);
-        if round > 2 {
-            max_k2 = max_k2.mul(2).div(round).max(max_k1);
-        }
-
-        let mut next_port_index = 0;
-        for _ in 0..2 {
-            next_port_index = send_symmetric_hole_punch_packet(
-                &self.shuffled_port_vec,
-                listener.clone(),
-                transaction_id,
-                &public_ips,
-                last_port_index,
-                max_k2 as usize,
-            )
-            .await
-            .with_context(|| "failed to send symmetric hole punch packet randomly")?;
-        }
-
-        return Ok(SendPunchPacketHardSymResponse {
+        Ok(SendPunchPacketHardSymResponse {
             next_port_index: next_port_index as u32,
-        });
+        })
     }
 }
 
@@ -266,10 +306,12 @@ impl PunchSymToConeHoleClient {
         wlocked.take();
     }
 
-    /// Compute localized surgical port band `(base_port, width)` for early rounds of a
-    /// HardSymmetric NAT whose STUN ports fall in a bounded pool (`span <= 16_000`).
-    /// Returns `None` once the initial surgical rounds finish so later rounds run only
-    /// random birthday spray without re-flooding the same already-missed static bands.
+    /// Compute localized surgical port band `(base_port, width)` ONLY when STUN observations fall
+    /// in a tight shared pool (`span <= 400`, meaning all destinations share one nearby port counter).
+    /// When `span > 400` (e.g. per-destination `+1` corporate NATs where STUN server A is ~2800 and
+    /// STUN server B is ~9600), return `None` immediately so Round 0 runs the prime-strided comb
+    /// sweep (which guarantees 100% hit on ANY 84-port contiguous block in `1024..=24000` in ~0.38s
+    /// without wasting 800 packets shooting at unrelated STUN counters).
     pub(crate) fn localized_surgical_band(
         stun_info: &crate::proto::common::StunInfo,
         round: u32,
@@ -282,36 +324,17 @@ impl PunchSymToConeHoleClient {
             return None;
         }
         let span = stun_info.max_port - stun_info.min_port;
-        if span > 16_000 {
+        if span > 400 || round >= 2 {
             return None;
         }
         let min_p = stun_info.min_port as u16;
         let max_p = stun_info.max_port as u16;
         let band_width: u32 = 200;
-        if span <= 4_000 {
-            if round >= 4 {
-                return None;
-            }
-            let mid_p = min_p.saturating_add((max_p.saturating_sub(min_p)) / 2);
-            let band_base = match round {
-                0 => min_p.saturating_sub(40).max(1024),
-                1 => mid_p.saturating_sub(100).max(1024),
-                2 => max_p.saturating_sub(40).max(1024),
-                _ => min_p.saturating_sub(220).max(1024),
-            };
-            Some((band_base, band_width))
-        } else {
-            // Wide localized pool (4001..=16000): probe only the two STUN-anchored edges
-            // on rounds 0..=1 (<0.7s), then transition immediately to random birthday spray.
-            if round >= 2 {
-                return None;
-            }
-            let band_base = match round {
-                0 => min_p.saturating_sub(40).max(1024),
-                _ => max_p.saturating_sub(40).max(1024),
-            };
-            Some((band_base, band_width))
-        }
+        let band_base = match round {
+            0 => min_p.saturating_sub(40).max(1024),
+            _ => max_p.saturating_sub(40).max(1024),
+        };
+        Some((band_base, band_width))
     }
 
     async fn get_base_port_for_easy_sym(&self, my_nat_info: UdpNatType) -> Option<u16> {
@@ -521,6 +544,8 @@ impl PunchSymToConeHoleClient {
         dst_peer_id: PeerId,
         round: u32,
         last_port_idx: &mut usize,
+        last_remote_mapped: &mut Option<std::net::SocketAddr>,
+        comb_round: &mut u32,
         my_nat_info: UdpNatType,
         dst_nat_info: UdpNatType,
     ) -> Result<Option<Box<dyn Tunnel>>, anyhow::Error> {
@@ -588,9 +613,15 @@ impl PunchSymToConeHoleClient {
         }
 
         let remote_addr_std: std::net::SocketAddr = remote_mapped_addr.into();
+        if last_remote_mapped.as_ref() != Some(&remote_addr_std) {
+            *last_remote_mapped = Some(remote_addr_std);
+            *last_port_idx = 0;
+            *comb_round = 0;
+        }
         tracing::info!(
             ?dst_peer_id,
             round,
+            comb_round = *comb_round,
             remote_mapped = %remote_addr_std,
             ?public_ips,
             active_sockets = udp_array.socket_count(),
@@ -681,13 +712,14 @@ impl PunchSymToConeHoleClient {
         }
 
         let rpc_stub = self.get_rpc_stub(dst_peer_id).await;
+        let cur_comb_round = *comb_round;
         let punch_task =
             AbortOnDropHandle::new(tokio::spawn(Self::remote_send_hole_punch_packet_random(
                 rpc_stub,
                 remote_mapped_addr,
                 public_ips.clone(),
                 tid,
-                round,
+                cur_comb_round,
                 port_index,
             )));
         let ret_tunnel = Self::check_hole_punch_result(
@@ -710,8 +742,11 @@ impl PunchSymToConeHoleClient {
 
         if let Ok(Some(next_port_idx)) = punch_task_result {
             *last_port_idx = next_port_idx as usize;
+            *comb_round = comb_round.saturating_add(1);
         } else {
-            *last_port_idx = rand::random();
+            // On transient RPC timeout/error, restart from Coset 0 instead of jumping to a random index.
+            *last_port_idx = 0;
+            *comb_round = 0;
         }
 
         Ok(None)
@@ -898,23 +933,24 @@ pub mod tests {
     }
 
     #[test]
-    fn localized_surgical_band_does_not_repeat_after_initial_rounds() {
+    fn localized_surgical_band_only_runs_for_tight_shared_pool() {
         use super::PunchSymToConeHoleClient;
         use crate::proto::common::StunInfo;
 
         let tight = StunInfo {
             min_port: 2600,
-            max_port: 3600,
+            max_port: 2950,
             ..Default::default()
         };
-        for r in 0..4 {
-            assert!(
-                PunchSymToConeHoleClient::localized_surgical_band(&tight, r, true).is_some(),
-                "tight pool should run surgical band on round {}",
-                r
-            );
-        }
-        for r in [4, 5, 10, 99] {
+        assert_eq!(
+            PunchSymToConeHoleClient::localized_surgical_band(&tight, 0, true),
+            Some((2560, 200))
+        );
+        assert_eq!(
+            PunchSymToConeHoleClient::localized_surgical_band(&tight, 1, true),
+            Some((2910, 200))
+        );
+        for r in [2, 3, 10, 99] {
             assert!(
                 PunchSymToConeHoleClient::localized_surgical_band(&tight, r, true).is_none(),
                 "tight pool must stop repeating static surgical bands on round {}",
@@ -922,23 +958,17 @@ pub mod tests {
             );
         }
 
-        let wide = StunInfo {
-            min_port: 2769,
-            max_port: 10945,
+        // Per-destination `+1` corporate NATs report widely separated STUN ports (e.g. 2828 vs 9650);
+        // skip blind edge bands and go straight to Round-0 prime-strided comb sweep.
+        let per_dst_nat = StunInfo {
+            min_port: 2828,
+            max_port: 9650,
             ..Default::default()
         };
-        assert_eq!(
-            PunchSymToConeHoleClient::localized_surgical_band(&wide, 0, true),
-            Some((2729, 200))
-        );
-        assert_eq!(
-            PunchSymToConeHoleClient::localized_surgical_band(&wide, 1, true),
-            Some((10905, 200))
-        );
-        for r in [2, 3, 4, 42] {
+        for r in [0, 1, 2, 42] {
             assert!(
-                PunchSymToConeHoleClient::localized_surgical_band(&wide, r, true).is_none(),
-                "wide pool must switch to random spray by round {}",
+                PunchSymToConeHoleClient::localized_surgical_band(&per_dst_nat, r, true).is_none(),
+                "wide per-dst-IP NAT must skip static STUN edge bands on round {}",
                 r
             );
         }
@@ -950,5 +980,48 @@ pub mod tests {
         };
         assert!(PunchSymToConeHoleClient::localized_surgical_band(&unbounded, 0, true).is_none());
         assert!(PunchSymToConeHoleClient::localized_surgical_band(&tight, 0, false).is_none());
+    }
+
+    #[test]
+    fn strided_comb_ports_guarantees_100pct_hit_on_every_84_port_contiguous_block() {
+        use super::{
+            HARD_SYM_COMB_STRIDE, HARD_SYM_HOT_LOW_PORT_MAX, UDP_ARRAY_SIZE_FOR_HARD_SYM,
+            build_strided_comb_ports, hard_sym_round_probe_budget,
+        };
+        use std::collections::HashSet;
+
+        let ports = build_strided_comb_ports(HARD_SYM_COMB_STRIDE);
+        assert_eq!(ports.len(), 65_535);
+        let all_set: HashSet<u16> = ports.iter().copied().collect();
+        assert_eq!(all_set.len(), 65_535, "must be a full bijection of 1..=65535");
+        assert!(!all_set.contains(&0));
+
+        let r0_budget = hard_sym_round_probe_budget(0);
+        let r0_set: HashSet<u16> = ports[..r0_budget].iter().copied().collect();
+        let max_hot_start = (HARD_SYM_HOT_LOW_PORT_MAX as usize) - (UDP_ARRAY_SIZE_FOR_HARD_SYM - 1);
+        for start in 1024..=max_hot_start {
+            let hit = (start..start + UDP_ARRAY_SIZE_FOR_HARD_SYM)
+                .any(|p| r0_set.contains(&(p as u16)));
+            assert!(
+                hit,
+                "Round 0 ({} probes) missed contiguous 84-port block starting at {}",
+                r0_budget, start
+            );
+        }
+
+        let r0_to_r2_budget = r0_budget
+            + hard_sym_round_probe_budget(1)
+            + hard_sym_round_probe_budget(2);
+        let coset0_set: HashSet<u16> = ports[..r0_to_r2_budget].iter().copied().collect();
+        let max_all_start = 65_535 - (UDP_ARRAY_SIZE_FOR_HARD_SYM - 1);
+        for start in 1024..=max_all_start {
+            let hit = (start..start + UDP_ARRAY_SIZE_FOR_HARD_SYM)
+                .any(|p| coset0_set.contains(&(p as u16)));
+            assert!(
+                hit,
+                "Rounds 0..=2 ({} probes) missed contiguous 84-port block starting at {}",
+                r0_to_r2_budget, start
+            );
+        }
     }
 }

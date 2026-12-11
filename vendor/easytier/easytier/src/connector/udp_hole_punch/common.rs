@@ -831,12 +831,10 @@ pub(crate) async fn send_symmetric_hole_punch_packet(
     max_packets: usize,
 ) -> Result<usize, Error> {
     tracing::debug!("sending paced symmetric hole punching packets");
-    // my_Remote Patch 12b: send 1 packet per port per pass (callers already run 2 spaced passes;
-    // the previous 2x2=4 duplication + 32-port/1ms burst hit >14k pps and tripped home-router/ISP
-    // UDP flood protection, dropping STUN and killing active P2P tunnels).
-    // Wall-clock rate pacing at ~1500 pps in 16-packet bursts stays gentle on routers while
-    // remaining immune to Windows 15.6ms timer granularity (400 pkts ~= 270ms).
-    const TARGET_PACKETS_PER_SEC: u64 = 1500;
+    // my_Remote Patch 12b + 15: gentle 900 pps wall-clock pacing (16-packet bursts) stays well
+    // below enterprise firewall UDP port-scan/flood thresholds while keeping a 340-port Round-0
+    // strided comb sweep under ~380ms and immune to Windows 15.6ms timer granularity.
+    const TARGET_PACKETS_PER_SEC: u64 = 900;
     const PACING_BATCH: usize = 16;
 
     let packet_bytes = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();

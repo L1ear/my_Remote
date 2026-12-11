@@ -341,11 +341,17 @@ impl UdpHoePunchConnectorData {
 
     #[tracing::instrument(skip(self))]
     async fn sym_to_cone(self: Arc<Self>, task_info: PunchTaskInfo) -> Result<(), Error> {
-        let mut backoff =
-            BackOff::new(vec![0, 150, 350, 700, 1500, 3000, 6000, 12000, 24000]);
+        // my_Remote Patch 15: fast early retries (0..12s) for strided comb sweep, then extend
+        // long tail up to 180s so enterprise firewall UDP port-scan IPS timers can cool down
+        // instead of being perpetually refreshed every 24s (demand retry still wakes in 2s).
+        let mut backoff = BackOff::new(vec![
+            0, 150, 350, 700, 1500, 3000, 6000, 12000, 24000, 45000, 90000, 180000,
+        ]);
         let retry_signal = self.peer_mgr.p2p_retry_notify();
         let mut round = 0;
-        let mut port_idx = rand::random();
+        let mut port_idx = 0usize;
+        let mut last_remote_mapped: Option<std::net::SocketAddr> = None;
+        let mut comb_round = 0u32;
 
         loop {
             backoff.sleep_for_next_backoff_or_retry(&retry_signal).await;
@@ -373,6 +379,8 @@ impl UdpHoePunchConnectorData {
                         task_info.dst_peer_id,
                         round,
                         &mut port_idx,
+                        &mut last_remote_mapped,
+                        &mut comb_round,
                         task_info.my_nat_type,
                         task_info.dst_nat_type,
                     )
