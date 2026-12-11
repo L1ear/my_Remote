@@ -407,168 +407,129 @@ body.t-dark .ta:focus{background:var(--inset)}
 .dcard.sel{box-shadow:0 0 0 2px var(--accent),0 8px 22px rgba(var(--accent-rgb),.16)}
 .dcard.sel:hover{box-shadow:0 0 0 2px var(--accent),0 10px 26px rgba(var(--accent-rgb),.2)}
 
-/* ================= 设备聚光灯：桌面预览舞台 =================
-   层级：舞台 (环境光) → 设备机身 (边框 + 支架/底座) → 屏幕 (快照 / 状态占位) → 玻璃 HUD */
-.spot{
-  --spot-rgb:var(--accent-rgb);
-  display:grid; grid-template-columns:minmax(0,1.65fr) minmax(250px,1fr);
-  border-radius:16px; background:var(--surface); box-shadow:var(--shadow-card); overflow:hidden; flex:none;
-  animation:spotIn .45s var(--ease);
+/* ================= 桌面预览卡片（全出血壁纸风格） ================= */
+.spot{display:flex;flex-direction:column;gap:12px;flex:none;animation:spotIn .35s var(--ease)}
+@keyframes spotIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.spot-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:0 2px}
+.spot-hl{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+.spot-pill{
+  display:inline-flex; align-items:center; gap:6px; height:24px; padding:0 10px; border-radius:999px;
+  background:#1C1C20; color:#fff; font-size:11.5px; font-weight:600; flex:none; white-space:nowrap;
 }
-@keyframes spotIn{from{opacity:0;transform:translateY(8px) scale(.995)}to{opacity:1;transform:none}}
-.spot-stage{
-  position:relative; isolation:isolate; overflow:hidden; aspect-ratio:16/10; min-height:230px; max-height:420px;
-  display:grid; place-items:center; padding:24px 30px 34px;
+body.t-dark .spot-pill{background:rgba(255,255,255,.11);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.1)}
+.spot-pill .dot{width:6px;height:6px;background:#34D399}
+.spot-pill.t-amber .dot{background:var(--amber)}
+.spot-pill.t-accent .dot{background:var(--accent)}
+.spot-nm{font-size:19px;font-weight:700;letter-spacing:-.02em;line-height:1.2;color:var(--text-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.spot-sub{font-size:12px;color:var(--text3);white-space:nowrap;display:inline-flex;align-items:center;gap:6px;flex:none}
+.spot-hr{display:flex;align-items:center;gap:8px;flex:none}
+.spot-meta{font-size:11.5px;color:var(--text3);white-space:nowrap}
+
+.spot-card{
+  border-radius:14px; background:var(--surface); box-shadow:var(--shadow-card); overflow:hidden;
+  transition:box-shadow .22s var(--ease);
+}
+.spot-card:hover{box-shadow:var(--shadow-hov)}
+.spot-canvas{
+  position:relative; width:100%; height:clamp(224px,33vh,320px); overflow:hidden; cursor:pointer;
   background:
-    radial-gradient(90% 70% at 50% 8%,rgba(var(--spot-rgb),.34),transparent 70%),
-    radial-gradient(60% 50% at 50% 110%,rgba(var(--spot-rgb),.22),transparent 70%),
-    linear-gradient(180deg,#171920,#0B0C10);
-  transition:background .8s var(--ease);
+    radial-gradient(85% 95% at 76% 72%,rgba(240,145,78,.62),transparent 65%),
+    radial-gradient(80% 85% at 22% 28%,rgba(124,140,196,.5),transparent 68%),
+    linear-gradient(135deg,#27324A 0%,#484260 52%,#7D534B 100%);
 }
-body.t-light .spot-stage{
+.spot[data-os="win"] .spot-canvas{
   background:
-    radial-gradient(90% 70% at 50% 8%,rgba(var(--spot-rgb),.26),transparent 70%),
-    radial-gradient(60% 50% at 50% 110%,rgba(var(--spot-rgb),.18),transparent 70%),
-    linear-gradient(180deg,#F1F3F7,#E1E5EC);
+    radial-gradient(85% 95% at 72% 28%,rgba(72,175,255,.52),transparent 65%),
+    radial-gradient(80% 90% at 24% 80%,rgba(56,105,235,.48),transparent 65%),
+    linear-gradient(135deg,#0F2040 0%,#193E7A 55%,#1D649C 100%);
 }
-.spot-stage::before{ /* 细腻网格地板，增加空间感 */
-  content:""; position:absolute; inset:0; z-index:-2; pointer-events:none; opacity:.5;
-  background-image:radial-gradient(rgba(255,255,255,.07) 1px,transparent 1.2px); background-size:18px 18px;
-  -webkit-mask-image:linear-gradient(180deg,transparent,#000 55%); mask-image:linear-gradient(180deg,transparent,#000 55%);
+.spot[data-os="linux"] .spot-canvas{
+  background:
+    radial-gradient(85% 90% at 75% 30%,rgba(238,118,62,.5),transparent 65%),
+    radial-gradient(80% 90% at 25% 75%,rgba(132,74,178,.46),transparent 68%),
+    linear-gradient(135deg,#1E1A30 0%,#3E2448 55%,#71323F 100%);
 }
-body.t-light .spot-stage::before{background-image:radial-gradient(rgba(17,24,39,.08) 1px,transparent 1.2px)}
-.spot-glow{
-  position:absolute; inset:8% 10% 4%; z-index:-1; pointer-events:none; border-radius:40px;
-  background-size:cover; background-position:center; filter:blur(42px) saturate(1.6); opacity:0;
-  transform:scale(1.04); transition:opacity .8s var(--ease),background-image .8s;
-}
-.spot.has-img .spot-glow{opacity:.62}
-body.t-light .spot.has-img .spot-glow{opacity:.5}
-.spot-screen{
-  position:relative; height:100%; max-width:100%; aspect-ratio:var(--ar,16/9); cursor:pointer;
-  border-radius:9px; background:#07080B;
-  box-shadow:0 0 0 1px rgba(255,255,255,.12),0 0 0 6px #121318,0 0 0 7px rgba(255,255,255,.08),0 28px 50px -14px rgba(0,0,0,.75);
-  transition:transform .35s var(--ease),box-shadow .35s var(--ease);
-}
-body.t-light .spot-screen{box-shadow:0 0 0 1px rgba(0,0,0,.25),0 0 0 6px #1C1D22,0 0 0 7px rgba(0,0,0,.18),0 26px 46px -16px rgba(16,24,40,.5)}
-.spot-screen:hover{transform:translateY(-2px)}
-.spot-vp{position:absolute;inset:0;border-radius:inherit;overflow:hidden;background:radial-gradient(120% 90% at 50% 0%,#1B1E27,#08090C)}
 .spot-img{
-  position:absolute; inset:0; width:100%; height:100%; object-fit:cover; opacity:0;
-  transition:opacity .55s var(--ease),filter .35s var(--ease),transform .5s var(--ease); -webkit-user-drag:none;
+  position:absolute; inset:0; width:100%; height:100%; object-fit:cover; object-position:center; opacity:0;
+  transition:opacity .48s var(--ease),filter .36s var(--ease),transform .55s var(--ease); -webkit-user-drag:none;
 }
 .spot-img.on{opacity:1}
-.spot.privacy .spot-img{filter:blur(16px) saturate(1.15);transform:scale(1.08)}
-.spot.dim .spot-img{filter:grayscale(.55) brightness(.42)}
-.spot.privacy.dim .spot-img{filter:blur(16px) grayscale(.55) brightness(.42)}
-.spot-vp::after{ /* 屏幕玻璃反光 */
-  content:""; position:absolute; inset:0; pointer-events:none; z-index:3;
-  background:linear-gradient(118deg,rgba(255,255,255,.09) 0%,rgba(255,255,255,.02) 28%,transparent 42%);
+.spot-canvas:hover .spot-img.on{transform:scale(1.024)}
+.spot.privacy .spot-img{filter:blur(12px) saturate(1.12);transform:scale(1.07)}
+.spot.privacy .spot-canvas:hover .spot-img.on{transform:scale(1.09)}
+.spot.dim .spot-img{filter:blur(6px) brightness(.48);transform:scale(1.04)}
+.spot.privacy.dim .spot-img{filter:blur(14px) brightness(.44);transform:scale(1.07)}
+.spot-canvas::after{ /* 底部柔和暗角，保证「进入桌面 →」在任意亮暗壁纸上清晰可读 */
+  content:""; position:absolute; inset:0; pointer-events:none; z-index:2;
+  background:linear-gradient(180deg,rgba(0,0,0,.04) 0%,rgba(0,0,0,0) 42%,rgba(0,0,0,.44) 100%);
 }
-.spot-vp.loading::before{ /* 加载扫描光带 */
+.spot-canvas.loading::before{
   content:""; position:absolute; inset:0; z-index:2; pointer-events:none;
-  background:linear-gradient(100deg,transparent 30%,rgba(255,255,255,.07) 50%,transparent 70%);
+  background:linear-gradient(100deg,transparent 30%,rgba(255,255,255,.1) 50%,transparent 70%);
   background-size:220% 100%; animation:spotSweep 1.6s ease-in-out infinite;
 }
 @keyframes spotSweep{from{background-position:120% 0}to{background-position:-120% 0}}
-/* 机身：显示器支架 / 笔记本底座 */
-.spot-stand{position:absolute;left:50%;top:calc(100% + 7px);transform:translateX(-50%);pointer-events:none}
-.spot-stand::before,.spot-stand::after{content:"";position:absolute;left:50%;transform:translateX(-50%)}
-.spot[data-os="win"] .spot-stand::before,.spot[data-os="linux"] .spot-stand::before,.spot[data-os="monitor"] .spot-stand::before{
-  top:0; width:44px; height:14px; background:linear-gradient(180deg,#0E0F13,#2A2C33); clip-path:polygon(14% 0,86% 0,100% 100%,0 100%);
+.spot-busy-tag{
+  position:absolute; top:12px; right:12px; z-index:5; display:inline-flex; align-items:center; gap:6px;
+  height:24px; padding:0 10px; border-radius:999px; font-size:11px; font-weight:600; color:#fff;
+  background:rgba(12,14,18,.42); -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px);
+  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.18); pointer-events:none;
 }
-.spot[data-os="win"] .spot-stand::after,.spot[data-os="linux"] .spot-stand::after,.spot[data-os="monitor"] .spot-stand::after{
-  top:14px; width:132px; height:5px; border-radius:3px 3px 6px 6px; background:linear-gradient(180deg,#3A3C44,#1A1B20);
-  box-shadow:0 6px 14px rgba(0,0,0,.45);
-}
-.spot[data-os="apple"] .spot-stand,.spot[data-os="mac"] .spot-stand{top:calc(100% + 6px);width:calc(100% + 64px)}
-.spot[data-os="apple"] .spot-stand::before,.spot[data-os="mac"] .spot-stand::before{
-  top:0; width:100%; height:9px; border-radius:2px 2px 12px 12px;
-  background:linear-gradient(180deg,#C9CCD3 0%,#9EA2AB 45%,#5D6069 100%); box-shadow:0 10px 18px rgba(0,0,0,.5);
-}
-.spot[data-os="apple"] .spot-stand::after,.spot[data-os="mac"] .spot-stand::after{
-  top:0; width:72px; height:4px; border-radius:0 0 6px 6px; background:rgba(0,0,0,.28);
-}
-/* 屏幕内玻璃 HUD */
-.spot-hud{position:absolute;left:10px;right:10px;top:10px;display:flex;align-items:center;gap:6px;z-index:5}
-.spot-chip{
-  display:inline-flex; align-items:center; gap:6px; height:24px; padding:0 9px; border-radius:999px;
-  background:rgba(12,14,18,.55); color:rgba(255,255,255,.92); font-size:11px; font-weight:600; white-space:nowrap;
-  -webkit-backdrop-filter:blur(14px) saturate(1.5); backdrop-filter:blur(14px) saturate(1.5);
-  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.16);
-}
-.spot-chip .lv{width:6px;height:6px;border-radius:50%;background:#34D399;box-shadow:0 0 0 3px rgba(52,211,153,.22)}
-.spot-chip .lv.busy{animation:pulseDot 1.1s ease-in-out infinite}
-.spot-chip .lv.amber{background:#FBBF24;box-shadow:0 0 0 3px rgba(251,191,36,.22)}
-.spot-chip .lv.gray{background:#9CA3AF;box-shadow:none}
-.spot-ib{
-  width:28px; height:28px; border-radius:50%; display:grid; place-items:center; color:rgba(255,255,255,.92);
-  background:rgba(12,14,18,.5); -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px);
-  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.16); transition:background .15s,transform .15s; flex:none;
-}
-.spot-ib:hover{background:rgba(12,14,18,.78)}
-.spot-ib.on{background:rgba(var(--accent-rgb),.85)}
-.spot-ib.spinning svg{animation:spin .9s linear infinite}
-.spot-res{position:absolute;right:10px;bottom:10px;z-index:5}
+.spot-busy-tag svg{animation:spin .9s linear infinite}
 .spot-enter{
-  position:absolute; left:50%; top:50%; z-index:6; transform:translate(-50%,-50%) scale(.94); opacity:0;
-  display:inline-flex; align-items:center; gap:8px; height:40px; padding:0 20px; border-radius:999px;
-  font-size:13.5px; font-weight:600; color:#fff; background:rgba(14,16,22,.5);
-  -webkit-backdrop-filter:blur(18px) saturate(1.6); backdrop-filter:blur(18px) saturate(1.6);
-  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.25),0 10px 30px rgba(0,0,0,.35);
-  transition:opacity .22s var(--ease),transform .3s var(--ease),background .15s;
+  position:absolute; left:50%; bottom:26px; z-index:5; transform:translateX(-50%);
+  display:inline-flex; align-items:center; gap:8px; height:40px; padding:0 22px; border-radius:999px;
+  font-size:15.5px; font-weight:600; letter-spacing:.03em; color:#fff;
+  text-shadow:0 2px 14px rgba(0,0,0,.55),0 1px 3px rgba(0,0,0,.45);
+  background:transparent;
+  transition:background .22s var(--ease),box-shadow .22s var(--ease),backdrop-filter .22s var(--ease);
 }
-.spot-enter svg{transition:transform .25s var(--ease)}
-.spot-screen:hover .spot-enter,.spot-enter:focus-visible{opacity:1;transform:translate(-50%,-50%) scale(1)}
-.spot-enter:hover{background:rgba(var(--accent-rgb),.9)}
-.spot-enter:hover svg{transform:translateX(3px)}
-.spot-screen:hover .spot-img.on{filter:brightness(.82)}
-.spot.privacy .spot-screen:hover .spot-img.on{filter:blur(16px) brightness(.82)}
-.spot.ph-on .spot-enter,.spot.ph-on .spot-res{display:none}
+.spot-enter svg{filter:drop-shadow(0 2px 8px rgba(0,0,0,.45));transition:transform .24s var(--ease)}
+.spot-canvas:hover .spot-enter,.spot-enter:focus-visible{
+  background:rgba(12,14,18,.38); -webkit-backdrop-filter:blur(12px) saturate(1.4); backdrop-filter:blur(12px) saturate(1.4);
+  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.26),0 8px 24px rgba(0,0,0,.22);
+}
+.spot-canvas:hover .spot-enter svg{transform:translateX(4px)}
+.spot.ph-on .spot-enter{display:none}
 /* 状态占位 */
 .spot-ph{
   position:absolute; inset:0; z-index:4; display:flex; flex-direction:column; align-items:center; justify-content:center;
-  gap:8px; padding:16px; text-align:center; color:rgba(255,255,255,.92);
+  gap:8px; padding:20px; text-align:center; color:#fff;
+  background:rgba(10,12,18,.24); -webkit-backdrop-filter:blur(4px); backdrop-filter:blur(4px);
 }
 .spot-ph .ph-ic{
-  width:46px; height:46px; border-radius:50%; display:grid; place-items:center; margin-bottom:2px;
-  background:rgba(255,255,255,.08); box-shadow:inset 0 0 0 .5px rgba(255,255,255,.18); color:#fff;
+  width:44px; height:44px; border-radius:50%; display:grid; place-items:center; margin-bottom:2px;
+  background:rgba(255,255,255,.14); box-shadow:inset 0 0 0 .5px rgba(255,255,255,.24); color:#fff;
 }
 .spot-ph .ph-ic.spin svg{animation:spin 1s linear infinite}
-.spot-ph .ph-t{font-size:13.5px;font-weight:650;letter-spacing:-.01em}
-.spot-ph .ph-d{font-size:11.5px;color:rgba(255,255,255,.62);max-width:300px;line-height:1.5}
-.spot-ph .btn{margin-top:4px;background:rgba(255,255,255,.12);color:#fff;box-shadow:inset 0 0 0 .5px rgba(255,255,255,.2)}
-.spot-ph .btn:hover:not(:disabled){background:rgba(255,255,255,.2)}
-/* 右侧信息栏 */
-.spot-info{display:flex;flex-direction:column;gap:14px;padding:20px 20px 18px;min-width:0;border-left:1px solid var(--sep)}
-.spot-head{display:flex;align-items:center;gap:12px;min-width:0}
-.spot-head .dc-av{width:46px;height:46px;border-radius:13px}
-.spot-head .dc-av .st{width:12px;height:12px}
-.spot-ttl{flex:1;min-width:0}
-.spot-nm{font-size:18px;font-weight:700;letter-spacing:-.02em;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-strong)}
-.spot-st{display:inline-flex;align-items:center;gap:6px;margin-top:3px;font-size:11.5px;font-weight:600;color:var(--green-text)}
-.spot-st .dot{width:6px;height:6px}
-.spot-st.t-amber{color:var(--amber-text)}.spot-st.t-amber .dot{background:var(--amber)}
-.spot-st.t-accent{color:var(--accent-text)}.spot-st.t-accent .dot{background:var(--accent)}
-.spot-kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px 16px;margin:0;font-size:12.5px;align-items:center}
-.spot-kv dt{color:var(--text3);margin:0;white-space:nowrap}
-.spot-kv dd{margin:0;min-width:0;display:flex;align-items:center;gap:6px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.spot-kv dd .cp-mini{width:20px;height:20px}
-.spot-acts{display:flex;gap:8px;margin-top:auto;padding-top:4px}
-.spot-acts .btn{height:36px;border-radius:10px}
-.spot-acts .btn.pri{flex:1;font-size:13px}
-.spot-foot{font-size:11px;color:var(--text3);display:flex;align-items:center;gap:6px;min-height:16px}
-.spot-foot .sep{color:var(--text4)}
-@media (max-width:860px){
-  .spot{grid-template-columns:1fr}
-  .spot-info{border-left:0;border-top:1px solid var(--sep)}
-  .spot-stage{aspect-ratio:auto;height:320px;max-height:none}
-  .spot-kv{grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr)}
+.spot-ph .ph-t{font-size:14.5px;font-weight:650;letter-spacing:-.01em;text-shadow:0 1px 8px rgba(0,0,0,.35)}
+.spot-ph .ph-d{font-size:12px;color:rgba(255,255,255,.8);max-width:340px;line-height:1.5;text-shadow:0 1px 6px rgba(0,0,0,.3)}
+.spot-ph .btn{
+  margin-top:4px; background:rgba(255,255,255,.18); color:#fff;
+  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.28); -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px);
 }
-@media (max-width:1060px) and (min-width:861px){
-  .spot{grid-template-columns:minmax(0,1.45fr) minmax(230px,1fr)}
-  .spot-stage{padding:20px 22px 30px}
-  .spot-info{padding:16px 16px 14px;gap:12px}
+.spot-ph .btn:hover:not(:disabled){background:rgba(255,255,255,.28)}
+/* 底部工具条（仿 UU 底部操作栏） */
+.spot-bar{display:flex;align-items:stretch;height:48px;background:var(--surface);border-top:1px solid var(--sep)}
+.spot-act{
+  flex:1; min-width:0; display:inline-flex; align-items:center; justify-content:center; gap:7px; padding:0 10px;
+  font-size:12.5px; font-weight:500; color:var(--text); position:relative; white-space:nowrap;
+  transition:background .14s,color .14s;
+}
+.spot-act + .spot-act::before{
+  content:""; position:absolute; left:0; top:50%; transform:translateY(-50%); width:1px; height:18px; background:var(--sep);
+}
+.spot-act:hover:not(:disabled){background:var(--surface-hov);color:var(--text-strong)}
+body.t-dark .spot-act:hover:not(:disabled){background:var(--surface-2)}
+.spot-act:disabled{opacity:.45;cursor:not-allowed}
+.spot-act svg{color:var(--text2);flex:none;transition:color .14s}
+.spot-act:hover:not(:disabled) svg{color:var(--text)}
+.spot-act.on{color:var(--accent-text);font-weight:600}
+.spot-act.on svg{color:var(--accent)}
+.spot-act.spinning svg{animation:spin .9s linear infinite}
+@media (max-width:720px){
+  .spot-sub,.spot-meta{display:none}
+  .spot-act{font-size:12px;gap:5px;padding:0 6px}
 }
 
 /* 分组列表（离线设备 & 设置） */
@@ -926,39 +887,31 @@ body.t-dark .dev-ic{background:#3A3A40}
 
       <section id="onlineWrap" class="hidden" style="display:flex;flex-direction:column;gap:14px">
         <section class="spot hidden" id="spotlight" aria-label="设备桌面预览">
-          <div class="spot-stage">
-            <div class="spot-glow" id="spotGlow"></div>
-            <div class="spot-screen" id="spotScreen" title="双击进入桌面">
-              <div class="spot-vp" id="spotVp">
-                <img class="spot-img" id="spotImgA" alt="" draggable="false">
-                <img class="spot-img" id="spotImgB" alt="" draggable="false">
-                <div class="spot-ph hidden" id="spotPh"></div>
-              </div>
-              <div class="spot-hud">
-                <span class="spot-chip" id="spotChip"><span class="lv"></span><span>桌面预览</span></span>
-                <span class="sp"></span>
-                <button class="spot-ib" type="button" data-spot-act="privacy" id="spotPrivacyBtn" title="隐私模糊"></button>
-                <button class="spot-ib" type="button" data-spot-act="refresh" id="spotRefreshBtn" title="刷新预览"></button>
-              </div>
-              <button class="spot-enter" type="button" data-spot-act="connect" id="spotEnterBtn"><span>进入桌面</span></button>
-              <span class="spot-chip spot-res hidden" id="spotRes"></span>
-              <span class="spot-stand"></span>
+          <div class="spot-head">
+            <div class="spot-hl">
+              <span class="spot-pill" id="spotStatus"><span class="dot"></span><span>在线</span></span>
+              <span class="spot-nm" id="spotName">-</span>
+              <span class="spot-sub mono" id="spotSub"></span>
+            </div>
+            <div class="spot-hr">
+              <span id="spotLink"></span>
+              <span class="spot-meta mono hidden" id="spotMeta"></span>
             </div>
           </div>
-          <div class="spot-info">
-            <div class="spot-head">
-              <div class="dc-av" id="spotAv"></div>
-              <div class="spot-ttl">
-                <div class="spot-nm" id="spotName">-</div>
-                <div class="spot-st" id="spotStatus"><span class="dot"></span><span>在线</span></div>
-              </div>
+          <div class="spot-card">
+            <div class="spot-canvas" id="spotCanvas" title="点击进入桌面">
+              <img class="spot-img" id="spotImgA" alt="" draggable="false">
+              <img class="spot-img" id="spotImgB" alt="" draggable="false">
+              <div class="spot-ph hidden" id="spotPh"></div>
+              <span class="spot-busy-tag hidden" id="spotBusyTag"></span>
+              <button class="spot-enter" type="button" data-spot-act="connect" id="spotEnterBtn"><span>进入桌面</span></button>
             </div>
-            <dl class="spot-kv" id="spotKv"></dl>
-            <div class="spot-acts">
-              <button class="btn pri" type="button" data-spot-act="connect" id="spotConnectBtn"></button>
-              <button class="btn sec" type="button" data-spot-act="view" id="spotViewBtn" title="只读模式（仅观看，不转发键鼠）"></button>
+            <div class="spot-bar">
+              <button class="spot-act" type="button" data-spot-act="view" id="spotViewBtn" title="只读观看模式（不转发本地键鼠）"></button>
+              <button class="spot-act" type="button" data-spot-act="privacy" id="spotPrivacyBtn" title="切换预览模糊保护隐私"></button>
+              <button class="spot-act" type="button" data-spot-act="refresh" id="spotRefreshBtn" title="立即刷新桌面快照"></button>
+              <button class="spot-act" type="button" data-spot-act="copy" id="spotCopyBtn" title="复制目标设备虚拟 IP"></button>
             </div>
-            <div class="spot-foot" id="spotFoot"></div>
           </div>
         </section>
         <div class="sect-h"><span>在线设备</span><span class="cnt" id="onlineCnt">0</span></div>
@@ -2238,8 +2191,7 @@ body.t-dark .dev-ic{background:#3A3A40}
     }
   });
 
-  // ================= 设备聚光灯：桌面预览 =================
-  const SPOT_OS_RGB = { win: "61,139,253", apple: "150,156,170", mac: "150,156,170", linux: "242,118,59", monitor: "124,131,242" };
+  // ================= 桌面预览卡片（全出血壁纸风格） =================
   // 各状态下的自动刷新间隔（成功较快；策略性拒绝或版本过旧则长时间退避）
   const SPOT_REFRESH_MS = { ok: 15000, busy: 20000, unavailable: 20000, unreachable: 30000, error: 30000, password: 120000, unauthorized: 120000, disabled: 120000, unsupported: 300000 };
   const SPOT_PENDING_TIMEOUT_MS = 20000;
@@ -2251,7 +2203,6 @@ body.t-dark .dev-ic{background:#3A3A40}
     pending: Object.create(null),   // ip -> 发起时间
     privacy: lsGet("lucidesk.spot.privacy") === "1",
     shownSrc: null,
-    colorCache: Object.create(null),
     online: [],
   };
 
@@ -2280,42 +2231,12 @@ body.t-dark .dev-ic{background:#3A3A40}
     if (ip === spot.ip) renderSpotlight();
   }
 
-  // 采样快照平均色，驱动舞台环境光（类 Ambilight）
-  function sampleAmbient(src) {
-    if (spot.colorCache[src]) { $("spotlight").style.setProperty("--spot-rgb", spot.colorCache[src]); return; }
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const c = document.createElement("canvas");
-        c.width = 12; c.height = 8;
-        const g = c.getContext("2d");
-        g.drawImage(img, 0, 0, 12, 8);
-        const d = g.getImageData(0, 0, 12, 8).data;
-        let r = 0, gg = 0, b = 0, n = 0;
-        for (let i = 0; i < d.length; i += 4) { r += d[i]; gg += d[i + 1]; b += d[i + 2]; n++; }
-        r /= n; gg /= n; b /= n;
-        // 提亮并增强饱和度，避免暗色桌面导致环境光发灰
-        const mx = Math.max(r, gg, b, 1), avg = (r + gg + b) / 3;
-        const boost = c0 => Math.round(Math.min(255, (avg + (c0 - avg) * 1.6) * (200 / mx)));
-        const rgb = `${boost(r)},${boost(gg)},${boost(b)}`;
-        const keys = Object.keys(spot.colorCache);
-        if (keys.length >= 8) delete spot.colorCache[keys[0]];
-        spot.colorCache[src] = rgb;
-        if (spot.shownSrc === src) $("spotlight").style.setProperty("--spot-rgb", rgb);
-      } catch (_) {}
-    };
-    img.src = src;
-  }
-
-  function setSpotImage(src, osKind) {
-    const a = $("spotImgA"), b = $("spotImgB"), sp = $("spotlight");
+  function setSpotImage(src) {
+    const a = $("spotImgA"), b = $("spotImgB");
     if (!src) {
-      sp.style.setProperty("--spot-rgb", SPOT_OS_RGB[osKind] || "var(--accent-rgb)");
       if (spot.shownSrc === null) return;
       spot.shownSrc = null;
       a.classList.remove("on"); b.classList.remove("on");
-      sp.classList.remove("has-img");
-      $("spotGlow").style.backgroundImage = "";
       return;
     }
     if (spot.shownSrc === src) return;
@@ -2328,20 +2249,17 @@ body.t-dark .dev-ic{background:#3A3A40}
       front.classList.remove("on");
     };
     back.src = src;
-    sp.classList.add("has-img");
-    $("spotGlow").style.backgroundImage = `url("${src}")`;
-    sampleAmbient(src);
   }
 
   const SPOT_PH = {
-    loading:      { ic: "refresh", spin: true, t: "正在获取桌面预览…", d: "通过端到端加密通道拉取一帧桌面快照" },
-    self:         { ic: "monitor", t: "正在远控该设备", d: "会话进行中，可直接回到远控窗口", act: "focus", actLabel: "回到会话窗口" },
-    password:     { ic: "lock", t: "已启用访问密码", d: "对方设置了固定访问密码，连接验证后即可查看桌面", act: "connect", actLabel: "输入密码连接" },
+    loading:      { ic: "refresh", spin: true, t: "正在获取桌面预览…", d: "通过端到端加密通道拉取桌面快照" },
+    self:         { ic: "monitor", t: "正在远控该设备", d: "会话进行中，点击即可回到远控窗口", act: "focus", actLabel: "回到会话窗口" },
+    password:     { ic: "lock", t: "已启用访问密码", d: "对方设置了固定访问密码，连接验证后即可进入桌面", act: "connect", actLabel: "输入密码连接" },
     unauthorized: { ic: "shield", t: "无法验证身份", d: "私人网络凭证与对方不一致" },
-    disabled:     { ic: "eyeOff", t: "对方已关闭桌面预览", d: "可在对方「访问与安全」中开启，或直接连接桌面" },
+    disabled:     { ic: "eyeOff", t: "对方已关闭桌面预览", d: "可在对方「访问与安全」中开启，或直接进入桌面", act: "connect", actLabel: "直接进入桌面" },
     busy:         { ic: "monitor", t: "正在被远程控制", d: "该设备当前有其他主控端连入" },
     unavailable:  { ic: "power", t: "屏幕暂不可用", d: "对方可能已锁屏、显示器休眠或未授权屏幕录制", act: "refresh", actLabel: "重新获取" },
-    unsupported:  { ic: "arrowDown", t: "对方版本不支持预览", d: "将对方 Lucidesk 升级到最新版本后即可预览桌面" },
+    unsupported:  { ic: "arrowDown", t: "对方版本不支持预览", d: "将对方 Lucidesk 升级到最新版本后即可预览桌面", act: "connect", actLabel: "直接进入桌面" },
     unreachable:  { ic: "network", t: "暂时无法连接", d: "正在等待 P2P 通道就绪，稍后自动重试", act: "refresh", actLabel: "立即重试" },
     error:        { ic: "alert", t: "预览获取失败", d: "", act: "refresh", actLabel: "重新获取" },
   };
@@ -2365,25 +2283,18 @@ body.t-dark .dev-ic{background:#3A3A40}
     const self = spotSelfSession(ip);
     const img = e && e.lastImage;
 
-    // 屏幕宽高比跟随远端主屏
-    const dw = (e && e.lastDisplay && e.lastDisplay[0]) || 16, dh = (e && e.lastDisplay && e.lastDisplay[1]) || (p.os_kind === "apple" ? 10 : 9);
-    const ar = Math.min(2.4, Math.max(0.5, dw / dh));
-    $("spotScreen").style.setProperty("--ar", String(ar));
-
-    // 状态判定
     let phKey = null;
-    let showImg = false;
     if (self) phKey = "self";
     else if (!e) phKey = "loading";
-    else if (e.state === "ok") showImg = true;
-    else if (e.state === "busy" && img) showImg = true;
+    else if (e.state === "ok") phKey = null;
+    else if (e.state === "busy" && img) phKey = null;
     else phKey = SPOT_PH[e.state] ? e.state : "error";
 
-    setSpotImage(phKey === "loading" ? null : (img || null), p.os_kind);
-    sp.classList.toggle("dim", !!phKey || (e && e.state === "busy"));
+    setSpotImage(phKey === "loading" ? null : (img || null));
+    sp.classList.toggle("dim", !!(img && (phKey || (e && e.state === "busy"))));
     sp.classList.toggle("privacy", spot.privacy);
-    sp.classList.toggle("ph-on", !!phKey);
-    $("spotVp").classList.toggle("loading", pending && !img);
+    sp.classList.toggle("ph-on", !!phKey || (e && e.state === "busy"));
+    $("spotCanvas").classList.toggle("loading", pending && !img);
 
     const ph = $("spotPh");
     const busyOverlay = !phKey && e && e.state === "busy";
@@ -2405,73 +2316,56 @@ body.t-dark .dev-ic{background:#3A3A40}
       ph.dataset.sig = "";
     }
 
-    // HUD 状态胶囊
-    let chipDot = "lv", chipTxt = "桌面预览";
-    if (self) { chipDot = "lv"; chipTxt = "会话进行中"; }
-    else if (pending) { chipDot = "lv busy"; chipTxt = img ? "正在刷新…" : "连接中…"; }
-    else if (e && e.state === "ok") { chipTxt = `快照 · ${fmtAgo(Date.now() - e.imageAt)}`; }
-    else if (e && img) { chipDot = "lv amber"; chipTxt = `上次快照 · ${fmtAgo(Date.now() - e.imageAt)}`; }
-    else { chipDot = "lv gray"; chipTxt = "暂无快照"; }
-    $("spotChip").innerHTML = `<span class="${chipDot}"></span><span>${esc(chipTxt)}</span>`;
+    // 顶部标题栏
+    const st = $("spotStatus");
+    const stTone = self ? "t-accent" : (e && e.state === "busy" ? "t-amber" : "");
+    const stTxt = self ? "已连接" : (e && e.state === "busy" ? "被控中" : "在线");
+    st.className = `spot-pill ${stTone}`;
+    st.innerHTML = `<span class="dot"></span><span>${stTxt}</span>`;
+
+    $("spotName").textContent = p.hostname;
+    $("spotName").title = p.hostname;
+    $("spotSub").textContent = `${ip} · ${p.os_label}`;
+
+    const linkHtml = `<span class="link-pill tone-${esc(p.link_tone)}">${signalBarsHtml(p.signal_bars)}<span>${esc(p.link_label)}</span></span>`;
+    const linkEl = $("spotLink");
+    if (linkEl.dataset.h !== linkHtml) { linkEl.dataset.h = linkHtml; linkEl.innerHTML = linkHtml; }
+
+    const metaParts = [];
+    if (img && e.lastDisplay && e.lastDisplay[0]) metaParts.push(`${e.lastDisplay[0]}×${e.lastDisplay[1]}`);
+    if (e && e.imageAt && !self) metaParts.push(fmtAgo(Date.now() - e.imageAt));
+    const metaEl = $("spotMeta");
+    if (metaParts.length) {
+      metaEl.textContent = metaParts.join(" · ");
+      metaEl.classList.remove("hidden");
+    } else metaEl.classList.add("hidden");
+
+    // 后台刷新轻提示（仅在已有快照且正在刷新时显示）
+    const busyTag = $("spotBusyTag");
+    if (pending && img && !self) {
+      if (!busyTag.dataset.h) { busyTag.dataset.h = "1"; busyTag.innerHTML = `${iconSvg("refresh", 12)}<span>正在刷新</span>`; }
+      busyTag.classList.remove("hidden");
+    } else busyTag.classList.add("hidden");
+
+    // 底部工具条
+    const vb = $("spotViewBtn");
+    const vbAct = self ? "focus" : "view";
+    const vbHtml = self ? `${iconSvg("max", 15)}<span>回到会话</span>` : `${iconSvg("eye", 15)}<span>观看模式</span>`;
+    if (vb.dataset.h !== vbHtml) { vb.dataset.h = vbHtml; vb.innerHTML = vbHtml; }
+    vb.setAttribute("data-spot-act", vbAct);
 
     const pb = $("spotPrivacyBtn");
     pb.classList.toggle("on", spot.privacy);
-    pb.title = spot.privacy ? "关闭隐私模糊" : "隐私模糊（有人在旁时隐藏桌面内容）";
-    const pbIc = spot.privacy ? "eyeOff" : "eye";
-    if (pb.dataset.ic !== pbIc) { pb.dataset.ic = pbIc; pb.innerHTML = iconSvg(pbIc, 14); }
+    const pbHtml = `${iconSvg(spot.privacy ? "eye" : "eyeOff", 15)}<span>${spot.privacy ? "取消模糊" : "隐私模糊"}</span>`;
+    if (pb.dataset.h !== pbHtml) { pb.dataset.h = pbHtml; pb.innerHTML = pbHtml; }
+
     const rb = $("spotRefreshBtn");
     rb.classList.toggle("spinning", pending);
     rb.disabled = pending || self;
+    if (!rb.dataset.h) { rb.dataset.h = "1"; rb.innerHTML = `${iconSvg("refresh", 15)}<span>刷新画面</span>`; }
 
-    const res = $("spotRes");
-    if (img && e.lastDisplay && e.lastDisplay[0]) {
-      res.textContent = `${e.lastDisplay[0]} × ${e.lastDisplay[1]}`;
-      res.classList.remove("hidden");
-    } else res.classList.add("hidden");
-
-    // 信息栏
-    const av = $("spotAv");
-    if (av.dataset.os !== p.os_kind) {
-      av.dataset.os = p.os_kind;
-      av.className = `dc-av os-${p.os_kind}`;
-      av.innerHTML = `${iconSvg(p.os_kind, 22)}<span class="st"></span>`;
-    }
-    $("spotName").textContent = p.hostname;
-    $("spotName").title = p.hostname;
-    const st = $("spotStatus");
-    const stTone = self ? "t-accent" : (e && e.state === "busy" ? "t-amber" : "");
-    const stTxt = self ? "已连接" : (e && e.state === "busy" ? "在线 · 被控中" : "在线");
-    st.className = `spot-st ${stTone}`;
-    st.innerHTML = `<span class="dot"></span><span>${stTxt}</span>`;
-
-    const kv = [
-      ["虚拟 IP", `<span class="mono selectable">${esc(ip)}</span><button class="cp-mini" type="button" data-spot-act="copy" title="复制虚拟 IP">${iconSvg("copy", 12)}</button>`],
-      ["系统", esc(p.os_label)],
-      ["链路", `<span class="link-pill tone-${esc(p.link_tone)}">${signalBarsHtml(p.signal_bars)}<span>${esc(p.link_label)}</span></span>`],
-    ];
-    if (e && e.lastDisplay && e.lastDisplay[0]) kv.push(["主屏", `<span class="mono">${e.lastDisplay[0]} × ${e.lastDisplay[1]}</span>`]);
-    if (p.nat_label) kv.push(["NAT", esc(p.nat_label)]);
-    const kvHtml = kv.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
-    const kvEl = $("spotKv");
-    if (kvEl.dataset.sig !== kvHtml) {
-      kvEl.dataset.sig = kvHtml;
-      kvEl.innerHTML = kvHtml;
-    }
-
-    const cb = $("spotConnectBtn");
-    const cbHtml = self ? `${iconSvg("max", 14)}回到会话` : `${iconSvg("monitor", 14)}连接桌面`;
-    if (cb.dataset.h !== cbHtml) { cb.dataset.h = cbHtml; cb.innerHTML = cbHtml; }
-    cb.setAttribute("data-spot-act", self ? "focus" : "connect");
-    const vb = $("spotViewBtn");
-    if (!vb.dataset.h) { vb.dataset.h = "1"; vb.innerHTML = `${iconSvg("eye", 14)}只读`; }
-    vb.classList.toggle("hidden", self);
-
-    const foot = $("spotFoot");
-    let footTxt;
-    if (self) footTxt = "会话期间暂停预览刷新";
-    else if (e && e.state === "ok") footTxt = `每 ${SPOT_REFRESH_MS.ok / 1000} 秒自动刷新<span class="sep">·</span>拉取耗时 ${e.latency_ms} ms`;
-    else footTxt = "单击下方设备卡片切换预览，双击直接连接";
-    if (foot.dataset.h !== footTxt) { foot.dataset.h = footTxt; foot.innerHTML = footTxt; }
+    const cb = $("spotCopyBtn");
+    if (!cb.dataset.h) { cb.dataset.h = "1"; cb.innerHTML = `${iconSvg("copy", 15)}<span class="sb-lbl">复制 IP</span>`; }
   }
 
   function syncCardSelection() {
@@ -2536,31 +2430,31 @@ body.t-dark .dev-ic{background:#3A3A40}
   }, 1000);
 
   $("spotlight").addEventListener("click", e => {
-    const el = e.target.closest("[data-spot-act]");
-    if (!el || el.disabled) return;
     const p = spot.online.find(x => x.virtual_ipv4 === spot.ip);
     if (!p) return;
-    const act = el.getAttribute("data-spot-act");
-    if (act === "connect") sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: false, access_password: null });
-    else if (act === "view") sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: true, access_password: null });
-    else if (act === "focus") sendIpc({ cmd: "focus_session_window" });
-    else if (act === "refresh") requestSpotPreview(p.virtual_ipv4, true);
-    else if (act === "copy") copyWithFeedback("spot_" + p.virtual_ipv4, el, p.virtual_ipv4);
-    else if (act === "privacy") {
-      spot.privacy = !spot.privacy;
-      lsSet("lucidesk.spot.privacy", spot.privacy ? "1" : "0");
-      renderSpotlight();
+    const el = e.target.closest("[data-spot-act]");
+    if (el) {
+      if (el.disabled) return;
+      const act = el.getAttribute("data-spot-act");
+      if (act === "connect") sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: false, access_password: null });
+      else if (act === "view") sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: true, access_password: null });
+      else if (act === "focus") sendIpc({ cmd: "focus_session_window" });
+      else if (act === "refresh") requestSpotPreview(p.virtual_ipv4, true);
+      else if (act === "copy") copyWithFeedback("spot_" + p.virtual_ipv4, el.querySelector(".sb-lbl") || el, p.virtual_ipv4);
+      else if (act === "privacy") {
+        spot.privacy = !spot.privacy;
+        lsSet("lucidesk.spot.privacy", spot.privacy ? "1" : "0");
+        renderSpotlight();
+      }
+      return;
+    }
+    // 点击预览画面直接进入桌面（占位态下不误触）
+    if (e.target.closest("#spotCanvas") && !$("spotlight").classList.contains("ph-on")) {
+      if (spotSelfSession(p.virtual_ipv4)) sendIpc({ cmd: "focus_session_window" });
+      else sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: false, access_password: null });
     }
   });
-  $("spotScreen").addEventListener("dblclick", e => {
-    if (e.target.closest("button")) return;
-    const p = spot.online.find(x => x.virtual_ipv4 === spot.ip);
-    if (!p) return;
-    if (spotSelfSession(p.virtual_ipv4)) sendIpc({ cmd: "focus_session_window" });
-    else sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: false, access_password: null });
-  });
-  $("spotEnterBtn").innerHTML = `<span>进入桌面</span>${iconSvg("arrowRight", 16)}`;
-  $("spotRefreshBtn").innerHTML = iconSvg("refresh", 14);
+  $("spotEnterBtn").innerHTML = `<span>进入桌面</span>${iconSvg("arrowRight", 17)}`;
 
   $("viewDevices").addEventListener("click", e => {
     if (!e.target.closest("button, a, input")) {
