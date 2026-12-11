@@ -2,20 +2,10 @@
 
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
-use my_remote_input::{DryRunInjector, InputInjector};
-use my_remote_media::tile_codec::{Tile444Decoder, Tile444Encoder, DEFAULT_TILE_SIZE};
-use my_remote_media::{ScreenCapturer, SyntheticCodeCapturer};
 use my_remote_net::mesh::{render_hardened_easytier_toml, MeshLaunchOptions};
-use my_remote_net::quic_transport::{
-    QuicConnection, QuicHostServer, QuicViewerClient, DEFAULT_QUIC_PORT,
-};
 use my_remote_net::run_network_doctor;
-use my_remote_proto::{
-    read_framed_msg, write_framed_msg, ClientHello, ColorMode, ControlMsg, HostWelcome, InputEvent,
-    KeymapProfile, LogicalKey, PlatformOs, VideoFramePacket, PROTOCOL_VERSION,
-};
 use std::net::SocketAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod assistance;
 mod autostart;
@@ -63,20 +53,6 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:21180")]
         bind: SocketAddr,
     },
-    /// 打开自适应 / 1:1 桌面窗口，连接已配对的主机（CLI 兼容模式）
-    DesktopConnect {
-        #[arg(long)]
-        addr: SocketAddr,
-        /// 被控端打印的临时配对码；省略时从标准输入读取
-        #[arg(long)]
-        pair: Option<String>,
-        /// 只查看，关闭键鼠转发
-        #[arg(long)]
-        view_only: bool,
-        /// 显示指定帧数后关闭窗口（0 为持续查看）
-        #[arg(long, default_value_t = 0)]
-        frames: u64,
-    },
     /// 执行全链路网络诊断（物理网卡识别、Fake-IP 劫持检测、物理出口真实 NAT 探测、引导节点测速）
     Doctor {
         #[arg(
@@ -91,32 +67,6 @@ enum Commands {
         json: bool,
         #[arg(long)]
         preview_config: bool,
-    },
-
-    /// 启动 QUIC 被控端原型（跑在 EasyTier P2P 虚拟内网上，实时推送 2K 4:4:4 无损脏矩形流）
-    Host {
-        #[arg(long, default_value_t = format!("0.0.0.0:{}", DEFAULT_QUIC_PORT))]
-        bind: String,
-        #[arg(long, default_value = "my-remote-dev-token")]
-        token: String,
-        #[arg(long, default_value_t = 2560)]
-        width: u32,
-        #[arg(long, default_value_t = 1440)]
-        height: u32,
-        #[arg(long, default_value_t = 30)]
-        fps: u16,
-    },
-
-    /// 启动 QUIC 主控端原型（连接对端 EasyTier IP:21180，验证真实 RTT、4:4:4 无损解码与高优输入通道）
-    Connect {
-        /// 目标地址，例如 10.126.126.1:21180 或 127.0.0.1:21180
-        #[arg(long)]
-        addr: String,
-        #[arg(long, default_value = "my-remote-dev-token")]
-        token: String,
-        /// 接收测试帧数后输出统计并退出（0 表示持续运行）
-        #[arg(long, default_value_t = 60)]
-        frames: u64,
     },
 
     /// 启动进程内嵌加固版 EasyTier（需开启 --features embedded-easytier）并实时监控 P2P 状态
@@ -447,7 +397,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    match cli.command {
+    let res = match cli.command {
         None => {
             let _ = host_session::physical_pixels();
             updater::schedule_post_update_cleanup();
@@ -504,32 +454,11 @@ fn main() -> Result<()> {
             host_session::physical_pixels()?;
             rt.block_on(host_session::host(bind))
         }
-        Some(Commands::DesktopConnect {
-            addr,
-            pair,
-            frames,
-            view_only,
-        }) => {
-            host_session::physical_pixels()?;
-            rt.block_on(viewer::connect(addr, pair, frames, view_only))
-        }
         Some(Commands::Doctor {
             peers,
             json,
             preview_config,
         }) => rt.block_on(run_doctor(peers, json, preview_config)),
-        Some(Commands::Host {
-            bind,
-            token,
-            width,
-            height,
-            fps,
-        }) => rt.block_on(run_host(bind.parse()?, token, width, height, fps)),
-        Some(Commands::Connect {
-            addr,
-            token,
-            frames,
-        }) => rt.block_on(run_connect(addr.parse()?, token, frames)),
         Some(Commands::MeshUp {
             network,
             secret,
@@ -541,7 +470,9 @@ fn main() -> Result<()> {
         }) => rt.block_on(run_mesh_up(
             network, secret, ipv4, peers, p2p_only, lazy_p2p, no_tun,
         )),
-    }
+    };
+    rt.shutdown_timeout(Duration::from_secs(2));
+    res
 }
 
 async fn run_doctor(peers: Vec<String>, json: bool, preview_config: bool) -> Result<()> {
@@ -624,264 +555,6 @@ async fn run_doctor(peers: Vec<String>, json: bool, preview_config: bool) -> Res
         );
         println!("{}", toml);
     }
-
-    Ok(())
-}
-
-async fn run_host(
-    bind_addr: SocketAddr,
-    expected_token: String,
-    width: u32,
-    height: u32,
-    fps: u16,
-) -> Result<()> {
-    let server = QuicHostServer::bind(bind_addr)?;
-    println!(
-        "[Host] QUIC 被控服务已启动于 {} ({:?}, {}x{} @ {}fps 4:4:4 无损脏瓦片)",
-        server.local_addr(),
-        PlatformOs::current(),
-        width,
-        height,
-        fps
-    );
-
-    while let Some(incoming) = server.accept().await {
-        let token = expected_token.clone();
-        tokio::spawn(async move {
-            match incoming.await {
-                Ok(conn) => {
-                    let remote = conn.remote_address();
-                    println!("[Host] 收到控制端连接: {}", remote);
-                    if let Err(e) = handle_host_session(conn, token, width, height, fps).await {
-                        eprintln!("[Host] 会话 {} 结束: {}", remote, e);
-                    }
-                }
-                Err(e) => eprintln!("[Host] QUIC 握手失败: {}", e),
-            }
-        });
-    }
-
-    Ok(())
-}
-
-async fn handle_host_session(
-    conn: QuicConnection,
-    expected_token: String,
-    width: u32,
-    height: u32,
-    fps: u16,
-) -> Result<()> {
-    // Stream 0 (Bi): 握手 + 控制流
-    let (mut ctrl_tx, mut ctrl_rx) = conn.accept_bi().await?;
-    let hello: ClientHello = read_framed_msg(&mut ctrl_rx).await?;
-    let accepted = hello.protocol_version == PROTOCOL_VERSION && hello.auth_token == expected_token;
-    let welcome = HostWelcome {
-        accepted,
-        reason: if accepted {
-            None
-        } else {
-            Some("协议版本或令牌不匹配".to_string())
-        },
-        protocol_version: PROTOCOL_VERSION,
-        host_name: format!("my-remote-host-{:?}", PlatformOs::current()),
-        host_os: PlatformOs::current(),
-        display_width: width,
-        display_height: height,
-        active_color_mode: ColorMode::Yuv444,
-        capabilities: my_remote_proto::HostCapabilities::default(),
-    };
-    write_framed_msg(&mut ctrl_tx, &welcome).await?;
-    if !accepted {
-        return Err(anyhow!("拒绝未授权客户端 {}", hello.client_name));
-    }
-
-    println!(
-        "[Host] 已鉴权控制端 {} ({:?})，模式={:?}",
-        hello.client_name, hello.client_os, hello.preferred_keymap
-    );
-
-    // 控制流 Pong 应答任务
-    let ctrl_task = tokio::spawn(async move {
-        while let Ok(msg) = read_framed_msg::<_, ControlMsg>(&mut ctrl_rx).await {
-            if let ControlMsg::Ping { seq, client_ts_us } = msg {
-                let pong = ControlMsg::Pong {
-                    seq,
-                    client_ts_us,
-                    host_ts_us: now_us(),
-                };
-                if write_framed_msg(&mut ctrl_tx, &pong).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    // Stream 1 (Uni): 接收高优先级键鼠输入流
-    let conn_in = conn.clone();
-    let keymap = hello.preferred_keymap;
-    let input_task = tokio::spawn(async move {
-        if let Ok(mut in_rx) = conn_in.accept_uni().await {
-            let mut injector = DryRunInjector::new(keymap);
-            while let Ok(ev) = read_framed_msg::<_, InputEvent>(&mut in_rx).await {
-                let _ = injector.inject(ev);
-            }
-            println!("[Host] 输入流关闭，共处理 {} 条输入事件", injector.injected_count);
-        }
-    });
-
-    // Stream 2 (Uni): 发送 2K/4K 4:4:4 无损脏矩形流
-    let mut video_tx = conn.open_uni().await?;
-    let mut capturer = SyntheticCodeCapturer::new(width, height);
-    let mut encoder = Tile444Encoder::new(DEFAULT_TILE_SIZE, 3);
-    let frame_interval = Duration::from_millis((1000 / fps.max(1)) as u64);
-
-    let mut frame_id = 0u64;
-    loop {
-        let tick_start = Instant::now();
-        if let Some(frame) = capturer.capture_next_frame(16)? {
-            let force_key = frame_id == 0;
-            if let Some(pkt) = encoder.encode_bgra(
-                frame_id,
-                frame.timestamp_us,
-                frame.width,
-                frame.height,
-                &frame.bgra,
-                force_key,
-                !force_key,
-            )? {
-                if let Err(e) = write_framed_msg(&mut video_tx, &pkt).await {
-                    eprintln!("[Host] 视频流发送结束: {}", e);
-                    break;
-                }
-            }
-            frame_id += 1;
-        }
-        let elapsed = tick_start.elapsed();
-        if elapsed < frame_interval {
-            tokio::time::sleep(frame_interval - elapsed).await;
-        }
-    }
-
-    ctrl_task.abort();
-    input_task.abort();
-    Ok(())
-}
-
-async fn run_connect(remote_addr: SocketAddr, token: String, max_frames: u64) -> Result<()> {
-    let client = QuicViewerClient::new()?;
-    let connect_start = Instant::now();
-    let conn = client.connect(remote_addr).await?;
-    println!(
-        "[Viewer] QUIC 已连接 {} (握手耗时 {:.1} ms)",
-        remote_addr,
-        connect_start.elapsed().as_secs_f64() * 1000.0
-    );
-
-    let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
-    let hello = ClientHello {
-        protocol_version: PROTOCOL_VERSION,
-        client_name: format!("my-remote-viewer-{:?}", PlatformOs::current()),
-        client_os: PlatformOs::current(),
-        auth_token: token,
-        preferred_color_mode: ColorMode::Yuv444,
-        preferred_keymap: KeymapProfile::MacToWinLinuxCoder,
-    };
-    write_framed_msg(&mut ctrl_tx, &hello).await?;
-
-    let welcome: HostWelcome = read_framed_msg(&mut ctrl_rx).await?;
-    if !welcome.accepted {
-        return Err(anyhow!(
-            "被控端拒绝连接: {}",
-            welcome.reason.unwrap_or_default()
-        ));
-    }
-    println!(
-        "[Viewer] 连接成功! 宿主机={} ({:?}), 分辨率={}x{}, 色彩={:?}",
-        welcome.host_name,
-        welcome.host_os,
-        welcome.display_width,
-        welcome.display_height,
-        welcome.active_color_mode
-    );
-
-    // 测一次真实应用层 Ping/Pong RTT
-    write_framed_msg(
-        &mut ctrl_tx,
-        &ControlMsg::Ping {
-            seq: 1,
-            client_ts_us: now_us(),
-        },
-    )
-    .await?;
-    if let ControlMsg::Pong { client_ts_us, .. } = read_framed_msg(&mut ctrl_rx).await? {
-        let rtt_ms = (now_us().saturating_sub(client_ts_us)) as f64 / 1000.0;
-        println!("[Viewer] 实测 QUIC 控制流 RTT = {:.2} ms", rtt_ms);
-    }
-
-    // 顺手测试高优先级输入流（模拟 Mac 按下 Cmd+C）
-    let mut input_tx = conn.open_uni().await?;
-    for ev in [
-        InputEvent::Key {
-            key: LogicalKey::MetaLeft,
-            pressed: true,
-        },
-        InputEvent::Key {
-            key: LogicalKey::Char('c'),
-            pressed: true,
-        },
-        InputEvent::Key {
-            key: LogicalKey::Char('c'),
-            pressed: false,
-        },
-        InputEvent::Key {
-            key: LogicalKey::MetaLeft,
-            pressed: false,
-        },
-    ] {
-        write_framed_msg(&mut input_tx, &ev).await?;
-    }
-
-    // 接收 2K/4K 4:4:4 视频/脏瓦片流并解码
-    let mut video_rx = conn.accept_uni().await?;
-    let mut decoder = Tile444Decoder::new();
-    let start = Instant::now();
-    let mut received_frames = 0u64;
-    let mut total_compressed_bytes = 0usize;
-    let mut total_tiles = 0usize;
-
-    while let Ok(pkt) = read_framed_msg::<_, VideoFramePacket>(&mut video_rx).await {
-        let pkt_bytes: usize = pkt.tiles.iter().map(|t| t.data.len()).sum();
-        let tiles_applied = decoder.apply_packet(&pkt)?;
-        received_frames += 1;
-        total_compressed_bytes += pkt_bytes;
-        total_tiles += tiles_applied;
-
-        if received_frames == 1 {
-            println!(
-                "[Viewer] 首帧 4:4:4 关键帧解码完成: {}x{}, 瓦片数={}, 压缩体积={:.1} KB",
-                pkt.screen_width,
-                pkt.screen_height,
-                tiles_applied,
-                pkt_bytes as f64 / 1024.0
-            );
-        }
-
-        if max_frames > 0 && received_frames >= max_frames {
-            break;
-        }
-    }
-
-    let secs = start.elapsed().as_secs_f64().max(0.001);
-    let avg_kbps = (total_compressed_bytes as f64 * 8.0 / 1000.0) / secs;
-    println!(
-        "[Viewer] 压测汇总: 接收 {} 帧 (共 {} 个 4:4:4 无损脏瓦片), 耗时 {:.2}s, 有效 FPS={:.1}, 平均码率={:.1} kbps ({:.2} Mbps)",
-        received_frames,
-        total_tiles,
-        secs,
-        received_frames as f64 / secs,
-        avg_kbps,
-        avg_kbps / 1000.0
-    );
 
     Ok(())
 }

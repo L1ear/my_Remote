@@ -1,16 +1,14 @@
 use super::*;
 use crate::config::{AppConfig, SavedPeer, ScaleMode};
 use crate::engine::{
-    ConnectedSessionInfo, EngineCommand, EngineHandle, EngineUiSnapshot, FrameBufferState,
-    HostServiceStatus, MeshStatus, PeerCardModel, SessionStatus,
+    ConnectStage, ConnectedSessionInfo, EngineHandle, EngineUiSnapshot, HostServiceStatus,
+    InputSender, MeshStatus, PeerCardModel, SessionStatus,
 };
 use crate::updater::UpdateStatus;
 use crate::service::WindowsServiceState;
 use my_remote_media::cursor_capture::ResolvedCursor;
 use my_remote_proto::{ColorMode, LinkMode, PlatformOs, RemoteMonitor, StandardCursor};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -84,14 +82,7 @@ fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) {
 }
 
 fn dummy_engine(snap: EngineUiSnapshot) -> EngineHandle {
-    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<EngineCommand>();
-    EngineHandle {
-        cmd_tx,
-        state: Arc::new(Mutex::new(snap)),
-        frames: Arc::new(Mutex::new(FrameBufferState::default())),
-        input_tx: Arc::new(std::sync::RwLock::new(None)),
-        clipboard_sync: Arc::new(Mutex::new(None)),
-    }
+    EngineHandle::for_test(snap)
 }
 
 fn mock_populated_snapshot() -> EngineUiSnapshot {
@@ -254,6 +245,7 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
         target_name: "STUDIO-4K".to_string(),
         target_ip: "10.126.126.2".to_string(),
         stage: "正在触发按需 P2P 打洞并建立加密连接…".to_string(),
+        stage_kind: ConnectStage::PunchingP2p,
         assisted: false,
     };
 
@@ -459,7 +451,9 @@ fn headless_session_privacy_popover_smoke_test() {
     };
     let mut ui_state =
         state::UiLocalState::new_session(&snap.config, Some(&info.host_ip), appearance);
-    ui_state.hud.show_privacy = true;
+    ui_state
+        .hud
+        .set_popover(state::HudPopover::Privacy, true);
 
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -484,7 +478,9 @@ fn headless_session_privacy_popover_smoke_test() {
 
     // 同时覆盖 macOS 被控端下的隐私屏保浮层与顶栏入口渲染
     info.host_os = PlatformOs::MacOs;
-    ui_state.hud.show_privacy = true;
+    ui_state
+        .hud
+        .set_popover(state::HudPopover::Privacy, true);
     let out_mac = ctx.run(raw, |c| {
         render_session_overlay(
             c,
@@ -531,7 +527,7 @@ fn session_hud_focus_keeps_system_shortcut_capture_enabled() {
 fn input_tx_rwlock_allows_concurrent_hook_and_gui_reads() {
     let snap = mock_populated_snapshot();
     let engine = dummy_engine(snap);
-    let (tx, mut rx) = mpsc::channel::<my_remote_proto::InputEvent>(8);
+    let (tx, _move_rx, mut reliable_rx) = InputSender::channel(8);
     *engine.input_tx.write().unwrap() = Some(tx);
 
     // 模拟 GUI 线程持有读锁发鼠标移动时，低级键盘钩子线程仍可无阻塞获取读锁并发送 Ctrl+T
@@ -541,30 +537,26 @@ fn input_tx_rwlock_allows_concurrent_hook_and_gui_reads() {
         .try_read()
         .expect("hook try_read must not contend with GUI read lock");
     let hook_tx = hook_read.as_ref().unwrap();
-    hook_tx
-        .try_send(my_remote_proto::InputEvent::Key {
-            key: my_remote_proto::LogicalKey::ControlLeft,
-            pressed: true,
-        })
-        .unwrap();
-    hook_tx
-        .try_send(my_remote_proto::InputEvent::Key {
-            key: my_remote_proto::LogicalKey::Char('t'),
-            pressed: true,
-        })
-        .unwrap();
+    hook_tx.send(my_remote_proto::InputEvent::Key {
+        key: my_remote_proto::LogicalKey::ControlLeft,
+        pressed: true,
+    });
+    hook_tx.send(my_remote_proto::InputEvent::Key {
+        key: my_remote_proto::LogicalKey::Char('t'),
+        pressed: true,
+    });
     drop(hook_read);
     drop(gui_read);
 
     assert_eq!(
-        rx.try_recv().unwrap(),
+        reliable_rx.try_recv().unwrap(),
         my_remote_proto::InputEvent::Key {
             key: my_remote_proto::LogicalKey::ControlLeft,
             pressed: true,
         }
     );
     assert_eq!(
-        rx.try_recv().unwrap(),
+        reliable_rx.try_recv().unwrap(),
         my_remote_proto::InputEvent::Key {
             key: my_remote_proto::LogicalKey::Char('t'),
             pressed: true,
@@ -598,7 +590,7 @@ fn headless_session_hud_layout_and_mip_atlas_smoke_test() {
     };
     let mut ui_state =
         state::UiLocalState::new_session(&snap.config, Some(&info.host_ip), appearance);
-    ui_state.hud.show_stats = true;
+    ui_state.hud.set_popover(state::HudPopover::Stats, true);
 
     // 分别在 100% / 125% / 200% DPI 下跑通多级图标图集 (16/32/64) 与物理像素对齐布局
     for ppp in [1.0_f32, 1.25, 2.0] {
@@ -766,7 +758,7 @@ fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
                 "fullscreen={fullscreen}, {start:?} to {end:?}"
             );
             assert!(state.window_cmd.is_none());
-            assert!(!state.hud.show_display);
+            assert!(!state.hud.is_popover_open(state::HudPopover::Display));
         }
 
         state.display_tabs.as_mut().unwrap().hide(2);
@@ -866,7 +858,7 @@ fn headless_session_virtual_display_and_hdr_popover_smoke_test() {
         );
         state.hud.expanded = true;
         state.hud.auto_hide_fullscreen = false;
-        state.hud.show_display = true;
+        state.hud.set_popover(state::HudPopover::Display, true);
 
         fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
@@ -964,7 +956,7 @@ fn headless_session_virtual_display_and_hdr_popover_smoke_test() {
     state.remote_monitor_id = Some(2);
     state.hud.expanded = true;
     state.hud.auto_hide_fullscreen = false;
-    state.hud.show_display = true;
+    state.hud.set_popover(state::HudPopover::Display, true);
     let mut run_sec = |t: f64| {
         ctx.run(
             egui::RawInput {
@@ -1234,7 +1226,7 @@ fn ui_snapshot_render() {
         &info,
         |s| {
             s.hud.expanded = true;
-            s.hud.show_stats = true;
+            s.hud.set_popover(state::HudPopover::Stats, true);
             s.hud.show_net_overlay = true;
             for v in [2.2, 2.0, 2.4, 1.9, 2.1, 1.8, 2.3, 2.0, 1.9, 1.7, 2.2, 2.6, 2.1, 1.9, 1.8] {
                 s.hud.rtt_history.push_back(v);
@@ -1258,7 +1250,7 @@ fn ui_snapshot_render() {
         &info,
         |s| {
             s.hud.expanded = true;
-            s.hud.show_more = true;
+            s.hud.set_popover(state::HudPopover::More, true);
             s.hud.show_net_overlay = true;
         },
         &out_dir.join("after_session_more_dark.png"),
@@ -1284,7 +1276,7 @@ fn ui_snapshot_render() {
         &priv_info,
         |s| {
             s.hud.expanded = true;
-            s.hud.show_privacy = true;
+            s.hud.set_popover(state::HudPopover::Privacy, true);
             s.hud.show_net_overlay = true;
         },
         &out_dir.join("after_session_privacy_dark.png"),
@@ -1355,7 +1347,7 @@ fn ui_snapshot_render() {
                 .as_mut()
                 .unwrap()
                 .select(2, &dummy_engine(snap.clone()));
-            s.hud.show_display = true;
+            s.hud.set_popover(state::HudPopover::Display, true);
             s.hud.show_net_overlay = true;
         },
         &out_dir.join("after_session_light.png"),
@@ -1995,9 +1987,9 @@ fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
             .to_string(),
     );
     hud::sync_session_notices(&mut ui_state, &notice_info);
-    let (msg, is_warn, _) = ui_state.session_toast.as_ref().expect("toast should pop");
-    assert!(msg.contains("已自动切换至虚拟屏"));
-    assert!(!is_warn);
+    let toast = ui_state.session_toast.as_ref().expect("toast should pop");
+    assert!(toast.message.contains("已自动切换至虚拟屏"));
+    assert!(!toast.is_warning_like());
 
     // 关闭弹窗后，相同 notice 不应再次弹出
     ui_state.session_toast = None;
@@ -2014,12 +2006,12 @@ fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
         .unwrap()
         .last_notice = Some("⚠ 当前虚拟屏运行在基础显示适配器".to_string());
     hud::sync_session_notices(&mut ui_state, &notice_info);
-    let (warn_msg, is_warn, _) = ui_state
+    let warn_toast = ui_state
         .session_toast
         .as_ref()
         .expect("warning toast should pop");
-    assert!(warn_msg.contains("基础显示适配器"));
-    assert!(*is_warn);
+    assert!(warn_toast.message.contains("基础显示适配器"));
+    assert!(warn_toast.is_warning_like());
 
     // 告警自动淡出后，远端短暂抖动 Some -> None -> Some 不得在冷却期内反复重新弹出
     ui_state.session_toast = None;

@@ -1,9 +1,11 @@
-//! 前端界面局部状态：外观偏好持久化（`ui_prefs.json`）、远控悬浮 HUD 状态与远控输入控制状态
+//! 前端界面局部状态：外观偏好缓存与异步持久化（`ui_prefs.json`）、远控悬浮 HUD 状态与远控输入控制状态。
 
 use super::theme::AccentPreset;
 use crate::config::{AppConfig, ScaleMode};
 use egui::{Pos2, Vec2};
+use my_remote_proto::NoticeSeverity;
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 界面主题偏好：深色 / 浅色 / 跟随系统
@@ -24,7 +26,7 @@ fn default_net_overlay_opacity_pct() -> u8 {
 }
 
 /// 纯界面偏好（与网络/被控配置解耦，单独存放在 `config.json` 同目录的 `ui_prefs.json`）
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UiPrefs {
     #[serde(default)]
     pub theme_mode: ThemeMode,
@@ -65,6 +67,36 @@ impl Default for UiPrefs {
     }
 }
 
+static UI_PREFS_CACHE: OnceLock<Mutex<UiPrefs>> = OnceLock::new();
+#[cfg(not(test))]
+static UI_PREFS_SAVER: OnceLock<std::sync::mpsc::Sender<UiPrefs>> = OnceLock::new();
+
+fn enqueue_async_prefs_save(prefs: UiPrefs) {
+    #[cfg(test)]
+    {
+        let _ = prefs;
+    }
+    #[cfg(not(test))]
+    {
+        let tx = UI_PREFS_SAVER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<UiPrefs>();
+            let _ = std::thread::Builder::new()
+                .name("ui-prefs-writer".into())
+                .spawn(move || {
+                    while let Ok(mut latest) = rx.recv() {
+                        // 合并短时间内连续的偏好改动，仅写盘最终状态
+                        while let Ok(newer) = rx.try_recv() {
+                            latest = newer;
+                        }
+                        latest.save_to_disk();
+                    }
+                });
+            tx
+        });
+        let _ = tx.send(prefs);
+    }
+}
+
 impl UiPrefs {
     fn path() -> std::path::PathBuf {
         AppConfig::config_path().with_file_name("ui_prefs.json")
@@ -77,13 +109,45 @@ impl UiPrefs {
             .unwrap_or_default()
     }
 
-    pub fn save(&self) {
+    /// 获取进程内权威缓存的 `UiPrefs`（仅首次启动时读盘一次，渲染与 IPC 同步零磁盘 I/O）
+    pub fn cached() -> Self {
+        let cell = UI_PREFS_CACHE.get_or_init(|| Mutex::new(Self::load()));
+        cell.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 原子更新内存缓存并异步投递后台写盘线程（变更为空操作时不触发写盘）
+    pub fn update(mutator: impl FnOnce(&mut UiPrefs)) -> Self {
+        let cell = UI_PREFS_CACHE.get_or_init(|| Mutex::new(Self::load()));
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.clone();
+        mutator(&mut guard);
+        guard.net_overlay_opacity_pct = guard
+            .net_overlay_opacity_pct
+            .clamp(MIN_NET_OVERLAY_OPACITY_PCT, MAX_NET_OVERLAY_OPACITY_PCT);
+        let after = guard.clone();
+        drop(guard);
+        if after != before {
+            enqueue_async_prefs_save(after.clone());
+        }
+        after
+    }
+
+    #[cfg(not(test))]
+    fn save_to_disk(&self) {
         let path = Self::path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::write(&path, &json);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::write(&path, &json);
+            }
         }
     }
 
@@ -95,25 +159,16 @@ impl UiPrefs {
         pin_hud: bool,
         start_hud_collapsed: bool,
     ) {
-        let clamped_pct =
-            net_overlay_opacity_pct.clamp(MIN_NET_OVERLAY_OPACITY_PCT, MAX_NET_OVERLAY_OPACITY_PCT);
-        let mut prefs = Self::load();
-        if prefs.show_net_overlay == show_net_overlay
-            && prefs.net_overlay_compact_card == net_overlay_compact_card
-            && prefs.net_overlay_opacity_pct == clamped_pct
-            && prefs.auto_hide_hud_fullscreen == auto_hide_hud_fullscreen
-            && prefs.pin_hud == pin_hud
-            && prefs.start_hud_collapsed == start_hud_collapsed
-        {
-            return;
-        }
-        prefs.show_net_overlay = show_net_overlay;
-        prefs.net_overlay_compact_card = net_overlay_compact_card;
-        prefs.net_overlay_opacity_pct = clamped_pct;
-        prefs.auto_hide_hud_fullscreen = auto_hide_hud_fullscreen;
-        prefs.pin_hud = pin_hud;
-        prefs.start_hud_collapsed = start_hud_collapsed;
-        prefs.save();
+        let clamped_pct = net_overlay_opacity_pct
+            .clamp(MIN_NET_OVERLAY_OPACITY_PCT, MAX_NET_OVERLAY_OPACITY_PCT);
+        Self::update(|prefs| {
+            prefs.show_net_overlay = show_net_overlay;
+            prefs.net_overlay_compact_card = net_overlay_compact_card;
+            prefs.net_overlay_opacity_pct = clamped_pct;
+            prefs.auto_hide_hud_fullscreen = auto_hide_hud_fullscreen;
+            prefs.pin_hud = pin_hud;
+            prefs.start_hud_collapsed = start_hud_collapsed;
+        });
     }
 }
 
@@ -127,7 +182,7 @@ pub struct AppearanceState {
 
 impl AppearanceState {
     pub fn load_with_system_dark(system_dark: bool) -> Self {
-        let prefs = UiPrefs::load();
+        let prefs = UiPrefs::cached();
         Self {
             theme_mode: prefs.theme_mode,
             accent: prefs.accent,
@@ -146,20 +201,22 @@ impl AppearanceState {
     pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         if self.theme_mode != mode {
             self.theme_mode = mode;
-            let mut prefs = UiPrefs::load();
-            prefs.theme_mode = self.theme_mode;
-            prefs.accent = self.accent;
-            prefs.save();
+            let accent = self.accent;
+            UiPrefs::update(|prefs| {
+                prefs.theme_mode = mode;
+                prefs.accent = accent;
+            });
         }
     }
 
     pub fn set_accent(&mut self, accent: AccentPreset) {
         if self.accent != accent {
             self.accent = accent;
-            let mut prefs = UiPrefs::load();
-            prefs.theme_mode = self.theme_mode;
-            prefs.accent = self.accent;
-            prefs.save();
+            let theme_mode = self.theme_mode;
+            UiPrefs::update(|prefs| {
+                prefs.theme_mode = theme_mode;
+                prefs.accent = accent;
+            });
         }
     }
 }
@@ -172,6 +229,49 @@ pub enum WindowCmd {
     ToggleMaximize,
     Close,
     Resize(winit::window::ResizeDirection),
+}
+
+/// 远控 HUD 内互斥展开的子浮层（类型层杜绝多个浮层同时为 `true` 的非法状态）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudPopover {
+    Stats,
+    Display,
+    Privacy,
+    More,
+}
+
+impl HudPopover {
+    pub fn egui_id(self) -> egui::Id {
+        match self {
+            Self::Stats => egui::Id::new("remote_hud_stats_popover"),
+            Self::Display => egui::Id::new("remote_hud_display_popover"),
+            Self::Privacy => egui::Id::new("remote_hud_privacy_popover"),
+            Self::More => egui::Id::new("remote_hud_more_popover"),
+        }
+    }
+}
+
+/// 远控叠加层向窗口事件循环投递的延迟动作队列（替代 4 个分散的 `request_*` 布尔标志）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAction {
+    ToggleFullscreen,
+    Disconnect,
+    LockAndDisconnect,
+    OpenFileTransfer,
+}
+
+/// 远控会话内悬浮提示气泡（携带结构化严重级别，告别渲染层字符串猜测）
+#[derive(Debug, Clone)]
+pub struct SessionToast {
+    pub message: String,
+    pub severity: NoticeSeverity,
+    pub created_at: Instant,
+}
+
+impl SessionToast {
+    pub fn is_warning_like(&self) -> bool {
+        matches!(self.severity, NoticeSeverity::Warning | NoticeSeverity::Error)
+    }
 }
 
 /// 悬浮控制窗边缘吸附停靠方位（仿 UU 远程：贴顶超薄胶囊 / 贴左右侧悬浮球 / 自由悬浮）
@@ -190,14 +290,8 @@ pub struct HudState {
     pub expanded: bool,
     /// true = 固定高亮不自动淡出；false = 鼠标移开后平滑淡化
     pub pinned: bool,
-    /// 是否展开实时性能统计浮层
-    pub show_stats: bool,
-    /// 是否展开「分辨率与缩放」综合浮层面板
-    pub show_display: bool,
-    /// 是否展开「远端隐私与自动锁屏」安全浮层面板
-    pub show_privacy: bool,
-    /// 是否展开「更多与工具」浮层面板（释键 / CAD / 只读 / 悬浮窗偏好）
-    pub show_more: bool,
+    /// 当前互斥展开的唯一子浮层（`None` 表示全部收起）
+    pub open_popover: Option<HudPopover>,
     /// 是否在画面右下角纯叠加显示极简网络与性能状态 OSD（鼠标完全穿透）
     pub show_net_overlay: bool,
     /// 右下角网络状态 OSD 样式：false = 单行分段玻璃胶囊（默认），true = 双行紧凑卡片（带延迟曲线）
@@ -234,10 +328,7 @@ impl Default for HudState {
         Self {
             expanded: true,
             pinned: false,
-            show_stats: false,
-            show_display: false,
-            show_privacy: false,
-            show_more: false,
+            open_popover: None,
             show_net_overlay: false,
             net_overlay_compact_card: false,
             net_overlay_opacity_pct: DEFAULT_NET_OVERLAY_OPACITY_PCT,
@@ -281,15 +372,37 @@ impl HudState {
         );
     }
 
-    pub fn close_all_popovers(&mut self) {
-        self.show_stats = false;
-        self.show_display = false;
-        self.show_privacy = false;
-        self.show_more = false;
+    #[inline]
+    pub fn is_popover_open(&self, kind: HudPopover) -> bool {
+        self.open_popover == Some(kind)
     }
 
+    #[inline]
+    pub fn toggle_popover(&mut self, kind: HudPopover) {
+        self.open_popover = if self.open_popover == Some(kind) {
+            None
+        } else {
+            Some(kind)
+        };
+    }
+
+    #[inline]
+    pub fn set_popover(&mut self, kind: HudPopover, open: bool) {
+        if open {
+            self.open_popover = Some(kind);
+        } else if self.open_popover == Some(kind) {
+            self.open_popover = None;
+        }
+    }
+
+    #[inline]
+    pub fn close_all_popovers(&mut self) {
+        self.open_popover = None;
+    }
+
+    #[inline]
     pub fn any_popover_open(&self) -> bool {
-        self.show_stats || self.show_display || self.show_privacy || self.show_more
+        self.open_popover.is_some()
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -353,10 +466,10 @@ pub struct UiLocalState {
     pub focused: bool,
     /// 当前缓存的远端自定义光标 GPU 纹理（按 64-bit 内容哈希复用，断开会话时释放）
     pub custom_cursor_tex: Option<(u64, egui::TextureHandle)>,
-    pub request_toggle_fullscreen: bool,
-    pub request_disconnect: bool,
-    pub request_lock_and_disconnect: bool,
-    pub request_open_file_transfer: bool,
+    /// 最近一帧是否处于远端自定义软件光标状态（供 `CursorMoved` 零快照触发重绘）
+    pub has_custom_cursor: bool,
+    /// 本帧 HUD 产生的延迟动作队列（在事件循环本帧末尾统一消费）
+    pub pending_actions: Vec<SessionAction>,
     /// 主题偏好、强调色与当前系统是否为深色（跟随系统时使用）
     pub theme_mode: ThemeMode,
     pub accent: AccentPreset,
@@ -369,18 +482,23 @@ pub struct UiLocalState {
     pub win_hook_intercepted: u64,
     pub win_hook_leaked: u64,
     pub win_hook_error: Option<String>,
-    /// 远控会话内悬浮提示气泡（消息、是否告警、创建时间）
-    pub session_toast: Option<(String, bool, Instant)>,
-    /// 已同步到悬浮提示气泡的最新远端显示/虚拟屏通知（避免重复弹出）
+    /// 当前正在展示的会话悬浮提示气泡
+    pub session_toast: Option<SessionToast>,
+    /// 等待按序展示的后续会话提示气泡队列（彻底修复同帧到达的显示/虚拟屏通知互相吞没）
+    pub pending_toasts: VecDeque<(String, NoticeSeverity)>,
+    /// 已同步到悬浮提示气泡的最新远端显示/虚拟屏/隐私通知（各自独立去重）
     pub last_seen_display_notice: Option<String>,
     pub last_seen_vdd_notice: Option<String>,
-    /// 最近一次弹出的告警类虚拟屏提示及其时间（抑制 `Some -> None -> Some` 短时抖动重复弹窗）
+    pub last_seen_privacy_notice: Option<String>,
+    /// 最近一次弹出的告警类提示及其时间（抑制 `Some -> None -> Some` 短时抖动重复弹窗）
     pub last_warning_toast_shown: Option<(String, Instant)>,
     /// 本次会话内被用户手动关闭的告警提示集合（避免点 `×` 后因状态抖动再次弹回）
     pub dismissed_warning_toasts: HashSet<String>,
     /// 缓存当前所在本机显示器的最优远控匹配分辨率：`(native_display_id, backing_px, resolved_px)`
     pub cached_local_monitor_px: Option<(u32, (u32, u32), (u32, u32))>,
 }
+
+const MAX_PENDING_TOASTS: usize = 4;
 
 impl UiLocalState {
     /// The session HUD can hold widget focus while the native viewer still owns
@@ -395,7 +513,7 @@ impl UiLocalState {
         appearance: AppearanceState,
     ) -> Self {
         let mut hud = HudState::default();
-        hud.apply_prefs(&UiPrefs::load());
+        hud.apply_prefs(&UiPrefs::cached());
         hud.reset_for_session();
         let peer = peer_ip.and_then(|ip| cfg.find_saved_peer(ip));
         let scale_mode = peer
@@ -418,10 +536,8 @@ impl UiLocalState {
             pointer_px: None,
             focused: true,
             custom_cursor_tex: None,
-            request_toggle_fullscreen: false,
-            request_disconnect: false,
-            request_lock_and_disconnect: false,
-            request_open_file_transfer: false,
+            has_custom_cursor: false,
+            pending_actions: Vec::new(),
             theme_mode: appearance.theme_mode,
             accent: appearance.accent,
             system_dark: appearance.system_dark,
@@ -435,33 +551,93 @@ impl UiLocalState {
             win_hook_leaked: 0,
             win_hook_error: None,
             session_toast: None,
+            pending_toasts: VecDeque::new(),
             last_seen_display_notice: None,
             last_seen_vdd_notice: None,
+            last_seen_privacy_notice: None,
             last_warning_toast_shown: None,
             dismissed_warning_toasts: HashSet::new(),
             cached_local_monitor_px: None,
         }
     }
 
-    /// 推送一条远控会话内悬浮提示气泡（如不支持分辨率自动切虚拟屏、锁屏暂存适配等）
-    pub fn push_session_toast(&mut self, msg: impl Into<String>, is_warning: bool) {
+    pub fn push_action(&mut self, action: SessionAction) {
+        if !self.pending_actions.contains(&action) {
+            self.pending_actions.push(action);
+        }
+    }
+
+    pub fn drain_actions(&mut self) -> std::vec::Drain<'_, SessionAction> {
+        self.pending_actions.drain(..)
+    }
+
+    /// 推送一条远控会话内悬浮提示气泡；若当前已有提示正在展示则排队等候，绝不互相吞没。
+    pub fn push_session_toast(&mut self, msg: impl Into<String>, severity: NoticeSeverity) {
         let msg = msg.into();
         if msg.trim().is_empty() {
             return;
         }
+        if self
+            .session_toast
+            .as_ref()
+            .is_some_and(|cur| cur.message == msg)
+            || self.pending_toasts.iter().any(|(m, _)| m == &msg)
+        {
+            return;
+        }
         let now = Instant::now();
-        if is_warning {
+        if matches!(severity, NoticeSeverity::Warning | NoticeSeverity::Error) {
             self.last_warning_toast_shown = Some((msg.clone(), now));
         }
-        self.session_toast = Some((msg, is_warning, now));
+        if self.session_toast.is_none() {
+            self.session_toast = Some(SessionToast {
+                message: msg,
+                severity,
+                created_at: now,
+            });
+        } else {
+            if self.pending_toasts.len() >= MAX_PENDING_TOASTS {
+                self.pending_toasts.pop_front();
+            }
+            self.pending_toasts.push_back((msg, severity));
+        }
+    }
+
+    /// 当前提示自然过期后弹出下一条排队的提示
+    pub fn expire_current_toast(&mut self) {
+        self.session_toast = None;
+        self.promote_next_toast();
     }
 
     /// 手动关闭当前会话悬浮提示气泡；若为告警提示，则在本会话内抑制同文案反复弹回
     pub fn dismiss_session_toast(&mut self) {
-        if let Some((msg, is_warning, _)) = self.session_toast.take() {
-            if is_warning {
-                self.dismissed_warning_toasts.insert(msg);
+        if let Some(toast) = self.session_toast.take() {
+            if toast.is_warning_like() {
+                self.dismissed_warning_toasts.insert(toast.message);
             }
+        }
+        self.promote_next_toast();
+    }
+
+    fn promote_next_toast(&mut self) {
+        if self.session_toast.is_some() {
+            return;
+        }
+        while let Some((msg, severity)) = self.pending_toasts.pop_front() {
+            let warn_like = matches!(severity, NoticeSeverity::Warning | NoticeSeverity::Error);
+            if warn_like && self.dismissed_warning_toasts.contains(&msg) {
+                continue;
+            }
+            let now = Instant::now();
+            if warn_like {
+                self.last_warning_toast_shown = Some((msg.clone(), now));
+            }
+            self.session_toast = Some(SessionToast {
+                message: msg,
+                severity,
+                created_at: now,
+            });
+            break;
         }
     }
 

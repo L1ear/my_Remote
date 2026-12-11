@@ -497,28 +497,6 @@ fn rtt_bars(rtt_ms: Option<f64>) -> u8 {
     }
 }
 
-fn infer_pipeline_step(stage: &str) -> u8 {
-    if stage.contains("握手")
-        || stage.contains("4:4:4")
-        || stage.contains("画面")
-        || stage.contains("协商")
-    {
-        2
-    } else if stage.contains("打洞")
-        || stage.contains("唤醒")
-        || stage.contains("P2P 直连")
-        || stage.contains("重连")
-        || stage.contains("重试")
-        || stage.contains("等待对端")
-        || stage.contains("加密连接")
-        || stage.contains("加密会话")
-    {
-        1
-    } else {
-        0
-    }
-}
-
 pub fn build_hub_payload(
     snap: &EngineUiSnapshot,
     theme_mode: ThemeMode,
@@ -862,12 +840,13 @@ pub fn build_hub_payload(
             target_name,
             target_ip,
             stage,
+            stage_kind,
             assisted,
         } => SessionDto::Connecting {
             target_name: target_name.clone(),
             target_ip: target_ip.clone(),
             stage: stage.clone(),
-            active_step: infer_pipeline_step(stage),
+            active_step: stage_kind.pipeline_step(),
             assisted: *assisted,
         },
         SessionStatus::NeedPassword {

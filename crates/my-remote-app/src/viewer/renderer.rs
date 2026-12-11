@@ -297,12 +297,6 @@ impl Renderer {
         })
     }
 
-    pub async fn new(window: Arc<Window>, desktop: (u32, u32)) -> Result<Self> {
-        let mut this = Self::new_shell(window).await?;
-        this.set_desktop_size(desktop)?;
-        Ok(this)
-    }
-
     #[allow(dead_code)]
     pub fn surface_size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
@@ -858,48 +852,6 @@ impl Renderer {
         for id in &full_output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
-        Ok(true)
-    }
-
-    pub fn draw(&mut self) -> Result<bool> {
-        self.flush_tile_mask();
-        let target = match self.surface.get_current_texture() {
-            Ok(texture) => texture,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
-                return Ok(false);
-            }
-            Err(wgpu::SurfaceError::Timeout) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        };
-        let view = target.texture.create_view(&Default::default());
-        let clear = Self::surface_clear_color(self.config.format.is_srgb(), true);
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                occlusion_query_set: None,
-                timestamp_writes: None,
-            });
-            if self.desktop.has_frame_content {
-                if let Some(group) = &self.desktop.bind_group {
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, group, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-            }
-        }
-        self.queue.submit([encoder.finish()]);
-        target.present();
         Ok(true)
     }
 }

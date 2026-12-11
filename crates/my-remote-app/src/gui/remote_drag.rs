@@ -1,4 +1,4 @@
-use super::window_native_hwnd;
+use super::platform::window_native_hwnd;
 use windows::Win32::{
     Foundation::POINT,
     UI::{
