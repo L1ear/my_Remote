@@ -409,6 +409,7 @@ pub(super) async fn session_with_hello(
     let input = run_input_pipeline(
         conn,
         InputPipelineContext {
+            #[cfg(not(target_os = "linux"))]
             keymap,
             init_size: (width, height),
             last_input_us: last_input_us.clone(),

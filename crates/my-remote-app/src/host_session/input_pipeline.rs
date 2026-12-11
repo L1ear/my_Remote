@@ -8,7 +8,9 @@ use super::monitors::{self, DisplayInputs};
 use crate::now_us;
 use anyhow::{Context, Result};
 use my_remote_net::quic_transport::QuicConnection;
-use my_remote_proto::{read_framed_msg_limited, InputEvent, KeymapProfile, MouseButton};
+use my_remote_proto::{read_framed_msg_limited, InputEvent, MouseButton};
+#[cfg(not(target_os = "linux"))]
+use my_remote_proto::KeymapProfile;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +27,7 @@ use my_remote_input::{linux::LinuxX11Injector, InputInjector};
 use my_remote_input::{DryRunInjector, InputInjector};
 
 pub(super) struct InputPipelineContext {
+    #[cfg(not(target_os = "linux"))]
     pub keymap: KeymapProfile,
     pub init_size: (u32, u32),
     pub last_input_us: Arc<AtomicU64>,
