@@ -1386,13 +1386,18 @@ pub fn run_apply_update(
 #[cfg(windows)]
 fn spawn_unelevated_gui(target_bin: &Path, target_dir: &Path) {
     if crate::engine::is_process_elevated() {
-        match try_spawn_via_explorer_shell_token(target_bin, target_dir) {
-            Ok(()) => {
+        match try_spawn_via_explorer_shell_token(target_bin, target_dir, &["--no-deelevate"]) {
+            Ok(true) => {
                 tracing::info!(
                     exe = %target_bin.display(),
                     "已通过桌面 Shell 降权令牌拉起新版 GUI（Medium IL）"
                 );
                 return;
+            }
+            Ok(false) => {
+                tracing::info!(
+                    "桌面 Explorer 本身处于提权状态（UAC 已关闭或内置管理员），沿用当前令牌启动 GUI"
+                );
             }
             Err(e) => {
                 tracing::warn!(
@@ -1404,23 +1409,159 @@ fn spawn_unelevated_gui(target_bin: &Path, target_dir: &Path) {
     let _ = Command::new(target_bin).current_dir(target_dir).spawn();
 }
 
-/// 从提权后的更新助手中借用桌面 `explorer.exe` 的普通用户主令牌（Medium IL）启动 GUI，
-/// 防止更新后主工作台继承管理员权限（High IL）进而因 Windows UIPI 拦截 PixPin 等截图工具的 F1 全局热键。
+/// Windows GUI 启动自愈降权：
+/// 若当前 GUI 进程被旧版本更新助手、旧版安装器或管理员终端以 High IL 提权拉起，
+/// 则自动借用同会话 `explorer.exe` 的普通用户主令牌（Medium IL）重新拉起自身并退出当前高权限外壳，
+/// 彻底避免 Windows UIPI 屏蔽 PixPin / Snipaste 等普通权限截图软件的 `F1` 全局热键。
+///
+/// 返回 `true` 表示已成功拉起降权子进程，调用方应立即退出；返回 `false` 表示无需或无法降权，继续正常启动。
 #[cfg(windows)]
-fn try_spawn_via_explorer_shell_token(target_bin: &Path, target_dir: &Path) -> Result<()> {
+pub fn try_relaunch_gui_unelevated(minimized: bool) -> bool {
+    if !crate::engine::is_process_elevated() {
+        return false;
+    }
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let work_dir = cur_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut args = vec!["--no-deelevate"];
+    if minimized {
+        args.push("--minimized");
+    }
+    match try_spawn_via_explorer_shell_token(&cur_exe, &work_dir, &args) {
+        Ok(true) => {
+            tracing::info!(
+                exe = %cur_exe.display(),
+                minimized,
+                "检测到 GUI 以管理员高权限启动，已借用桌面 Shell 令牌降权重启为 Medium IL"
+            );
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::warn!(
+                "GUI 启动自愈降权失败，继续在当前进程运行（可能导致低权限截图热键受 UIPI 隔离）: {e:#}"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn format_windows_command_line(exe: &Path, extra_args: &[&str]) -> String {
+    let mut cmd = format!("\"{}\"", exe.to_string_lossy());
+    for arg in extra_args {
+        cmd.push(' ');
+        if arg.contains(' ') || arg.contains('\t') || arg.contains('"') {
+            cmd.push('"');
+            cmd.push_str(&arg.replace('"', "\\\""));
+            cmd.push('"');
+        } else {
+            cmd.push_str(arg);
+        }
+    }
+    cmd
+}
+
+/// 查找当前交互会话内的 `explorer.exe` 进程 PID（先试 `GetShellWindow`，若在隐藏桌面/无窗口上下文中返回 0 则回落 ToolHelp 快照）。
+#[cfg(windows)]
+fn find_session_explorer_pid() -> Option<u32> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    struct SnapGuard(HANDLE);
+    impl Drop for SnapGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if !shell_hwnd.0.is_null() {
+            let mut shell_pid = 0u32;
+            GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
+            if shell_pid != 0 {
+                return Some(shell_pid);
+            }
+        }
+
+        let mut my_session = 0u32;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session).is_err() {
+            return None;
+        }
+        let Ok(snap_raw) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return None;
+        };
+        let snap = SnapGuard(snap_raw);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap.0, &mut entry).is_err() {
+            return None;
+        }
+        loop {
+            let name_len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+            if name.eq_ignore_ascii_case("explorer.exe") {
+                let mut proc_session = 0u32;
+                if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session).is_ok()
+                    && proc_session == my_session
+                {
+                    return Some(entry.th32ProcessID);
+                }
+            }
+            if Process32NextW(snap.0, &mut entry).is_err() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// 从提权进程中借用同会话桌面 `explorer.exe` 的普通用户主令牌（Medium IL）启动目标进程，
+/// 防止主工作台继承管理员权限（High IL）进而因 Windows UIPI 拦截 PixPin 等截图工具的 F1 全局热键。
+///
+/// 返回 `Ok(true)` 表示已使用非提权令牌成功拉起子进程；
+/// 返回 `Ok(false)` 表示桌面 `explorer.exe` 本身亦处于提权状态（例如 UAC 已关闭），无需降权。
+#[cfg(windows)]
+fn try_spawn_via_explorer_shell_token(
+    target_bin: &Path,
+    target_dir: &Path,
+    extra_args: &[&str],
+) -> Result<bool> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
-        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
-        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+        DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation, TokenPrimary,
+        TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{
         CreateProcessWithTokenW, OpenProcess, OpenProcessToken, LOGON_WITH_PROFILE,
         PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
         STARTUPINFOW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
@@ -1433,20 +1574,15 @@ fn try_spawn_via_explorer_shell_token(target_bin: &Path, target_dir: &Path) -> R
         }
     }
 
+    let shell_pid =
+        find_session_explorer_pid().ok_or_else(|| anyhow!("当前会话未找到桌面 explorer.exe 进程"))?;
+
     let exe_wide: Vec<u16> = target_bin.as_os_str().encode_wide().chain(Some(0)).collect();
     let dir_wide: Vec<u16> = target_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let cmd_str = format_windows_command_line(target_bin, extra_args);
+    let mut cmd_wide: Vec<u16> = cmd_str.encode_utf16().chain(Some(0)).collect();
 
     unsafe {
-        let shell_hwnd = GetShellWindow();
-        if shell_hwnd.0.is_null() {
-            return Err(anyhow!("未找到桌面 Shell 窗口"));
-        }
-        let mut shell_pid = 0u32;
-        GetWindowThreadProcessId(shell_hwnd, Some(&mut shell_pid));
-        if shell_pid == 0 {
-            return Err(anyhow!("无法获取桌面 Shell 进程 PID"));
-        }
-
         let shell_proc = HandleGuard(
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shell_pid)
                 .context("OpenProcess(explorer.exe) 失败")?,
@@ -1460,6 +1596,22 @@ fn try_spawn_via_explorer_shell_token(target_bin: &Path, target_dir: &Path) -> R
         )
         .context("OpenProcessToken(explorer.exe) 失败")?;
         let shell_token = HandleGuard(raw_shell_token);
+
+        // 若 explorer.exe 本身已是提权状态（UAC 关闭 / 内置 Administrator），直接跳过降权避免无意义重启
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        if GetTokenInformation(
+            shell_token.0,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok()
+            && elevation.TokenIsElevated != 0
+        {
+            return Ok(false);
+        }
 
         let mut raw_primary_token = HANDLE::default();
         DuplicateTokenEx(
@@ -1486,7 +1638,7 @@ fn try_spawn_via_explorer_shell_token(target_bin: &Path, target_dir: &Path) -> R
             primary_token.0,
             LOGON_WITH_PROFILE,
             PCWSTR(exe_wide.as_ptr()),
-            None,
+            Some(PWSTR(cmd_wide.as_mut_ptr())),
             PROCESS_CREATION_FLAGS(0),
             None,
             PCWSTR(dir_wide.as_ptr()),
@@ -1498,7 +1650,7 @@ fn try_spawn_via_explorer_shell_token(target_bin: &Path, target_dir: &Path) -> R
         let _thread_guard = HandleGuard(pi.hThread);
     }
 
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -2310,5 +2462,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_deelevate_helpers_format_args_and_probe_explorer_safely() {
+        let cmd = format_windows_command_line(
+            Path::new(r"C:\Program Files\my_Remote\my-remote-app.exe"),
+            &["--no-deelevate", "--minimized"],
+        );
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\my_Remote\my-remote-app.exe" --no-deelevate --minimized"#
+        );
+
+        // 非阻塞探针：在交互桌面会话中应能通过 GetShellWindow 或 ToolHelp 回落找到 explorer.exe，
+        // 在无桌面的 GitHub Actions runner 中返回 None 也绝不崩溃。
+        let pid = find_session_explorer_pid();
+        if let Some(p) = pid {
+            assert!(p > 0);
+        }
     }
 }

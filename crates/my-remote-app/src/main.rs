@@ -35,6 +35,10 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     minimized: bool,
 
+    /// [内部] 跳过 Windows GUI 启动自愈降权（防止递归重启）
+    #[arg(long, hide = true, default_value_t = false)]
+    no_deelevate: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -46,6 +50,9 @@ enum Commands {
         /// 启动后直接隐藏至系统托盘后台常驻
         #[arg(long, default_value_t = false)]
         minimized: bool,
+        /// [内部] 跳过 Windows GUI 启动自愈降权（防止递归重启）
+        #[arg(long, hide = true, default_value_t = false)]
+        no_deelevate: bool,
     },
     /// 共享当前主机主显示器，输出本次启动的桌面配对码（CLI 兼容模式）
     DesktopHost {
@@ -249,8 +256,10 @@ fn attach_parent_console_if_cli() {
     // 仅当存在 CLI 子命令/标志（排除无参双击或 --minimized 静默进托盘）时才挂载父终端控制台，
     // 确保双击启动 GUI 与后台服务 0 黑框，同时完整保留 PowerShell/CMD 下的 CLI 输出。
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let is_gui_launch =
-        args.is_empty() || args.iter().all(|a| a == "gui" || a == "--minimized");
+    let is_gui_launch = args.is_empty()
+        || args
+            .iter()
+            .all(|a| a == "gui" || a == "--minimized" || a == "--no-deelevate");
     if !is_gui_launch {
         unsafe {
             let _ = windows::Win32::System::Console::AttachConsole(
@@ -393,6 +402,23 @@ fn main() -> Result<()> {
         _ => {}
     }
 
+    #[cfg(not(windows))]
+    let _ = cli.no_deelevate;
+
+    #[cfg(windows)]
+    if let Some((minimized, no_deelevate)) = match &cli.command {
+        None => Some((cli.minimized, cli.no_deelevate)),
+        Some(Commands::Gui {
+            minimized,
+            no_deelevate,
+        }) => Some((cli.minimized || *minimized, cli.no_deelevate || *no_deelevate)),
+        _ => None,
+    } {
+        if !no_deelevate && updater::try_relaunch_gui_unelevated(minimized) {
+            return Ok(());
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -403,7 +429,11 @@ fn main() -> Result<()> {
             updater::schedule_post_update_cleanup();
             gui::run_gui(rt.handle().clone(), cli.minimized)
         }
-        Some(Commands::Gui { minimized }) => {
+        Some(Commands::Gui {
+            minimized,
+            no_deelevate,
+        }) => {
+            let _ = no_deelevate;
             let _ = host_session::physical_pixels();
             updater::schedule_post_update_cleanup();
             gui::run_gui(rt.handle().clone(), cli.minimized || minimized)
