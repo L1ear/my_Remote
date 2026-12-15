@@ -31,6 +31,10 @@ use crate::{
 
 pub(crate) const HOLE_PUNCH_PACKET_BODY_LEN: u16 = 16;
 const MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS: usize = 4;
+/// Listener idle retention TTL (seconds). Must exceed the longest `sym_to_cone` long-tail
+/// backoff (180s) so slow IPS-cooldown retries keep the same remote listener port instead
+/// of forcing listener recreation and resetting comb scan progress back to Round 0.
+pub(crate) const LISTENER_IDLE_TTL_SECS: u64 = 210;
 
 /// Process-wide UDP hole-punching token bucket shared across all symmetric/cone senders.
 /// Caps aggregate output at ~1800 packets/sec (burst 32) so concurrent punching against
@@ -75,7 +79,7 @@ pub(crate) async fn acquire_global_punch_budget(packets: usize) {
         return;
     }
     let bucket = GLOBAL_PUNCH_BUCKET
-        .get_or_init(|| std::sync::Mutex::new(PunchTokenBucket::new(32.0, 1800.0)));
+        .get_or_init(|| std::sync::Mutex::new(PunchTokenBucket::new(16.0, 800.0)));
     let wait = {
         let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
         guard.take_or_wait(packets as f64, Instant::now())
@@ -379,9 +383,15 @@ impl UdpSocketArray {
 
     #[instrument(err)]
     pub async fn start(&self) -> Result<(), anyhow::Error> {
-        tracing::info!("starting udp socket array");
+        self.start_up_to(self.max_socket_count).await
+    }
 
-        while self.sockets.len() < self.max_socket_count {
+    #[instrument(err)]
+    pub async fn start_up_to(&self, target_count: usize) -> Result<(), anyhow::Error> {
+        let cap = target_count.min(self.max_socket_count);
+        tracing::info!(target = cap, current = self.sockets.len(), "starting udp socket array");
+
+        while self.sockets.len() < cap {
             let socket = {
                 let _g = self.net_ns.guard();
                 Arc::new(crate::common::network::bind_udp_v4_physical(0).await?)
@@ -398,12 +408,49 @@ impl UdpSocketArray {
         self.send_with_all_repeats(data, addr, 2).await
     }
 
-    pub async fn send_with_all_once(
+    /// my_Remote Patch 16: smooth single-pass hole-opening over up to `max_sockets` deterministic
+    /// sockets paced at `target_pps` (4-packet batches) so neither corporate NAT per-dst new-flow
+    /// rate limits nor residential multi-layer ONT inbound UDP-flood filters drop the tail sockets.
+    pub async fn send_with_paced(
         &self,
         data: &[u8],
         addr: SocketAddr,
+        max_sockets: usize,
+        target_pps: u64,
     ) -> Result<(), anyhow::Error> {
-        self.send_with_all_repeats(data, addr, 1).await
+        let mut entries: Vec<(SocketAddr, Arc<UdpSocket>)> = self
+            .sockets
+            .iter()
+            .map(|s| (*s.key(), s.value().clone()))
+            .collect();
+        if entries.is_empty() {
+            return Err(anyhow::anyhow!("udp socket array has no active sockets"));
+        }
+        entries.sort_by_key(|(k, _)| *k);
+        entries.truncate(max_sockets.max(1));
+
+        const PACING_BATCH: usize = 4;
+        let pps = target_pps.max(1);
+        let started = Instant::now();
+        let mut sent = 0usize;
+        for (_, socket) in entries.iter() {
+            socket.send_to(data, addr).await?;
+            sent += 1;
+            if sent % PACING_BATCH == 0 {
+                acquire_global_punch_budget(PACING_BATCH).await;
+                let target_elapsed = Duration::from_micros((sent as u64) * 1_000_000 / pps);
+                if let Some(wait) = target_elapsed.checked_sub(started.elapsed()) {
+                    if wait >= Duration::from_millis(1) {
+                        tokio::time::sleep(wait).await;
+                    }
+                }
+            }
+        }
+        let rem = sent % PACING_BATCH;
+        if rem > 0 {
+            acquire_global_punch_budget(rem).await;
+        }
+        Ok(())
     }
 
     async fn send_with_all_repeats(
@@ -609,8 +656,10 @@ impl PunchHoleServerCommon {
                     // remove listener that is bound to an old network epoch or inactive
                     l.lock().await.retain(|listener| {
                         listener.network_epoch == cur_epoch
-                            && (listener.last_active_time.load().elapsed().as_secs() < 40
-                                || listener.last_select_time.load().elapsed().as_secs() < 30)
+                            && (listener.last_active_time.load().elapsed().as_secs()
+                                < LISTENER_IDLE_TTL_SECS
+                                || listener.last_select_time.load().elapsed().as_secs()
+                                    < LISTENER_IDLE_TTL_SECS)
                     });
                 }
             }
@@ -830,12 +879,32 @@ pub(crate) async fn send_symmetric_hole_punch_packet(
     port_start_idx: usize,
     max_packets: usize,
 ) -> Result<usize, Error> {
-    tracing::debug!("sending paced symmetric hole punching packets");
-    // my_Remote Patch 12b + 15: gentle 900 pps wall-clock pacing (16-packet bursts) stays well
-    // below enterprise firewall UDP port-scan/flood thresholds while keeping a 340-port Round-0
-    // strided comb sweep under ~380ms and immune to Windows 15.6ms timer granularity.
-    const TARGET_PACKETS_PER_SEC: u64 = 900;
-    const PACING_BATCH: usize = 16;
+    // my_Remote Patch 16: default 350 pps gentle pacing avoids both corporate firewall UDP
+    // port-scan IPS blacklists and residential multi-layer ONT conntrack/flood drops.
+    send_symmetric_hole_punch_packet_paced(
+        ports,
+        udp,
+        transaction_id,
+        public_ips,
+        port_start_idx,
+        max_packets,
+        350,
+    )
+    .await
+}
+
+pub(crate) async fn send_symmetric_hole_punch_packet_paced(
+    ports: &[u16],
+    udp: Arc<UdpSocket>,
+    transaction_id: u32,
+    public_ips: &Vec<Ipv4Addr>,
+    port_start_idx: usize,
+    max_packets: usize,
+    target_pps: u64,
+) -> Result<usize, Error> {
+    tracing::debug!(target_pps, "sending paced symmetric hole punching packets");
+    const PACING_BATCH: usize = 8;
+    let pps = target_pps.max(1);
 
     let packet_bytes = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
     let started = Instant::now();
@@ -850,17 +919,21 @@ pub(crate) async fn send_symmetric_hole_punch_packet(
             if sent_packets % PACING_BATCH == 0 {
                 acquire_global_punch_budget(PACING_BATCH).await;
                 let target_elapsed =
-                    Duration::from_micros((sent_packets as u64) * 1_000_000 / TARGET_PACKETS_PER_SEC);
+                    Duration::from_micros((sent_packets as u64) * 1_000_000 / pps);
                 if let Some(wait) = target_elapsed.checked_sub(started.elapsed()) {
                     if wait >= Duration::from_millis(1) {
                         tokio::time::sleep(wait).await;
                     }
                 }
-            } else if sent_packets % 8 == 0 {
+            } else if sent_packets % 4 == 0 {
                 tokio::task::yield_now().await;
             }
         }
         cur_port_idx = cur_port_idx.wrapping_add(1);
+    }
+    let rem = sent_packets % PACING_BATCH;
+    if rem > 0 {
+        acquire_global_punch_budget(rem).await;
     }
     Ok(cur_port_idx % ports.len())
 }

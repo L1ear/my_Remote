@@ -48,6 +48,11 @@ pub static RUN_TESTING: Lazy<AtomicBool> = Lazy::new(|| AtomicBool::new(false));
 
 // Blacklist timeout in seconds
 pub const BLACKLIST_TIMEOUT_SEC: u64 = 3600;
+/// `sym_to_cone` backoff schedule (ms): fast early retries for stealth + strided comb waves,
+/// then long-tail cooldown up to 180s (strictly < `common::LISTENER_IDLE_TTL_SECS`).
+pub(crate) const SYM_TO_CONE_BACKOFFS_MS: &[u64] = &[
+    0, 150, 350, 700, 1500, 3000, 6000, 12000, 24000, 45000, 90000, 180000,
+];
 
 fn get_sym_punch_lock(peer_id: PeerId) -> Arc<Mutex<()>> {
     SYM_PUNCH_LOCK
@@ -344,9 +349,7 @@ impl UdpHoePunchConnectorData {
         // my_Remote Patch 15: fast early retries (0..12s) for strided comb sweep, then extend
         // long tail up to 180s so enterprise firewall UDP port-scan IPS timers can cool down
         // instead of being perpetually refreshed every 24s (demand retry still wakes in 2s).
-        let mut backoff = BackOff::new(vec![
-            0, 150, 350, 700, 1500, 3000, 6000, 12000, 24000, 45000, 90000, 180000,
-        ]);
+        let mut backoff = BackOff::new(SYM_TO_CONE_BACKOFFS_MS.to_vec());
         let retry_signal = self.peer_mgr.p2p_retry_notify();
         let mut round = 0;
         let mut port_idx = 0usize;
@@ -789,5 +792,20 @@ pub mod tests {
         );
         // Backoff should be reset to the first non-zero slot (150ms) instead of 30s.
         assert_eq!(backoff.next_backoff(), 150);
+    }
+
+    #[test]
+    fn listener_idle_ttl_exceeds_sym_to_cone_max_backoff() {
+        let max_backoff_ms = super::SYM_TO_CONE_BACKOFFS_MS
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        assert!(
+            super::common::LISTENER_IDLE_TTL_SECS * 1000 > max_backoff_ms,
+            "listener idle TTL ({}s) must exceed max sym_to_cone backoff ({}ms) so remote listeners are not prematurely pruned",
+            super::common::LISTENER_IDLE_TTL_SECS,
+            max_backoff_ms
+        );
     }
 }
