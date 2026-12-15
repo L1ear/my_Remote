@@ -79,8 +79,43 @@ pub(crate) fn apply_window_chrome_with_state(window: &Window, light: bool, edge_
     imp::apply_window_chrome_with_state(window, light, edge_to_edge);
 }
 
+/// 判断是否可安全调用 `winit::window::Window::is_maximized()`。
+///
+/// `winit 0.29` 在 macOS 的 `WinitWindow::is_zoomed()` 中存在已知缺陷：
+/// 当窗口缺少 `NSTitledWindowMask`（`!decorated`）或 `NSResizableWindowMask`（`!resizable`）时，
+/// `is_zoomed()` 会临时两次调用 `-[NSWindow setStyleMask:]` 切换为可缩放样式再还原，
+/// 每次都会重建 `NSThemeFrame` 标题栏、重置 `firstResponder` 并再次派发 `WindowEvent::Resized`，
+/// 在固定尺寸主工作台窗口上会与 `Resized` 回调形成 100% CPU 死循环与高速 AppKit 内存泄漏。
+pub(crate) fn can_query_winit_is_maximized(
+    resizable: bool,
+    decorated: bool,
+    fullscreen: bool,
+    is_macos: bool,
+) -> bool {
+    if !resizable || fullscreen {
+        return false;
+    }
+    if is_macos && !decorated {
+        return false;
+    }
+    true
+}
+
+/// 安全查询窗口是否处于最大化状态（固定尺寸/全屏或 macOS 无标题栏窗口直接返回 `false`，避免触发 `winit 0.29` 的 `setStyleMask:` 死循环）。
+pub(crate) fn is_window_maximized(window: &Window) -> bool {
+    if !can_query_winit_is_maximized(
+        window.is_resizable(),
+        window.is_decorated(),
+        window.fullscreen().is_some(),
+        cfg!(target_os = "macos"),
+    ) {
+        return false;
+    }
+    window.is_maximized()
+}
+
 pub(crate) fn apply_window_chrome(window: &Window, light: bool) {
-    let edge_to_edge = window.fullscreen().is_some() || window.is_maximized();
+    let edge_to_edge = window.fullscreen().is_some() || is_window_maximized(window);
     apply_window_chrome_with_state(window, light, edge_to_edge);
 }
 
@@ -165,4 +200,33 @@ pub(crate) fn on_hub_scale_factor_changed(
 
 pub(crate) fn on_hub_focused(focused: bool, hub_visible: bool, webview_hub: &WebViewHub) -> bool {
     imp::on_hub_focused(focused, hub_visible, webview_hub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_query_winit_is_maximized;
+
+    #[test]
+    fn skips_winit_is_maximized_for_fixed_size_hub_window_on_all_platforms() {
+        for is_macos in [true, false] {
+            assert!(!can_query_winit_is_maximized(false, true, false, is_macos));
+            assert!(!can_query_winit_is_maximized(false, false, false, is_macos));
+        }
+    }
+
+    #[test]
+    fn skips_winit_is_maximized_in_fullscreen_or_macos_borderless() {
+        assert!(!can_query_winit_is_maximized(true, true, true, true));
+        assert!(!can_query_winit_is_maximized(true, false, true, false));
+        // macOS 无标题栏窗口同样会触发 winit 0.29 is_zoomed() 的临时 setStyleMask:
+        assert!(!can_query_winit_is_maximized(true, false, false, true));
+    }
+
+    #[test]
+    fn allows_winit_is_maximized_for_resizable_session_windows() {
+        // macOS 远控窗口为透明标题栏（decorated=true）+ 可缩放（resizable=true）
+        assert!(can_query_winit_is_maximized(true, true, false, true));
+        // Windows / Linux 远控窗口为无边框（decorated=false）+ 可缩放（resizable=true）
+        assert!(can_query_winit_is_maximized(true, false, false, false));
+    }
 }

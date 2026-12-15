@@ -1130,7 +1130,7 @@ impl HybridGuiController {
                 }
                 WebIpcCommand::WindowResize { dir } => {
                     if self.hub_window.is_resizable()
-                        && !self.hub_window.is_maximized()
+                        && !platform::is_window_maximized(&self.hub_window)
                         && (self.hub_focused || platform::allow_unfocused_hub_drag())
                         && platform::is_primary_mouse_down()
                     {
@@ -1146,9 +1146,9 @@ impl HybridGuiController {
                     if !self.hub_window.is_resizable() {
                         continue;
                     }
-                    let next = !self.hub_window.is_maximized();
+                    let next = !platform::is_window_maximized(&self.hub_window);
                     self.hub_window.set_maximized(next);
-                    self.hub_maximized = self.hub_window.is_maximized();
+                    self.hub_maximized = platform::is_window_maximized(&self.hub_window);
                     platform::apply_window_chrome(
                         &self.hub_window,
                         self.appearance.effective_light(),
@@ -1504,7 +1504,7 @@ impl HybridGuiController {
                     sess.renderer
                         .set_top_inset_px(session_top_inset_px(&sess.window, true));
                     sess.renderer.resize(size);
-                    let now_max = sess.window.is_maximized();
+                    let now_max = platform::is_window_maximized(&sess.window);
                     if now_max != sess.ui_state.window_maximized {
                         sess.ui_state.window_maximized = now_max;
                         platform::apply_window_chrome(
@@ -1623,7 +1623,7 @@ impl HybridGuiController {
 
                     let prev_scale_mode = sess.ui_state.scale_mode;
                     let prev_capture_hotkeys = sess.ui_state.capture_hotkeys;
-                    sess.ui_state.window_maximized = sess.window.is_maximized();
+                    sess.ui_state.window_maximized = platform::is_window_maximized(&sess.window);
                     theme::apply_appearance(
                         &sess.egui_ctx,
                         if sess.ui_state.effective_light() {
@@ -1702,9 +1702,10 @@ impl HybridGuiController {
                             }
                             WindowCmd::Minimize => sess.window.set_minimized(true),
                             WindowCmd::ToggleMaximize => {
-                                let next = !sess.window.is_maximized();
+                                let next = !platform::is_window_maximized(&sess.window);
                                 sess.window.set_maximized(next);
-                                sess.ui_state.window_maximized = sess.window.is_maximized();
+                                sess.ui_state.window_maximized =
+                                    platform::is_window_maximized(&sess.window);
                                 platform::apply_window_chrome(
                                     &sess.window,
                                     sess.ui_state.effective_light(),
@@ -2319,7 +2320,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
     );
     sync_window_theme(&hub_window, appearance.theme_mode, effective_light);
 
-    let hub_maximized = hub_window.is_maximized();
+    let hub_maximized = platform::is_window_maximized(&hub_window);
     let mut initial_payload = ipc::build_hub_payload(
         &initial_snap,
         appearance.theme_mode,
@@ -2529,7 +2530,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                                 app.hub_window.fullscreen().is_none(),
                             );
                             app.webview_hub.sync_window_metrics(&app.hub_window);
-                            let now_max = app.hub_window.is_maximized();
+                            let now_max = platform::is_window_maximized(&app.hub_window);
                             if now_max != app.hub_maximized {
                                 app.hub_maximized = now_max;
                                 platform::apply_window_chrome(

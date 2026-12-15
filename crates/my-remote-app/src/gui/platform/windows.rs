@@ -111,7 +111,7 @@ pub(super) fn monitor_native_display_id(_monitor: &MonitorHandle) -> u32 {
 }
 
 pub(super) fn prepare_enter_fullscreen(window: &Window, restore_maximized_on_exit: &mut bool) {
-    *restore_maximized_on_exit = window.is_maximized();
+    *restore_maximized_on_exit = super::is_window_maximized(window);
     if *restore_maximized_on_exit {
         // winit 0.29 在最大化状态下直接进全屏时 WM_NCCALCSIZE 仍会把客户区截断为 rcWork；
         // 先退出最大化再基于原显示器进入全屏，确保全屏客户区严丝合缝覆盖整块屏幕。

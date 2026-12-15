@@ -18,6 +18,7 @@ use crate::config::AppConfig;
 use crate::engine::GuiWake;
 use anyhow::{Context, Result};
 use base64::Engine as _;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use winit::window::Window;
@@ -134,6 +135,7 @@ pub struct WebViewHub {
     _web_context: wry::WebContext,
     ipc_queue: Arc<Mutex<VecDeque<WebIpcCommand>>>,
     last_pushed_json: String,
+    last_bounds: Cell<Option<(u32, u32, u64)>>,
 }
 
 impl WebViewHub {
@@ -235,6 +237,7 @@ impl WebViewHub {
             _web_context: web_context,
             ipc_queue,
             last_pushed_json: String::new(),
+            last_bounds: Cell::new(None),
         })
     }
 
@@ -281,16 +284,26 @@ impl WebViewHub {
         }
     }
 
-    /// 同步宿主窗口客户区物理尺寸到 WebView（跨 DPI 缩放与 Linux X11 尺寸变更时保持严丝合缝）
+    /// 同步宿主窗口客户区物理尺寸到 WebView（跨 DPI 缩放与 Linux X11 尺寸变更时保持严丝合缝；内置尺寸/DPI 去重）
     pub fn sync_bounds(&self, window: &Window) {
         let sz = window.inner_size();
         if sz.width == 0 || sz.height == 0 {
             return;
         }
-        let _ = self.webview.set_bounds(wry::Rect {
-            position: wry::dpi::PhysicalPosition::new(0, 0).into(),
-            size: wry::dpi::PhysicalSize::new(sz.width, sz.height).into(),
-        });
+        let key = (sz.width, sz.height, window.scale_factor().to_bits());
+        if self.last_bounds.get() == Some(key) {
+            return;
+        }
+        if self
+            .webview
+            .set_bounds(wry::Rect {
+                position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+                size: wry::dpi::PhysicalSize::new(sz.width, sz.height).into(),
+            })
+            .is_ok()
+        {
+            self.last_bounds.set(Some(key));
+        }
     }
 
     pub fn sync_window_metrics(&self, window: &Window) {
@@ -454,6 +467,16 @@ mod macos_webview_support {
         let f: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
             std::mem::transmute(objc_msgSend as *const ());
         f(obj, sel)
+    }
+
+    unsafe fn msg0_bool(obj: *const c_void, sel_name: &[u8]) -> bool {
+        if obj.is_null() {
+            return false;
+        }
+        let sel = sel_registerName(sel_name.as_ptr().cast());
+        let f: unsafe extern "C" fn(*const c_void, *const c_void) -> i8 =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(obj, sel) != 0
     }
 
     unsafe fn msg0_void(obj: *const c_void, sel_name: &[u8]) {
@@ -714,7 +737,7 @@ mod macos_webview_support {
                 return;
             }
             let toolbar = msg0_id(ns_window, b"toolbar\0");
-            if !toolbar.is_null() {
+            if !toolbar.is_null() && msg0_bool(toolbar, b"isVisible\0") != visible {
                 msg1_void_bool(toolbar, b"setVisible:\0", i8::from(visible));
             }
         }
