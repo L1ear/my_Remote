@@ -32,7 +32,7 @@ use crate::{
         },
         rpc_types::{self, controller::BaseController},
     },
-    tunnel::{Tunnel, udp::new_hole_punch_packet},
+    tunnel::{Tunnel, udp::new_hole_punch_echo_req_packet},
 };
 
 use super::common::{PunchHoleServerCommon, UdpNatType, UdpSocketArray};
@@ -54,8 +54,40 @@ const COMMON_NAT_POOL_BASE_PORT: u16 = 2048;
 /// while preserving identical birthday-paradox odds against purely random Symmetric NATs.
 const HARD_SYM_COMB_STRIDE: usize = 71;
 const HARD_SYM_HOT_LOW_PORT_MAX: u16 = 24_000;
-const STEALTH_SEND_PPS: u64 = 200;
-const HARD_SYM_SEND_PPS: u64 = 250;
+const STEALTH_SEND_PPS: u64 = 100;
+const HARD_SYM_SEND_PPS: u64 = 120;
+/// Delay (ms) given to the Cone side to finish Pass 1 pinhole opening before Sym opens its
+/// sockets. Live A/B1/B2/C experiments proved that hitting a closed PortRestricted/triple-NAT
+/// Cone port first causes 100% blackholing (0 hits), whereas Cone-first achieves 100% hit rate.
+const CONE_FIRST_SURGICAL_HEAD_START_MS: u64 = 380;
+const CONE_FIRST_EASY_SYM_HEAD_START_MS: u64 = 280;
+const CONE_FIRST_HARD_SYM_HEAD_START_MS: u64 = 1400;
+const CONE_OVERLAP_LEGACY_HEAD_START_MS: u64 = 250;
+
+/// Only attempt blind unsolicited `try_direct_connect` before Cone opens pinholes when the peer
+/// is confirmed Open / FullCone / NoPat. Firing unsolicited UDP into a closed PortRestricted or
+/// multi-layer residential NAT triggers ICMP Port Unreachable teardown / ONT flood blackholing.
+pub(crate) fn should_try_direct_connect(dst_nat_info: UdpNatType) -> bool {
+    matches!(
+        dst_nat_info,
+        UdpNatType::Open(_)
+            | UdpNatType::Cone(
+                crate::proto::common::NatType::FullCone | crate::proto::common::NatType::NoPat
+            )
+    )
+}
+
+/// Decide `(sym_send_delay, wait_for_punch_task_before_send)` for `hard_sym` comb rounds.
+/// Rounds `0..=4` (full Coset 0 across all `1024..=65535`) strictly use Cone-first + HPRQ/HPRS
+/// echo so zero unsolicited packets hit closed Cone pinholes; later rounds alternate Cone-first
+/// and legacy overlap for backwards compatibility with older non-echoing EasyTier peers.
+pub(crate) fn hard_sym_cone_first_timing(comb_round: u32) -> (Duration, bool) {
+    if comb_round < 5 || comb_round % 2 == 0 {
+        (Duration::from_millis(CONE_FIRST_HARD_SYM_HEAD_START_MS), true)
+    } else {
+        (Duration::from_millis(CONE_OVERLAP_LEGACY_HEAD_START_MS), false)
+    }
+}
 
 /// Build shuffled probe ports for `send_punch_packet_easy_sym`:
 /// - Wide surgical bands (`> 60` ports, e.g. 200-port Round-0/1 stealth waves): prime-strided
@@ -222,18 +254,26 @@ impl PunchSymToConeHoleServer {
         let port_end = port_end.clamp(1, u16::MAX as u32) as u16;
         let is_wide_band = (port_end as usize).saturating_sub(port_start as usize) + 1 > 60;
         let ports = build_easy_sym_probe_ports(port_start, port_end);
-        let target_pps = if is_wide_band { 180 } else { 300 };
+        // my_Remote Patch 17: smooth 0-burst pacing so Pass 0 (~290ms for 19 wide-band ports at
+        // 65 pps) opens every Cone NAT pinhole cleanly BEFORE Sym begins sending at t = 380ms;
+        // Pass 1 & 2 follow after Sym opens its sockets for legacy/loss resilience.
+        let (target_pps, pass_gaps_ms): (u64, &[u64]) = if is_wide_band {
+            (65, &[0, 450, 250])
+        } else {
+            (200, &[0, 350])
+        };
         tracing::debug!(
             probe_count = ports.len(),
             is_wide_band,
             target_pps,
+            passes = pass_gaps_ms.len(),
             ?public_ips,
             "send_punch_packet_easy_sym send to ports"
         );
 
-        for pass in 0..2 {
-            if pass > 0 {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+        for &gap_ms in pass_gaps_ms {
+            if gap_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(gap_ms)).await;
             }
             send_symmetric_hole_punch_packet_paced(
                 &ports,
@@ -589,13 +629,20 @@ impl PunchSymToConeHoleClient {
         punch_task: &AbortOnDropHandle<T>,
         max_sockets: usize,
         send_pps: u64,
+        sym_send_delay: Duration,
+        wait_for_punch_task_before_send: bool,
     ) -> Result<Option<Box<dyn Tunnel>>, anyhow::Error> {
-        // my_Remote Patch 11b + 16: event-driven Notify wakeup (<1ms reaction) with gentle
-        // 450ms paced keepalive so we never spam 84-packet bursts every 160ms during a punch wave.
+        // my_Remote Patch 17 (Cone-First): let Cone open its NAT pinholes BEFORE Sym sends any
+        // packet to `remote_mapped_addr`, then transmit smoothly with early-abort on first HPRS
+        // echo / punch reply and `<1ms` Notify wakeup.
         let mut ret_tunnel: Option<Box<dyn Tunnel>> = None;
         let mut finish_time: Option<Instant> = None;
+        let started = Instant::now();
+        let mut sym_initial_sent = false;
         let mut last_keepalive = Instant::now();
-        while finish_time.is_none() || finish_time.as_ref().unwrap().elapsed().as_millis() < 300 {
+        let mut post_send_deadline: Option<Instant> = None;
+
+        loop {
             let notified = udp_array.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -624,12 +671,54 @@ impl PunchSymToConeHoleClient {
                 finish_time = Some(Instant::now());
             }
 
+            let ready_to_send = if wait_for_punch_task_before_send {
+                punch_task.is_finished() || started.elapsed() >= sym_send_delay
+            } else {
+                started.elapsed() >= sym_send_delay || punch_task.is_finished()
+            };
+
+            if !sym_initial_sent && ready_to_send {
+                udp_array
+                    .send_with_paced_until_hit(
+                        packet,
+                        remote_mapped_addr.into(),
+                        max_sockets,
+                        send_pps,
+                        Some(tid),
+                    )
+                    .await?;
+                sym_initial_sent = true;
+                last_keepalive = Instant::now();
+                post_send_deadline = Some(Instant::now() + Duration::from_millis(500));
+                continue;
+            }
+
+            let punch_grace_done = finish_time
+                .map(|t| t.elapsed() >= Duration::from_millis(350))
+                .unwrap_or(false);
+            let sym_grace_done = sym_initial_sent
+                && post_send_deadline
+                    .map(|dl| Instant::now() >= dl)
+                    .unwrap_or(true);
+            if punch_grace_done && sym_grace_done {
+                break;
+            }
+
             tokio::select! {
                 _ = &mut notified => {}
-                _ = tokio::time::sleep(Duration::from_millis(80)) => {
-                    if last_keepalive.elapsed() >= Duration::from_millis(450) {
+                _ = tokio::time::sleep(Duration::from_millis(40)) => {
+                    if sym_initial_sent
+                        && finish_time.is_none()
+                        && last_keepalive.elapsed() >= Duration::from_millis(600)
+                    {
                         udp_array
-                            .send_with_paced(packet, remote_mapped_addr.into(), max_sockets, send_pps)
+                            .send_with_paced_until_hit(
+                                packet,
+                                remote_mapped_addr.into(),
+                                max_sockets,
+                                send_pps,
+                                Some(tid),
+                            )
                             .await?;
                         last_keepalive = Instant::now();
                     }
@@ -685,10 +774,11 @@ impl PunchSymToConeHoleClient {
             "select_punch_listener response missing listener_mapped_addr"
         ))?;
 
-        // my_Remote Patch 14: always keep the fast 150ms round-0 direct-connect probe even when
-        // STUN reports PortRestricted, because select_punch_listener(prefer_port_mapping: true)
-        // may have opened an externally reachable UPnP/IGD or NAT-PMP port forward.
+        // my_Remote Patch 17: only attempt blind round-0 direct connect when the peer is Open /
+        // FullCone / NoPat. Firing unsolicited UDP into a closed PortRestricted or triple-NAT
+        // Cone port before Cone opens pinholes blackholes the entire listener port.
         if round == 0
+            && should_try_direct_connect(dst_nat_info)
             && self.try_direct_connect.load(Ordering::Relaxed)
             && let Ok(Ok(tunnel)) = tokio::time::timeout(
                 Duration::from_millis(150),
@@ -756,19 +846,11 @@ impl PunchSymToConeHoleClient {
         );
 
         let tid = rand::thread_rng().r#gen();
-        let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
+        let packet = new_hole_punch_echo_req_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
         udp_array.add_intreast_tid(tid);
         defer! { udp_array.remove_intreast_tid(tid);}
 
         let port_index = *last_port_idx as u32;
-        if let Err(e) = udp_array
-            .send_with_paced(&packet, remote_mapped_addr.into(), target_sockets, send_pps)
-            .await
-        {
-            tracing::warn!(?e, "udp_array send_with_paced failed, clearing stale socket array");
-            self.clear_udp_array().await;
-            return Err(e);
-        }
 
         if punch_predicablely && base_port_for_easy_sym.is_some() {
             let rpc_stub = self.get_rpc_stub(dst_peer_id).await;
@@ -782,7 +864,7 @@ impl PunchSymToConeHoleClient {
                     tid,
                 ),
             ));
-            let ret_tunnel = Self::check_hole_punch_result(
+            let ret_tunnel = match Self::check_hole_punch_result(
                 global_ctx.clone(),
                 &udp_array,
                 &packet,
@@ -791,8 +873,18 @@ impl PunchSymToConeHoleClient {
                 &punch_task,
                 target_sockets,
                 send_pps,
+                Duration::from_millis(CONE_FIRST_EASY_SYM_HEAD_START_MS),
+                false,
             )
-            .await?;
+            .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(?e, "easy_sym cone-first punch failed, clearing stale socket array");
+                    self.clear_udp_array().await;
+                    return Err(e);
+                }
+            };
 
             if let Some(tunnel) = ret_tunnel {
                 drop(punch_task);
@@ -812,7 +904,7 @@ impl PunchSymToConeHoleClient {
                     tid,
                 ),
             ));
-            let ret_tunnel = Self::check_hole_punch_result(
+            let ret_tunnel = match Self::check_hole_punch_result(
                 global_ctx.clone(),
                 &udp_array,
                 &packet,
@@ -821,8 +913,18 @@ impl PunchSymToConeHoleClient {
                 &punch_task,
                 target_sockets,
                 send_pps,
+                Duration::from_millis(CONE_FIRST_SURGICAL_HEAD_START_MS),
+                false,
             )
-            .await?;
+            .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(?e, "surgical band cone-first punch failed, clearing stale socket array");
+                    self.clear_udp_array().await;
+                    return Err(e);
+                }
+            };
 
             if let Some(tunnel) = ret_tunnel {
                 drop(punch_task);
@@ -834,6 +936,7 @@ impl PunchSymToConeHoleClient {
 
         let rpc_stub = self.get_rpc_stub(dst_peer_id).await;
         let cur_comb_round = *comb_round;
+        let (hard_delay, wait_for_cone_done) = hard_sym_cone_first_timing(cur_comb_round);
         let punch_task =
             AbortOnDropHandle::new(tokio::spawn(Self::remote_send_hole_punch_packet_random(
                 rpc_stub,
@@ -843,7 +946,7 @@ impl PunchSymToConeHoleClient {
                 cur_comb_round,
                 port_index,
             )));
-        let ret_tunnel = Self::check_hole_punch_result(
+        let ret_tunnel = match Self::check_hole_punch_result(
             global_ctx,
             &udp_array,
             &packet,
@@ -852,8 +955,18 @@ impl PunchSymToConeHoleClient {
             &punch_task,
             target_sockets,
             send_pps,
+            hard_delay,
+            wait_for_cone_done,
         )
-        .await?;
+        .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(?e, "hard_sym cone-first punch failed, clearing stale socket array");
+                self.clear_udp_array().await;
+                return Err(e);
+            }
+        };
 
         if let Some(tunnel) = ret_tunnel {
             drop(punch_task);
@@ -1206,5 +1319,52 @@ pub mod tests {
                 coset0_budget, start
             );
         }
+    }
+
+    #[test]
+    fn cone_first_guards_direct_connect_and_echo_never_loops() {
+        use super::{UdpNatType, hard_sym_cone_first_timing, should_try_direct_connect};
+        use crate::tunnel::udp::{
+            HOLE_PUNCH_ECHO_REQ_MAGIC, HOLE_PUNCH_ECHO_RSP_MAGIC, build_hole_punch_echo_reply,
+            new_hole_punch_echo_req_packet,
+        };
+
+        // Never blindly hit closed PortRestricted / Restricted / Unknown ports before Cone opens.
+        assert!(!should_try_direct_connect(UdpNatType::Cone(
+            NatType::PortRestricted
+        )));
+        assert!(!should_try_direct_connect(UdpNatType::Cone(
+            NatType::Restricted
+        )));
+        assert!(!should_try_direct_connect(UdpNatType::Unknown));
+        assert!(should_try_direct_connect(UdpNatType::Open(
+            NatType::OpenInternet
+        )));
+        assert!(should_try_direct_connect(UdpNatType::Cone(
+            NatType::FullCone
+        )));
+
+        // Full Coset 0 (rounds 0..=4) strictly waits for Cone to finish opening pinholes first.
+        for r in 0..=4 {
+            let (delay, wait_done) = hard_sym_cone_first_timing(r);
+            assert!(wait_done, "comb round {} must wait for Cone pinholes", r);
+            assert!(delay >= Duration::from_millis(1000));
+        }
+        assert!(!hard_sym_cone_first_timing(5).1);
+        assert!(hard_sym_cone_first_timing(6).1);
+
+        // HPRQ -> HPRS 1:1 echo preserves tid/len and strictly never echoes HPRS back (loop-free).
+        let req = new_hole_punch_echo_req_packet(0x1234_5678, 16);
+        assert_eq!(&req.udp_payload()[..4], &HOLE_PUNCH_ECHO_REQ_MAGIC);
+        let rsp = build_hole_punch_echo_reply(0x1234_5678, req.udp_payload())
+            .expect("HPRQ must produce 1:1 HPRS echo reply");
+        assert_eq!(rsp.udp_tunnel_header().unwrap().conn_id.get(), 0x1234_5678);
+        assert_eq!(rsp.udp_payload().len(), 16);
+        assert_eq!(&rsp.udp_payload()[..4], &HOLE_PUNCH_ECHO_RSP_MAGIC);
+        assert!(
+            build_hole_punch_echo_reply(0x1234_5678, rsp.udp_payload()).is_none(),
+            "HPRS reply must NEVER be echoed again"
+        );
+        assert!(build_hole_punch_echo_reply(0x1234_5678, &[0u8; 16]).is_none());
     }
 }

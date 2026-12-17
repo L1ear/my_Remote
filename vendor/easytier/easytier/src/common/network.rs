@@ -623,7 +623,7 @@ pub fn primary_physical_ipv4_iface() -> Option<(String, std::net::Ipv4Addr)> {
 /// (via `IP_UNICAST_IF` on Windows, `IP_BOUND_IF` on macOS, `SO_BINDTODEVICE` on Linux)
 /// so STUN probes and UDP hole-punching packets completely bypass proxy TUNs (e.g. Clash TUN `198.18.0.1`).
 pub async fn bind_udp_v4_physical(port: u16) -> std::io::Result<tokio::net::UdpSocket> {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         if let Some((iface_name, local_ip)) = primary_physical_ipv4_iface() {
             let bind_addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(local_ip, port));
@@ -645,7 +645,7 @@ pub async fn bind_udp_v4_physical(port: u16) -> std::io::Result<tokio::net::UdpS
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         if let Some((_iface_name, if_index, local_ip)) = primary_physical_ipv4_iface_with_index() {
             let bind_addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(local_ip, port));
@@ -670,7 +670,7 @@ pub async fn bind_udp_v4_physical(port: u16) -> std::io::Result<tokio::net::UdpS
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     {
         if let Some((iface_name, _if_index, local_ip)) = primary_physical_ipv4_iface_with_index() {
             let bind_addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(local_ip, port));

@@ -82,6 +82,9 @@ fn new_sack_packet(conn_id: u32, magic: u64) -> ZCPacket {
     )
 }
 
+pub const HOLE_PUNCH_ECHO_REQ_MAGIC: [u8; 4] = *b"HPRQ";
+pub const HOLE_PUNCH_ECHO_RSP_MAGIC: [u8; 4] = *b"HPRS";
+
 pub fn new_hole_punch_packet(tid: u32, buf_len: u16) -> ZCPacket {
     // generate a 128 bytes vec with random data
     let mut rng = rand::rngs::StdRng::from_entropy();
@@ -95,6 +98,45 @@ pub fn new_hole_punch_packet(tid: u32, buf_len: u16) -> ZCPacket {
         },
         Some(&buf),
     )
+}
+
+/// my_Remote Patch 17: HolePunch packet tagged with `HPRQ` prefix so a Cone-side
+/// `UdpTunnelListener` whose NAT pinhole is already open can immediately send a
+/// 1:1 non-looping `HPRS` echo back to the Symmetric peer in 1 RTT.
+pub fn new_hole_punch_echo_req_packet(tid: u32, buf_len: u16) -> ZCPacket {
+    let mut rng = rand::rngs::StdRng::from_entropy();
+    let mut buf = vec![0u8; (buf_len as usize).max(HOLE_PUNCH_ECHO_REQ_MAGIC.len())];
+    rng.fill(&mut buf[..]);
+    buf[..HOLE_PUNCH_ECHO_REQ_MAGIC.len()].copy_from_slice(&HOLE_PUNCH_ECHO_REQ_MAGIC);
+    let actual_len = buf.len() as u16;
+    new_udp_packet(
+        |header| {
+            header.msg_type = UdpPacketType::HolePunch as u8;
+            header.conn_id.set(tid);
+            header.len.set(actual_len);
+        },
+        Some(&buf),
+    )
+}
+
+pub fn build_hole_punch_echo_reply(tid: u32, req_payload: &[u8]) -> Option<ZCPacket> {
+    if req_payload.len() < HOLE_PUNCH_ECHO_REQ_MAGIC.len()
+        || req_payload.len() > 64
+        || req_payload[..HOLE_PUNCH_ECHO_REQ_MAGIC.len()] != HOLE_PUNCH_ECHO_REQ_MAGIC
+    {
+        return None;
+    }
+    let mut body = req_payload.to_vec();
+    body[..HOLE_PUNCH_ECHO_RSP_MAGIC.len()].copy_from_slice(&HOLE_PUNCH_ECHO_RSP_MAGIC);
+    let body_len = body.len() as u16;
+    Some(new_udp_packet(
+        |header| {
+            header.msg_type = UdpPacketType::HolePunch as u8;
+            header.conn_id.set(tid);
+            header.len.set(body_len);
+        },
+        Some(&body),
+    ))
 }
 
 pub fn new_v6_hole_punch_packet(dst: &SocketAddrV6) -> ZCPacket {
@@ -540,7 +582,21 @@ impl UdpTunnelListenerData {
                 tracing::trace!(?e, "udp forward packet error");
             }
         } else {
-            tracing::trace!(?header, "udp forward packet ignore hole punch packet");
+            // my_Remote Patch 17: 1:1 non-looping echo (HPRQ -> HPRS) for Cone-first hole punching.
+            // Because Cone opens its NAT pinholes before Sym transmits, Sym's HPRQ traverses Cone's
+            // open pinhole and receives an immediate HPRS echo back in 1 RTT without amplification.
+            let tid = header.conn_id.get();
+            if let Some(reply) = build_hole_punch_echo_reply(tid, zc_packet.udp_payload()) {
+                if let Some(socket) = self.socket.as_ref() {
+                    if let Err(e) = socket.try_send_to(&reply.into_bytes(), addr) {
+                        tracing::debug!(?e, ?addr, ?tid, "failed to echo hole punch reply");
+                    } else {
+                        tracing::debug!(?addr, ?tid, "echoed hole punch reply (HPRQ -> HPRS)");
+                    }
+                }
+            } else {
+                tracing::trace!(?header, "udp forward packet ignore hole punch packet");
+            }
         }
     }
 

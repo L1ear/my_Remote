@@ -408,15 +408,16 @@ impl UdpSocketArray {
         self.send_with_all_repeats(data, addr, 2).await
     }
 
-    /// my_Remote Patch 16: smooth single-pass hole-opening over up to `max_sockets` deterministic
-    /// sockets paced at `target_pps` (4-packet batches) so neither corporate NAT per-dst new-flow
-    /// rate limits nor residential multi-layer ONT inbound UDP-flood filters drop the tail sockets.
-    pub async fn send_with_paced(
+    /// my_Remote Patch 16 + 17: smooth single-pass hole-opening over up to `max_sockets`
+    /// deterministic sockets with 0-burst pacing (`batch = 1` when `target_pps <= 200`),
+    /// optionally aborting early the moment `stop_tid` receives a punched reply (`HPRS`/probe).
+    pub async fn send_with_paced_until_hit(
         &self,
         data: &[u8],
         addr: SocketAddr,
         max_sockets: usize,
         target_pps: u64,
+        stop_tid: Option<u32>,
     ) -> Result<(), anyhow::Error> {
         let mut entries: Vec<(SocketAddr, Arc<UdpSocket>)> = self
             .sockets
@@ -429,15 +430,21 @@ impl UdpSocketArray {
         entries.sort_by_key(|(k, _)| *k);
         entries.truncate(max_sockets.max(1));
 
-        const PACING_BATCH: usize = 4;
         let pps = target_pps.max(1);
+        let pacing_batch: usize = if pps <= 200 { 1 } else { 4 };
         let started = Instant::now();
         let mut sent = 0usize;
         for (_, socket) in entries.iter() {
+            if let Some(tid) = stop_tid {
+                if self.has_punched_socket(tid) {
+                    tracing::debug!(sent, ?tid, "stopping udp_array send early after punch hit");
+                    break;
+                }
+            }
             socket.send_to(data, addr).await?;
             sent += 1;
-            if sent % PACING_BATCH == 0 {
-                acquire_global_punch_budget(PACING_BATCH).await;
+            if sent % pacing_batch == 0 {
+                acquire_global_punch_budget(pacing_batch).await;
                 let target_elapsed = Duration::from_micros((sent as u64) * 1_000_000 / pps);
                 if let Some(wait) = target_elapsed.checked_sub(started.elapsed()) {
                     if wait >= Duration::from_millis(1) {
@@ -446,7 +453,7 @@ impl UdpSocketArray {
                 }
             }
         }
-        let rem = sent % PACING_BATCH;
+        let rem = sent % pacing_batch;
         if rem > 0 {
             acquire_global_punch_budget(rem).await;
         }
@@ -486,6 +493,12 @@ impl UdpSocketArray {
         }
 
         Ok(())
+    }
+
+    pub fn has_punched_socket(&self, tid: u32) -> bool {
+        self.tid_to_socket
+            .get(&tid)
+            .is_some_and(|v| !v.value().is_empty())
     }
 
     #[instrument(ret(level = Level::DEBUG))]
@@ -879,7 +892,7 @@ pub(crate) async fn send_symmetric_hole_punch_packet(
     port_start_idx: usize,
     max_packets: usize,
 ) -> Result<usize, Error> {
-    // my_Remote Patch 16: default 350 pps gentle pacing avoids both corporate firewall UDP
+    // my_Remote Patch 17: smooth 0-burst 200 pps pacing avoids both corporate firewall UDP
     // port-scan IPS blacklists and residential multi-layer ONT conntrack/flood drops.
     send_symmetric_hole_punch_packet_paced(
         ports,
@@ -888,7 +901,7 @@ pub(crate) async fn send_symmetric_hole_punch_packet(
         public_ips,
         port_start_idx,
         max_packets,
-        350,
+        200,
     )
     .await
 }
@@ -903,8 +916,8 @@ pub(crate) async fn send_symmetric_hole_punch_packet_paced(
     target_pps: u64,
 ) -> Result<usize, Error> {
     tracing::debug!(target_pps, "sending paced symmetric hole punching packets");
-    const PACING_BATCH: usize = 8;
     let pps = target_pps.max(1);
+    let pacing_batch: usize = if pps <= 200 { 1 } else { 4 };
 
     let packet_bytes = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
     let started = Instant::now();
@@ -916,8 +929,8 @@ pub(crate) async fn send_symmetric_hole_punch_packet_paced(
             let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, port));
             udp.send_to(&packet_bytes, addr).await?;
             sent_packets += 1;
-            if sent_packets % PACING_BATCH == 0 {
-                acquire_global_punch_budget(PACING_BATCH).await;
+            if sent_packets % pacing_batch == 0 {
+                acquire_global_punch_budget(pacing_batch).await;
                 let target_elapsed =
                     Duration::from_micros((sent_packets as u64) * 1_000_000 / pps);
                 if let Some(wait) = target_elapsed.checked_sub(started.elapsed()) {
@@ -931,7 +944,7 @@ pub(crate) async fn send_symmetric_hole_punch_packet_paced(
         }
         cur_port_idx = cur_port_idx.wrapping_add(1);
     }
-    let rem = sent_packets % PACING_BATCH;
+    let rem = sent_packets % pacing_batch;
     if rem > 0 {
         acquire_global_punch_budget(rem).await;
     }
