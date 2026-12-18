@@ -1150,6 +1150,37 @@ async fn receive_display(
 
 type PrimaryVideoState = (Arc<Mutex<EngineUiSnapshot>>, mpsc::UnboundedSender<ControlMsg>);
 
+#[inline]
+fn rects_overlap(a: DirtyRect, b: DirtyRect) -> bool {
+    a.x < b.x.saturating_add(b.width)
+        && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height)
+        && b.y < a.y.saturating_add(a.height)
+}
+
+/// 合并待上传的 H.264 NV12 脏区提示，并仅依据本次新到达的 `dirty_hints` 裁剪旧 4:4:4 瓦片队列，
+/// 避免更早一帧未上传的 `prev_hints` 反向删掉夹在两帧 H.264 之间到达的更新 4:4:4 瓦片。
+pub(crate) fn merge_incoming_nv12_hints(
+    prev_hints: Option<Vec<DirtyRect>>,
+    dirty_hints: Vec<DirtyRect>,
+    pending_lossless_rects: &mut Vec<DirtyRect>,
+) -> Vec<DirtyRect> {
+    if dirty_hints.is_empty() {
+        pending_lossless_rects.clear();
+    } else if !pending_lossless_rects.is_empty() {
+        pending_lossless_rects.retain(|r| !dirty_hints.iter().any(|h| rects_overlap(*r, *h)));
+    }
+    match prev_hints {
+        Some(prev) if !prev.is_empty() && !dirty_hints.is_empty() => {
+            let mut all = prev;
+            all.extend(dirty_hints);
+            all
+        }
+        Some(_) => Vec::new(),
+        None => dirty_hints,
+    }
+}
+
 async fn receive_video(
     stream: &mut RecvStream,
     frames: Arc<Mutex<FrameBufferState>>,
@@ -1166,13 +1197,6 @@ async fn receive_video(
         let mut h264_decoder: Option<Box<dyn VideoDecoder>> = None;
         let mut tile_cache = Tile444Cache::new();
         let mut h264_backend_logged = false;
-
-        let rects_overlap = |a: DirtyRect, b: DirtyRect| -> bool {
-            a.x < b.x.saturating_add(b.width)
-                && b.x < a.x.saturating_add(a.width)
-                && a.y < b.y.saturating_add(b.height)
-                && b.y < a.y.saturating_add(a.height)
-        };
 
         while let Some(packet) = pkt_rx.blocking_recv() {
             let pkt_dims = (packet.screen_width, packet.screen_height);
@@ -1244,23 +1268,12 @@ async fn receive_video(
                         }
                         let wake_needed = switched
                             || (fb.pending_nv12.is_none() && fb.pending_lossless_rects.is_empty());
-                        let merged_hints = match fb.pending_nv12.take() {
-                            Some((_, prev_hints))
-                                if !prev_hints.is_empty() && !dirty_hints.is_empty() =>
-                            {
-                                let mut all = prev_hints;
-                                all.extend(dirty_hints);
-                                all
-                            }
-                            Some(_) => Vec::new(),
-                            None => dirty_hints,
-                        };
-                        if merged_hints.is_empty() {
-                            fb.pending_lossless_rects.clear();
-                        } else if !fb.pending_lossless_rects.is_empty() {
-                            fb.pending_lossless_rects
-                                .retain(|r| !merged_hints.iter().any(|h| rects_overlap(*r, *h)));
-                        }
+                        let prev_hints = fb.pending_nv12.take().map(|(_, hints)| hints);
+                        let merged_hints = merge_incoming_nv12_hints(
+                            prev_hints,
+                            dirty_hints,
+                            &mut fb.pending_lossless_rects,
+                        );
                         fb.pending_nv12 = Some((nv12, merged_hints));
                         fb.period_bytes += pkt_bytes;
                         fb.period_frames += 1;
@@ -1354,4 +1367,55 @@ async fn receive_video(
     drop(pkt_tx);
     decode_worker.await??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_incoming_nv12_hints_preserves_interleaved_lossless_updates() {
+        let tile_a = DirtyRect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        };
+        let tile_b = DirtyRect {
+            x: 64,
+            y: 0,
+            width: 32,
+            height: 32,
+        };
+        let tile_c = DirtyRect {
+            x: 128,
+            y: 0,
+            width: 32,
+            height: 32,
+        };
+
+        // 场景 1：H.264 #1 覆盖全屏（prev_hints=[]），接着 4:4:4 更新 tile_a，
+        // 随后 H.264 #2 仅更新 tile_b（不重叠 tile_a）：必须保留 tile_a 的更新 4:4:4 瓦片！
+        let mut pending_lossless = vec![tile_a];
+        let merged = merge_incoming_nv12_hints(Some(Vec::new()), vec![tile_b], &mut pending_lossless);
+        assert!(merged.is_empty(), "合并后的 NV12 仍需先清全屏蒙版");
+        assert_eq!(
+            pending_lossless,
+            vec![tile_a],
+            "更早的全屏 H.264 不得反向删掉后到达且未被新 H.264 覆盖的 4:4:4 瓦片"
+        );
+
+        // 场景 2：H.264 #1 覆盖 tile_a，接着 4:4:4 更新 tile_a 与 tile_c，
+        // 随后 H.264 #2 覆盖 tile_c：仅剔除被新帧覆盖的 tile_c，保留 tile_a！
+        let mut pending_lossless = vec![tile_a, tile_c];
+        let merged = merge_incoming_nv12_hints(Some(vec![tile_a]), vec![tile_c], &mut pending_lossless);
+        assert_eq!(merged, vec![tile_a, tile_c]);
+        assert_eq!(pending_lossless, vec![tile_a]);
+
+        // 场景 3：新到达的 H.264 为全屏（dirty_hints=[]）：清空所有更早入队的 4:4:4 瓦片
+        let mut pending_lossless = vec![tile_a, tile_b];
+        let merged = merge_incoming_nv12_hints(Some(vec![tile_a]), Vec::new(), &mut pending_lossless);
+        assert!(merged.is_empty());
+        assert!(pending_lossless.is_empty());
+    }
 }

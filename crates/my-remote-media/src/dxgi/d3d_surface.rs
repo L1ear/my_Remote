@@ -180,6 +180,47 @@ pub fn additional_displays() -> Result<Vec<([u16; 32], u32, u32)>> {
     Ok(displays)
 }
 
+pub(super) fn collect_dxgi_damage_rects(
+    dirty: &[RECT],
+    moved: &[DXGI_OUTDUPL_MOVE_RECT],
+    width: u32,
+    height: u32,
+) -> Vec<DirtyRect> {
+    let mut raw = Vec::with_capacity(dirty.len() + moved.len() * 2);
+    raw.extend_from_slice(dirty);
+    for mv in moved {
+        raw.push(mv.DestinationRect);
+        let w = mv.DestinationRect.right.saturating_sub(mv.DestinationRect.left);
+        let h = mv.DestinationRect.bottom.saturating_sub(mv.DestinationRect.top);
+        if w > 0 && h > 0 {
+            raw.push(RECT {
+                left: mv.SourcePoint.x,
+                top: mv.SourcePoint.y,
+                right: mv.SourcePoint.x.saturating_add(w),
+                bottom: mv.SourcePoint.y.saturating_add(h),
+            });
+        }
+    }
+    raw.into_iter()
+        .filter_map(|r| {
+            let x = r.left.max(0) as u32;
+            let y = r.top.max(0) as u32;
+            let right = (r.right.max(0) as u32).min(width);
+            let bottom = (r.bottom.max(0) as u32).min(height);
+            if right > x && bottom > y {
+                Some(DirtyRect {
+                    x,
+                    y,
+                    width: right - x,
+                    height: bottom - y,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 pub(super) struct DxgiCore {
     pub(super) device: ID3D11Device,
     pub(super) duplication: IDXGIOutputDuplication,
@@ -483,32 +524,14 @@ impl DxgiCore {
             self.duplication
                 .GetFrameMoveRects(bytes, moved.as_mut_ptr(), &mut m)?;
         }
-        dirty.truncate(d as usize / size_of::<RECT>());
-        dirty.extend(
-            moved
-                .iter()
-                .take(m as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>())
-                .map(|r| r.DestinationRect),
-        );
-        Ok(dirty
-            .into_iter()
-            .filter_map(|r| {
-                let x = r.left.max(0) as u32;
-                let y = r.top.max(0) as u32;
-                let right = (r.right.max(0) as u32).min(self.width);
-                let bottom = (r.bottom.max(0) as u32).min(self.height);
-                if right > x && bottom > y {
-                    Some(DirtyRect {
-                        x,
-                        y,
-                        width: right - x,
-                        height: bottom - y,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect())
+        let dirty_count = (d as usize / size_of::<RECT>()).min(dirty.len());
+        let moved_count = (m as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).min(moved.len());
+        Ok(collect_dxgi_damage_rects(
+            &dirty[..dirty_count],
+            &moved[..moved_count],
+            self.width,
+            self.height,
+        ))
     }
 
     pub(super) fn update_cache_from_resource(
@@ -518,7 +541,7 @@ impl DxgiCore {
         bgra_cache: &mut [u8],
         has_valid_cache: &mut bool,
     ) -> Result<UpdateOutcome> {
-        let dirty_rects = self.damage(info.TotalMetadataBufferSize)?;
+        let mut dirty_rects = self.damage(info.TotalMetadataBufferSize)?;
         let texture: ID3D11Texture2D = resource.cast()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         let mut staging_desc = D3D11_TEXTURE2D_DESC::default();
@@ -583,7 +606,11 @@ impl DxgiCore {
 
             let is_fp16 = self.staging_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
             if is_fp16 && self.last_white_level_check.elapsed() >= Duration::from_secs(1) {
-                self.sdr_white_scale = query_sdr_white_scale(&self.device_name);
+                let new_scale = query_sdr_white_scale(&self.device_name);
+                if (new_scale - self.sdr_white_scale).abs() > 1e-3 {
+                    self.sdr_white_scale = new_scale;
+                    use_partial = false;
+                }
                 self.last_white_level_check = Instant::now();
             }
 
@@ -748,6 +775,9 @@ impl DxgiCore {
                 }
             }
             self.context.Unmap(&self.staging, 0);
+        }
+        if !use_partial {
+            dirty_rects.clear();
         }
         self.first = false;
         *has_valid_cache = true;

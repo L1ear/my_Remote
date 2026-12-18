@@ -307,7 +307,9 @@ impl ScreenCapturer for DxgiCapturer {
 
 #[cfg(test)]
 mod tests {
-    use super::d3d_surface::{mapped_surface_is_all_zero, GdiFallbackCapturer};
+    use super::d3d_surface::{
+        collect_dxgi_damage_rects, mapped_surface_is_all_zero, GdiFallbackCapturer,
+    };
     use super::hdr_tonemap::{
         f16_to_f32_nonneg_lut, fp16_scrgb_pixel_to_bgra, linear_to_srgb_u8_lut,
     };
@@ -318,7 +320,11 @@ mod tests {
         should_recover_stalled_dxgi_first_frame, BakedCursorDetector, DisplayOffStallInput,
         DisplayOffStallReason, POST_UNLOCK_DXGI_MAX_RECOVERIES,
     };
-    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED};
+    use my_remote_proto::DirtyRect;
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_OUTDUPL_MOVE_RECT,
+    };
 
     fn encode_f16(v: f32) -> u16 {
         if v <= 0.0 {
@@ -706,5 +712,36 @@ mod tests {
             true,
             Some(4_000)
         ));
+    }
+
+    #[test]
+    fn dxgi_damage_rects_include_both_move_destination_and_source_bounds() {
+        let moved = [DXGI_OUTDUPL_MOVE_RECT {
+            SourcePoint: POINT { x: 438, y: 205 },
+            DestinationRect: RECT {
+                left: 737,
+                top: 205,
+                right: 1024,
+                bottom: 455,
+            },
+        }];
+        let rects = collect_dxgi_damage_rects(&[], &moved, 1024, 533);
+        assert_eq!(
+            rects,
+            vec![
+                DirtyRect {
+                    x: 737,
+                    y: 205,
+                    width: 287,
+                    height: 250,
+                },
+                DirtyRect {
+                    x: 438,
+                    y: 205,
+                    width: 287,
+                    height: 250,
+                },
+            ]
+        );
     }
 }

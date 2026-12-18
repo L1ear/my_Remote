@@ -943,15 +943,20 @@ pub fn merge_adjacent_rects_exact(rects: &[DirtyRect]) -> Vec<DirtyRect> {
         &sorted_owned
     };
 
-    // 1. 水平合并严格相邻且等高的瓦片/矩形
+    // 1. 水平合并严格相邻或重叠的等高瓦片/矩形（同时去重多包累积产生的重复瓦片）
     let mut strips: Vec<DirtyRect> = Vec::with_capacity(slice.len().min(256));
     for &t in slice {
         if t.width == 0 || t.height == 0 {
             continue;
         }
         if let Some(last) = strips.last_mut() {
-            if last.y == t.y && last.height == t.height && last.x + last.width == t.x {
-                last.width += t.width;
+            if last.y == t.y && last.height == t.height && t.x <= last.x.saturating_add(last.width)
+            {
+                let new_right = last
+                    .x
+                    .saturating_add(last.width)
+                    .max(t.x.saturating_add(t.width));
+                last.width = new_right - last.x;
                 continue;
             }
         }
@@ -1986,6 +1991,45 @@ mod tests {
             dec.framebuffer_bgra(),
             frame2.as_slice(),
             "增量更新后仍 100% 像素级无损"
+        );
+    }
+
+    #[test]
+    fn merge_adjacent_rects_exact_deduplicates_overlapping_tiles() {
+        let rects = vec![
+            DirtyRect {
+                x: 32,
+                y: 0,
+                width: 32,
+                height: 32,
+            },
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            },
+            DirtyRect {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32,
+            },
+            DirtyRect {
+                x: 16,
+                y: 0,
+                width: 32,
+                height: 32,
+            },
+        ];
+        assert_eq!(
+            merge_adjacent_rects_exact(&rects),
+            vec![DirtyRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 32,
+            }]
         );
     }
 }

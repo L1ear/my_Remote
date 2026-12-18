@@ -250,6 +250,89 @@ fn mark_rects_in_unsynced_grid(
     }
 }
 
+/// 追踪因低动静态降帧节流或硬件编码器暂未产出而尚未与 `tile_encoder.prev_bgra` 同步的累积脏区：
+/// 1. 保留所有被跳帧的增量脏区，避免后续帧仅扫描本帧 DXGI `dirty_rects` 时永久漏掉跨帧变化区域（消除半截切边残影）；
+/// 2. 当动画在节流窗口内停止进入静止态后，超时立即冲刷最终尾帧，确保画面 100% 收敛不卡在半动画状态。
+#[derive(Default)]
+struct DeferredDamage {
+    has_deferred_frame: bool,
+    last_timestamp_us: u64,
+    full_scan: bool,
+    rects: Vec<DirtyRect>,
+    immediate_flush: bool,
+}
+
+impl DeferredDamage {
+    fn reset(&mut self) {
+        self.has_deferred_frame = false;
+        self.last_timestamp_us = 0;
+        self.full_scan = false;
+        self.rects.clear();
+        self.immediate_flush = false;
+    }
+
+    fn record_deferred(
+        &mut self,
+        timestamp_us: u64,
+        changed_tiles: Vec<DirtyRect>,
+        full_scan: bool,
+        immediate_flush: bool,
+    ) {
+        self.has_deferred_frame = true;
+        self.last_timestamp_us = timestamp_us;
+        self.full_scan = full_scan;
+        self.rects = if full_scan { Vec::new() } else { changed_tiles };
+        self.immediate_flush = self.immediate_flush || immediate_flush;
+    }
+
+    fn should_flush(&self, last_ambient_send_at: Instant, input_recent: bool) -> bool {
+        self.has_deferred_frame
+            && (self.immediate_flush
+                || input_recent
+                || last_ambient_send_at.elapsed() >= AMBIENT_IDLE_FRAME_INTERVAL)
+    }
+
+    fn poll_timeout_ms(&self, last_ambient_send_at: Instant) -> u32 {
+        if !self.has_deferred_frame {
+            return 16;
+        }
+        if self.immediate_flush {
+            return 1;
+        }
+        let rem_ms = AMBIENT_IDLE_FRAME_INTERVAL
+            .saturating_sub(last_ambient_send_at.elapsed())
+            .as_millis() as u32;
+        rem_ms.clamp(1, 16)
+    }
+
+    fn find_changed_tiles(
+        &self,
+        tile_encoder: &Tile444Encoder,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        new_dirty_rects: &[DirtyRect],
+        is_deferred_flush: bool,
+    ) -> Vec<DirtyRect> {
+        if is_deferred_flush {
+            if self.full_scan || !self.has_deferred_frame {
+                tile_encoder.find_changed_tiles(width, height, bgra, &[])
+            } else {
+                tile_encoder.find_changed_tiles(width, height, bgra, &self.rects)
+            }
+        } else if self.full_scan || new_dirty_rects.is_empty() {
+            tile_encoder.find_changed_tiles(width, height, bgra, &[])
+        } else if self.rects.is_empty() {
+            tile_encoder.find_changed_tiles(width, height, bgra, new_dirty_rects)
+        } else {
+            let mut combined = Vec::with_capacity(self.rects.len() + new_dirty_rects.len());
+            combined.extend_from_slice(&self.rects);
+            combined.extend_from_slice(new_dirty_rects);
+            tile_encoder.find_changed_tiles(width, height, bgra, &combined)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn take_next_mature_refine_chunk(
     refine_at_ms: &mut [u64],
@@ -376,6 +459,7 @@ pub(super) async fn video(
         let mut ambient_small_streak = 0u32;
         let mut consecutive_h264_frames = 0u32;
         let mut last_ambient_send_at = Instant::now() - AMBIENT_IDLE_FRAME_INTERVAL;
+        let mut deferred = DeferredDamage::default();
 
         let try_emit_refine_chunk =
             |capture: &dyn ScreenCapturer,
@@ -466,7 +550,13 @@ pub(super) async fn video(
             }
 
             let target_quality = quality_tx.as_ref().map(|tx| *tx.borrow());
-            if !actively_draining_refine {
+            let input_recent_before_poll = now_us()
+                .saturating_sub(last_input_us.load(Ordering::Relaxed))
+                < AMBIENT_IDLE_INPUT_QUIET_US;
+            let flush_due_before_poll = has_captured_any
+                && (deferred.should_flush(last_ambient_send_at, input_recent_before_poll)
+                    || need_h264_idr);
+            if !actively_draining_refine && !flush_due_before_poll {
                 if let Some(quality) = target_quality {
                     let interval = Duration::from_secs(1) / u32::from(quality.max_fps);
                     let paced_interval = if quality.max_fps >= 60 {
@@ -481,7 +571,13 @@ pub(super) async fn video(
                     }
                 }
             }
-            let poll_ms = if actively_draining_refine { 1 } else { 16 };
+            let poll_ms = if actively_draining_refine || flush_due_before_poll {
+                1
+            } else if deferred.has_deferred_frame {
+                deferred.poll_timeout_ms(last_ambient_send_at)
+            } else {
+                16
+            };
             let captured = capture.capture_in_place(poll_ms)?;
             let cur_baked = capture.baked_cursor_state();
             if cur_baked != last_baked_state {
@@ -534,11 +630,16 @@ pub(super) async fn video(
                     "视频管线检测到远端桌面会话切换（如锁屏解锁），重建硬件编码器并强制刷新关键帧..."
                 );
                 need_h264_idr = true;
+                has_captured_any = false;
                 last_h264_idr_ms = 0;
                 last_h264_emit_ms = 0;
                 ambient_small_streak = 0;
+                pending_refine_at_ms.fill(0);
                 has_pending_refine = false;
                 actively_draining_refine = false;
+                h264_unsynced_grid.fill(false);
+                h264_unsynced_tiles = 0;
+                deferred.reset();
                 tile_encoder.reset();
                 if let VideoOutput::Primary { display_epoch, .. } = &output {
                     display_epoch.fetch_add(1, Ordering::Relaxed);
@@ -566,6 +667,7 @@ pub(super) async fn video(
                 last_h264_idr_ms = 0;
                 last_h264_emit_ms = 0;
                 ambient_small_streak = 0;
+                deferred.reset();
                 tile_encoder.reset();
                 if let VideoOutput::Primary {
                     desktop_size,
@@ -606,8 +708,23 @@ pub(super) async fn video(
                 };
             }
 
-            match captured {
-                Some((timestamp_us, dirty_rects)) => {
+            let input_recent_now = now_us()
+                .saturating_sub(last_input_us.load(Ordering::Relaxed))
+                < AMBIENT_IDLE_INPUT_QUIET_US;
+            let frame_input = match captured {
+                Some((timestamp_us, dirty_rects)) => Some((timestamp_us, dirty_rects, false)),
+                None if has_captured_any
+                    && (deferred.should_flush(last_ambient_send_at, input_recent_now)
+                        || need_h264_idr) =>
+                {
+                    let ts = deferred.last_timestamp_us.max(now_us());
+                    Some((ts, Vec::new(), true))
+                }
+                None => None,
+            };
+
+            match frame_input {
+                Some((timestamp_us, dirty_rects, is_deferred_flush)) => {
                     actively_draining_refine = false;
                     has_captured_any = true;
                     let bgra = capture.latest_bgra();
@@ -620,10 +737,18 @@ pub(super) async fn video(
                     let changed = if force_full {
                         Vec::new()
                     } else {
-                        tile_encoder.find_changed_tiles(width, height, bgra, &dirty_rects)
+                        deferred.find_changed_tiles(
+                            &tile_encoder,
+                            width,
+                            height,
+                            bgra,
+                            &dirty_rects,
+                            is_deferred_flush,
+                        )
                     };
 
                     if !force_full && changed.is_empty() {
+                        deferred.reset();
                         consecutive_h264_frames = 0;
                         if !try_emit_refine_chunk(
                             capture.as_ref(),
@@ -645,15 +770,13 @@ pub(super) async fn video(
                         continue;
                     }
 
-                    if !force_full {
-                        let input_recent = now_us()
-                            .saturating_sub(last_input_us.load(Ordering::Relaxed))
-                            < AMBIENT_IDLE_INPUT_QUIET_US;
-                        if !input_recent && changed.len() <= AMBIENT_IDLE_TILE_THRESHOLD {
+                    if !force_full && !is_deferred_flush {
+                        if !input_recent_now && changed.len() <= AMBIENT_IDLE_TILE_THRESHOLD {
                             ambient_small_streak = ambient_small_streak.saturating_add(1);
                             if ambient_small_streak >= AMBIENT_IDLE_STREAK_TRIGGER
                                 && last_ambient_send_at.elapsed() < AMBIENT_IDLE_FRAME_INTERVAL
                             {
+                                deferred.record_deferred(timestamp_us, changed, false, false);
                                 if !try_emit_refine_chunk(
                                     capture.as_ref(),
                                     &mut tile_encoder,
@@ -677,6 +800,9 @@ pub(super) async fn video(
                         } else {
                             ambient_small_streak = 0;
                         }
+                    } else if is_deferred_flush {
+                        last_ambient_send_at = Instant::now();
+                        ambient_small_streak = 0;
                     } else {
                         ambient_small_streak = 0;
                     }
@@ -727,10 +853,13 @@ pub(super) async fn video(
                                     cols,
                                     &changed,
                                 );
+                                deferred.reset();
                                 if tx.blocking_send(pkt).is_err() {
                                     break;
                                 }
                                 id += 1;
+                            } else {
+                                deferred.reset();
                             }
                             if !try_emit_refine_chunk(
                                 capture.as_ref(),
@@ -828,6 +957,7 @@ pub(super) async fn video(
                                     &changed,
                                     was_full,
                                 );
+                                deferred.reset();
 
                                 let pkt = VideoFramePacket {
                                     frame_id: id,
@@ -893,17 +1023,56 @@ pub(super) async fn video(
                                             bgra,
                                             true,
                                             false,
-                                            &dirty_rects,
+                                            &[],
                                             Some(BATCH_ZSTD_LIVE_LEVEL),
                                         )?
                                     {
                                         pending_refine_at_ms.fill(0);
                                         has_pending_refine = false;
+                                        need_h264_idr = false;
+                                        deferred.reset();
                                         if tx.blocking_send(pkt).is_err() {
                                             break;
                                         }
                                         id += 1;
                                     }
+                                } else if is_deferred_flush {
+                                    if let Some((pkt, _stats)) = tile_encoder.encode_batch_cached(
+                                        id,
+                                        timestamp_us,
+                                        width,
+                                        height,
+                                        bgra,
+                                        true,
+                                        &changed,
+                                        false,
+                                        Some(BATCH_ZSTD_LIVE_LEVEL),
+                                    )? {
+                                        clear_rects_in_refine_map(
+                                            &mut pending_refine_at_ms,
+                                            width,
+                                            height,
+                                            cols,
+                                            &changed,
+                                        );
+                                        mark_rects_in_unsynced_grid(
+                                            &mut h264_unsynced_grid,
+                                            &mut h264_unsynced_tiles,
+                                            width,
+                                            height,
+                                            cols,
+                                            &changed,
+                                        );
+                                        deferred.reset();
+                                        if tx.blocking_send(pkt).is_err() {
+                                            break;
+                                        }
+                                        id += 1;
+                                    } else {
+                                        deferred.reset();
+                                    }
+                                } else {
+                                    deferred.record_deferred(timestamp_us, changed, false, true);
                                 }
                             }
                             Err(e) => {
@@ -912,6 +1081,8 @@ pub(super) async fn video(
                                 );
                                 hw_encoder = None;
                                 tile_encoder.reset();
+                                need_h264_idr = true;
+                                deferred.record_deferred(timestamp_us, Vec::new(), true, true);
                             }
                         }
                     } else {
@@ -924,7 +1095,7 @@ pub(super) async fn video(
                                 bgra,
                                 true,
                                 false,
-                                &dirty_rects,
+                                &[],
                                 Some(BATCH_ZSTD_LIVE_LEVEL),
                             )?
                         } else {
@@ -940,6 +1111,7 @@ pub(super) async fn video(
                                 Some(BATCH_ZSTD_LIVE_LEVEL),
                             )?
                         };
+                        deferred.reset();
                         if let Some((pkt, _stats)) = encoded {
                             if force_full {
                                 pending_refine_at_ms.fill(0);
@@ -1190,6 +1362,348 @@ mod tests {
             *lock_unpoisoned(&events),
             vec!["capturer_dropped", "display_teardown"],
             "视频采集器必须先于显示/虚拟屏收尾彻底释放"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_damage_preserves_skipped_dirty_rects_across_incremental_frames() {
+        let (w, h) = (256u32, 64u32);
+        let fill_rect = |buf: &mut [u8], rect: DirtyRect, bgr: [u8; 3]| {
+            let stride = (w as usize) * 4;
+            for y in rect.y..rect.y + rect.height {
+                for x in rect.x..rect.x + rect.width {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    buf[off] = bgr[0];
+                    buf[off + 1] = bgr[1];
+                    buf[off + 2] = bgr[2];
+                    buf[off + 3] = 255;
+                }
+            }
+        };
+
+        let mut enc = Tile444Encoder::new(DEFAULT_TILE_SIZE, 1);
+        let mut bgra = vec![230u8; (w as usize) * (h as usize) * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        // Frame 0: 通知卡片停在 x=32..160
+        let pos0 = DirtyRect {
+            x: 32,
+            y: 0,
+            width: 128,
+            height: 64,
+        };
+        fill_rect(&mut bgra, pos0, [240, 200, 120]);
+        enc.update_reference_rects(w, h, &bgra, &[], true);
+
+        let mut deferred = DeferredDamage::default();
+
+        // Frame 1（被节流跳过）：通知右移至 x=64..192，擦除 x=32..64
+        fill_rect(
+            &mut bgra,
+            DirtyRect {
+                x: 32,
+                y: 0,
+                width: 32,
+                height: 64,
+            },
+            [230, 230, 230],
+        );
+        fill_rect(
+            &mut bgra,
+            DirtyRect {
+                x: 160,
+                y: 0,
+                width: 32,
+                height: 64,
+            },
+            [240, 200, 120],
+        );
+        let dirty1 = [DirtyRect {
+            x: 32,
+            y: 0,
+            width: 160,
+            height: 64,
+        }];
+        let changed1 = deferred.find_changed_tiles(&enc, w, h, &bgra, &dirty1, false);
+        deferred.record_deferred(16_000, changed1, false, false);
+
+        // Frame 2（放行发送）：通知继续右移至 x=128..256，本帧 DXGI 仅报 x=64..256（不含 x=32..64！）
+        fill_rect(
+            &mut bgra,
+            DirtyRect {
+                x: 64,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            [230, 230, 230],
+        );
+        fill_rect(
+            &mut bgra,
+            DirtyRect {
+                x: 192,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            [240, 200, 120],
+        );
+        let dirty2 = [DirtyRect {
+            x: 64,
+            y: 0,
+            width: 192,
+            height: 64,
+        }];
+        let changed2 = deferred.find_changed_tiles(&enc, w, h, &bgra, &dirty2, false);
+        assert!(
+            changed2.iter().any(|r| r.x == 32 && r.y == 0),
+            "跳过帧中被擦除的左侧区域 x=32..64 必须并入下一帧变更列表，实测: {changed2:?}"
+        );
+        assert!(
+            changed2.iter().any(|r| r.x == 32 && r.y == 32),
+            "跳过帧中被擦除的左下区域 x=32,y=32 必须并入下一帧变更列表，实测: {changed2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambient_idle_throttle_preserves_skipped_dirty_rects_and_flushes_final_frame(
+    ) -> Result<()> {
+        use my_remote_media::tile_codec::Tile444Decoder;
+        use my_remote_net::quic_transport::{QuicHostServer, QuicViewerClient};
+
+        const W: u32 = 320;
+        const H: u32 = 64;
+        const BG: [u8; 3] = [230, 230, 230];
+        const CARD: [u8; 3] = [245, 180, 90];
+
+        fn paint_rect(buf: &mut [u8], rect: DirtyRect, bgr: [u8; 3]) {
+            let stride = (W as usize) * 4;
+            for y in rect.y..(rect.y + rect.height).min(H) {
+                for x in rect.x..(rect.x + rect.width).min(W) {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    buf[off] = bgr[0];
+                    buf[off + 1] = bgr[1];
+                    buf[off + 2] = bgr[2];
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+
+        // 模拟 Windows DXGI 增量脏区：通知卡片从左向右滑出屏幕，经历：
+        // - 前 6 帧连续微动触发 AMBIENT_IDLE 节流
+        // - 第 6 帧被节流跳过（擦除左侧旧卡片）
+        // - 第 7 帧放行发送（仅携带本帧增量脏区，不含第 6 帧左侧区域）
+        // - 第 8 帧再次在 66ms 窗口内被节流跳过（卡片彻底滑出屏幕）
+        // - 之后画面完全静止（持续返回 Ok(None)），验证尾帧自动冲刷且零半截残影
+        struct SlidingToastCapturer {
+            bgra: Vec<u8>,
+            step: usize,
+            last_step_at: Instant,
+        }
+
+        impl SlidingToastCapturer {
+            fn new() -> Self {
+                let mut bgra = vec![0u8; (W as usize) * (H as usize) * 4];
+                paint_rect(
+                    &mut bgra,
+                    DirtyRect {
+                        x: 0,
+                        y: 0,
+                        width: W,
+                        height: H,
+                    },
+                    BG,
+                );
+                Self {
+                    bgra,
+                    step: 0,
+                    last_step_at: Instant::now() - Duration::from_secs(1),
+                }
+            }
+        }
+
+        impl ScreenCapturer for SlidingToastCapturer {
+            fn display_size(&self) -> (u32, u32) {
+                (W, H)
+            }
+
+            fn capture_next_frame(
+                &mut self,
+                _timeout_ms: u32,
+            ) -> Result<Option<my_remote_media::CapturedFrame>> {
+                Ok(None)
+            }
+
+            fn capture_in_place(&mut self, timeout_ms: u32) -> Result<Option<(u64, Vec<DirtyRect>)>> {
+                // 0..=6: 快速连续 10ms 一帧（第 6 帧落入 66ms 节流窗被跳过）
+                // 7: 间隔 80ms 后到达（放行发送，且 DXGI 只报新旧两帧差集）
+                // 8: 间隔 10ms 后到达（落入 66ms 节流窗被跳过，彻底清空卡片）
+                // 9+: 静止无帧
+                let positions: &[Option<u32>] = &[
+                    Some(0),
+                    Some(16),
+                    Some(32),
+                    Some(48),
+                    Some(64),
+                    Some(80),
+                    Some(112), // step 6: throttled! erases 80..112
+                    Some(160), // step 7: sent after >66ms! dirty_rects only covers 112..256
+                    None,      // step 8: throttled within 66ms! erases 160..256 -> completely clean
+                ];
+                if self.step >= positions.len() {
+                    std::thread::sleep(Duration::from_millis(timeout_ms.clamp(1, 16) as u64));
+                    return Ok(None);
+                }
+                let required_gap = match self.step {
+                    0 => Duration::ZERO,
+                    7 => Duration::from_millis(80),
+                    _ => Duration::from_millis(8),
+                };
+                if let Some(wait) = required_gap.checked_sub(self.last_step_at.elapsed()) {
+                    let sleep_for = wait.min(Duration::from_millis(timeout_ms.clamp(1, 16) as u64));
+                    std::thread::sleep(sleep_for);
+                    if self.last_step_at.elapsed() < required_gap {
+                        return Ok(None);
+                    }
+                }
+
+                let prev_x = if self.step == 0 {
+                    None
+                } else {
+                    positions[self.step - 1]
+                };
+                let cur_x = positions[self.step];
+                let mut dirty = Vec::new();
+                if let Some(px) = prev_x {
+                    let r = DirtyRect {
+                        x: px,
+                        y: 0,
+                        width: 96u32.min(W - px),
+                        height: H,
+                    };
+                    paint_rect(&mut self.bgra, r, BG);
+                    dirty.push(r);
+                }
+                if let Some(cx) = cur_x {
+                    let r = DirtyRect {
+                        x: cx,
+                        y: 0,
+                        width: 96u32.min(W - cx),
+                        height: H,
+                    };
+                    paint_rect(&mut self.bgra, r, CARD);
+                    dirty.push(r);
+                }
+                if self.step == 0 {
+                    dirty.clear();
+                }
+                self.step += 1;
+                self.last_step_at = Instant::now();
+                Ok(Some((now_us(), dirty)))
+            }
+
+            fn latest_bgra(&self) -> &[u8] {
+                &self.bgra
+            }
+        }
+
+        let expected_final = {
+            let mut buf = vec![0u8; (W as usize) * (H as usize) * 4];
+            paint_rect(
+                &mut buf,
+                DirtyRect {
+                    x: 0,
+                    y: 0,
+                    width: W,
+                    height: H,
+                },
+                BG,
+            );
+            buf
+        };
+
+        let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr();
+        let client = QuicViewerClient::new_pinned(server.certificate_fingerprint())?;
+
+        let client_task = tokio::spawn(async move {
+            let conn = client.connect(addr).await?;
+            let mut uni = conn.accept_uni().await?;
+            let mut dec = Tile444Decoder::new();
+            let mut packets = 0usize;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+            while tokio::time::Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match timeout(remaining, read_framed_msg::<_, VideoFramePacket>(&mut uni)).await {
+                    Ok(Ok(pkt)) => {
+                        dec.apply_packet(&pkt)?;
+                        packets += 1;
+                        if packets >= 3 && dec.framebuffer_bgra() == expected_final.as_slice() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            conn.close(0u32.into(), b"done");
+            Ok::<(usize, Vec<u8>), anyhow::Error>((packets, dec.framebuffer_bgra().to_vec()))
+        });
+
+        let conn = server.accept().await.context("listener closed")?.await?;
+        let mut stream = conn.open_uni().await?;
+
+        let cancel = CancellationToken::new();
+        let video_workers = TaskTracker::new();
+        let (warn_tx, _warn_rx) = watch::channel(None);
+        // 模拟用户超过 600ms 无键鼠操作（激活 AMBIENT_IDLE 节流）
+        let stale_input_us = now_us().saturating_sub(2_000_000);
+        let settings = VideoSettings {
+            mode: Arc::new(AtomicU8::new(color_mode_to_u8(ColorMode::Yuv444))),
+            last_input_us: Arc::new(AtomicU64::new(stale_input_us)),
+            left_button_down: Arc::new(AtomicBool::new(false)),
+            quality_by_display: Arc::from([]),
+            baked_cursors: Arc::new(Mutex::new(HashMap::new())),
+            cancel: cancel.clone(),
+            video_workers: video_workers.clone(),
+        };
+
+        let host_task = tokio::spawn(async move {
+            let _ = video(
+                &mut stream,
+                Box::new(SlidingToastCapturer::new()),
+                settings,
+                VideoOutput::Primary {
+                    force_idr: Arc::new(AtomicBool::new(false)),
+                    desktop_size: Arc::new(AtomicU64::new((u64::from(W) << 32) | u64::from(H))),
+                    display_epoch: Arc::new(AtomicU64::new(0)),
+                    primary_is_hdr: Arc::new(AtomicBool::new(false)),
+                    auto_vdd_active: Arc::new(AtomicBool::new(false)),
+                    capture_warning: Arc::new(warn_tx),
+                    default_desktop_frame_ready: Arc::new(AtomicBool::new(true)),
+                },
+            )
+            .await;
+        });
+
+        let (packets, decoded_final) = timeout(Duration::from_secs(3), client_task)
+            .await
+            .context("client_task 超时")???;
+
+        cancel.cancel();
+        let _ = timeout(Duration::from_secs(2), host_task).await;
+        video_workers.close();
+        let _ = timeout(Duration::from_secs(2), video_workers.wait()).await;
+
+        assert!(packets >= 3, "应至少收到首帧、节流放行帧与尾帧，实测 {packets}");
+        let mismatch_count = decoded_final
+            .chunks_exact(4)
+            .filter(|px| px[0] != BG[0] || px[1] != BG[1] || px[2] != BG[2])
+            .count();
+        assert_eq!(
+            mismatch_count, 0,
+            "滑出动画结束后控制端画面必须 100% 干净收敛，但残留 {mismatch_count} 个残影像素"
         );
         Ok(())
     }
