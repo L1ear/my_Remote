@@ -278,6 +278,19 @@ pub mod embedded {
             })
         }
 
+        /// Debounced physical network changes, scoped to this mesh instance.
+        #[cfg(target_os = "macos")]
+        pub fn network_epoch(&self) -> u64 {
+            self._net_watcher.current_epoch()
+        }
+
+        /// A wake on the same Wi-Fi may leave the interface fingerprint unchanged.
+        #[cfg(target_os = "macos")]
+        pub fn invalidate_after_wake(&self) {
+            crate::doh::invalidate_cached_clients();
+            easytier::common::network::notify_network_changed();
+        }
+
         pub fn is_running(&self) -> bool {
             self.instance.is_easytier_running()
         }
