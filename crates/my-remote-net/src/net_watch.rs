@@ -671,10 +671,21 @@ mod tests {
         let rx = watcher.subscribe();
         assert_eq!(*rx.borrow(), 0);
 
+        let wait_for_epoch = |target: u64| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (watcher.current_epoch() < target || count.load(Ordering::SeqCst) < target)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(watcher.current_epoch(), target);
+            assert_eq!(count.load(Ordering::SeqCst), target);
+        };
+
         // 1. 物理指纹未变时，重复内核事件不应触发任何 epoch 递增（杜绝误报风暴）
         watcher.simulate_os_event();
         watcher.simulate_os_event();
-        std::thread::sleep(Duration::from_millis(90));
+        std::thread::sleep(Duration::from_millis(100));
         assert_eq!(watcher.current_epoch(), 0);
         assert_eq!(count.load(Ordering::SeqCst), 0);
 
@@ -686,7 +697,8 @@ mod tests {
         watcher.simulate_os_event();
         watcher.simulate_os_event();
         watcher.simulate_os_event();
-        std::thread::sleep(Duration::from_millis(100));
+        wait_for_epoch(1);
+        std::thread::sleep(Duration::from_millis(60));
         assert_eq!(watcher.current_epoch(), 1);
         assert_eq!(*rx.borrow(), 1);
         assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -694,17 +706,14 @@ mod tests {
         // 3. 断线（空指纹）-> 重连拿到相同 IP：应捕获两次真实跃迁
         *state.lock().unwrap() = make_fp(None, None);
         watcher.simulate_os_event();
-        std::thread::sleep(Duration::from_millis(90));
-        assert_eq!(watcher.current_epoch(), 2);
+        wait_for_epoch(2);
 
         *state.lock().unwrap() = make_fp(
             Some(Ipv4Addr::new(10, 0, 0, 55)),
             Some(Ipv4Addr::new(10, 0, 0, 1)),
         );
         watcher.simulate_os_event();
-        std::thread::sleep(Duration::from_millis(90));
-        assert_eq!(watcher.current_epoch(), 3);
-        assert_eq!(count.load(Ordering::SeqCst), 3);
+        wait_for_epoch(3);
 
         drop(watcher);
     }
