@@ -11,8 +11,8 @@ clap.workspace = true
 futures-util = { version = "0.3", features = ["sink"] }
 my-remote-proto = { path = "../my-remote-proto" }
 rand.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
-[dev-dependencies]
 my-remote-net = { path = "../my-remote-net" }

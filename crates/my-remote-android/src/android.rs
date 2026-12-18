@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{anyhow, Result};
 use jni::{
     objects::{GlobalRef, JClass, JObject, JString, JValue},
-    sys::{jboolean, jint, jlong, JNI_FALSE},
+    sys::{jint, jlong},
     JNIEnv,
 };
 use my_remote_media::tile_codec::DecodedBgraTile;
@@ -77,6 +77,29 @@ impl Listener for AndroidListener<'_, '_> {
         self.status(0, "等待电脑端确认")
     }
 
+    fn transport(&mut self, message: &str) -> Result<()> {
+        self.status(0, message)
+    }
+
+    fn save_binding(&mut self, saved: &my_remote_proto::mobile::SavedDesktop) -> Result<()> {
+        let serialized = serde_json::to_string(saved)?;
+        self.env.with_local_frame(4, |env| -> Result<()> {
+            let text = env.new_string(&serialized)?;
+            let fingerprint = env.new_string(&saved.desktop.fingerprint)?;
+            let stored = env.call_method(
+                self.receiver.as_obj(),
+                "onBound",
+                "(Ljava/lang/String;Ljava/lang/String;)Z",
+                &[
+                    JValue::Object(fingerprint.as_ref()),
+                    JValue::Object(text.as_ref()),
+                ],
+            )?.z()?;
+            anyhow::ensure!(stored, "手机无法保存绑定，请重新扫码");
+            Ok(())
+        })
+    }
+
     fn connected(&mut self, host: &HostWelcome) -> Result<()> {
         self.status(1, &host.host_name)
     }
@@ -120,14 +143,14 @@ extern "system" fn Java_io_github_l1ear_lucidesk_NativeSession_nativeStart(
     mut env: JNIEnv,
     receiver: JObject,
     id: jlong,
-    relay: jboolean,
+    mode: jint,
     address: JString,
     credential: JString,
 ) {
     let result = (|| -> Result<()> {
         let address: String = env.get_string(&address)?.into();
         let credential: String = env.get_string(&credential)?.into();
-        let target = Target::parse(relay != JNI_FALSE, &address, &credential)?;
+        let target = Target::parse_mode(mode, &address, &credential)?;
         let vm = env.get_java_vm()?;
         let receiver = env.new_global_ref(receiver)?;
         let (commands, inbox) = mpsc::channel(128);

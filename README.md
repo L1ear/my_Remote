@@ -8,7 +8,7 @@
 
 ## Android 主控端
 
-Android 可使用局域网桌面配对码或临时协助远控电脑。构建 APK、连接和验收步骤见 [Android 主控端](docs/ANDROID_VIEWER.md)。
+在 Lucidesk Android 内扫描电脑的手机远控码，首次确认绑定后可直接重连。预置手机中继的版本支持跨网直连和中继回退。构建 APK、连接和验收步骤见 [Android 主控端](docs/ANDROID_VIEWER.md)。
 
 ## 临时协助
 

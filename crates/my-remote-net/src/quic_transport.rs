@@ -8,7 +8,7 @@
 //! - 后续 Bi：按需打开副屏视频、文件浏览和低优先级文件传输
 
 use anyhow::{anyhow, Context, Result};
-pub use quinn::{Connection as QuicConnection, RecvStream, SendStream};
+pub use quinn::{Connection as QuicConnection, Incoming, RecvStream, SendStream};
 use quinn::{ClientConfig, Connection, Endpoint, IdleTimeout, ServerConfig, TransportConfig};
 use rand::RngCore;
 use rcgen::{
@@ -209,6 +209,18 @@ impl QuicHostServer {
     pub fn bind(bind_addr: SocketAddr) -> Result<Self> {
         let (certs, key) = generate_self_signed_cert()?;
         Self::bind_with_cert(bind_addr, certs, key)
+    }
+
+    pub fn bind_mobile(bind_addr: SocketAddr, seed: [u8; 32]) -> Result<Self> {
+        let (key, der) = ed25519_keypair_from_seed(seed)?;
+        let mut params = CertificateParams::new(vec!["my-remote.local".into()])?;
+        params.serial_number = Some(SerialNumber::from_slice(&Sha256::digest(seed)[..16]));
+        let cert = params.self_signed(&key)?;
+        Self::bind_with_cert(
+            bind_addr,
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)),
+        )
     }
 
     /// 绑定私人网络桌面宿主机：使用由私人网络共享密钥派生的 CA 签发并绑定目标 IP SAN 的持久设备证书，

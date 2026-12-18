@@ -7,6 +7,11 @@ final class NativeSession {
     static final int CONNECTED = 1;
     static final int CLOSED = 2;
 
+    static final int DIRECT = 0;
+    static final int LEGACY_RELAY = 1;
+    static final int MOBILE_PAIR = 2;
+    static final int MOBILE_SAVED = 3;
+
     static final int MOVE = 0;
     static final int CLICK = 1;
     static final int RIGHT_CLICK = 2;
@@ -27,6 +32,7 @@ final class NativeSession {
 
     interface Listener {
         void onStatus(long id, int state, String message);
+        boolean onBound(String fingerprint, String savedDesktop);
         void onFrame(long id, int width, int height, int[] regions, int[] colors);
     }
 
@@ -37,8 +43,8 @@ final class NativeSession {
         this.listener = listener;
     }
 
-    void start(boolean relay, String address, String code) {
-        nativeStart(id, relay, address, code);
+    void start(int mode, String address, String code) {
+        nativeStart(id, mode, address, code);
     }
 
     void close() {
@@ -67,7 +73,12 @@ final class NativeSession {
         listener.onFrame(sessionId, width, height, regions, colors);
     }
 
-    private native void nativeStart(long sessionId, boolean relay, String address, String code);
+    @SuppressWarnings("unused") // Called from Rust after desktop approval.
+    private boolean onBound(String fingerprint, String savedDesktop) {
+        return listener.onBound(fingerprint, savedDesktop);
+    }
+
+    private native void nativeStart(long sessionId, int mode, String address, String code);
     private static native void nativeStop(long sessionId);
     private static native void nativePointer(long sessionId, int x, int y, int action, int wheel);
     private static native void nativeKey(long sessionId, String key, int modifiers);

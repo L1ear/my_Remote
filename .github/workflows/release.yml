@@ -200,6 +200,7 @@ jobs:
       - name: Build release binary with embedded EasyTier & auto-update metadata
         env:
           MY_REMOTE_GITHUB_REPO: ${{ github.repository }}
+          LUCIDESK_MOBILE_RELAY_URL: ${{ vars.LUCIDESK_MOBILE_RELAY_URL }}
           MY_REMOTE_UPDATE_PUBKEY: ${{ needs.prepare.outputs.pubkey }}
           MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
