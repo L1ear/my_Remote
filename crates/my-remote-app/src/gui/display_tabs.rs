@@ -46,7 +46,33 @@ pub(super) enum DisplayTabAction {
         id: u32,
         drop: Option<PhysicalPosition<i32>>,
     },
+    #[cfg(windows)]
+    Drop {
+        id: u32,
+        placement: TabPlacement,
+    },
     Close(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TabPlacement {
+    pub point: PhysicalPosition<i32>,
+    pub grab_offset: Option<PhysicalPosition<i32>>,
+    pub stagger: bool,
+}
+
+impl TabPlacement {
+    pub fn origin_at_scale(self, scale: f64) -> Option<PhysicalPosition<i32>> {
+        let grab = self.grab_offset?;
+        Some(PhysicalPosition::new(
+            self.point
+                .x
+                .saturating_sub((f64::from(grab.x) * scale).round() as i32),
+            self.point
+                .y
+                .saturating_sub((f64::from(grab.y) * scale).round() as i32),
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +92,8 @@ impl DisplayRequest {
 pub(super) struct DetachedDisplay {
     pub id: u32,
     pub request: Option<DisplayRequest>,
-    pub drop: Option<PhysicalPosition<i32>>,
+    pub placement: Option<TabPlacement>,
+    pub fallback: Option<u32>,
 }
 
 #[derive(Default)]
@@ -75,6 +102,8 @@ pub(super) struct DisplayTabs {
     pub detached: Vec<DetachedDisplay>,
     closed: Vec<u32>,
     serial: u64,
+    #[cfg(windows)]
+    pub last_monitor: std::collections::HashMap<u32, winit::monitor::MonitorHandle>,
 }
 
 impl DisplayTabs {
@@ -99,11 +128,33 @@ impl DisplayTabs {
     pub(super) fn detach(
         &mut self,
         id: u32,
-        drop: Option<PhysicalPosition<i32>>,
+        placement: Option<TabPlacement>,
+        fallback: Option<u32>,
         engine: &EngineHandle,
     ) {
+        if let Some(fallback) = fallback {
+            self.select(fallback, engine);
+        }
+        // A fresh secondary subscription supplies an initial frame for its new renderer.
         let request = (id != PRIMARY_DISPLAY).then(|| self.open_stream(id, engine));
-        self.detached.push(DetachedDisplay { id, request, drop });
+        self.detached.push(DetachedDisplay {
+            id,
+            request,
+            placement,
+            fallback,
+        });
+    }
+
+    pub(super) fn placement_failed(&mut self, id: u32, engine: &EngineHandle) {
+        let restore = self
+            .detached
+            .iter()
+            .any(|display| display.id == id && display.fallback == Some(self.selected_id()));
+        if restore {
+            self.promote(id, engine);
+        } else {
+            self.close_detached(id, engine);
+        }
     }
 
     pub(super) fn close_detached(&mut self, id: u32, engine: &EngineHandle) {
@@ -205,14 +256,28 @@ impl DisplayTabs {
                 !detached && (id != selected || self.alternate_tab(id, info).is_some());
             let can_close = displays.len() > 1;
             let close = close_rect(tab);
+            let hit = if can_close {
+                tab.with_max_x(close.left())
+            } else {
+                tab
+            };
+            #[cfg(windows)]
+            let native_drag = can_detach
+                && super::display_tab_drag::register_target(
+                    ui.ctx(),
+                    super::display_tab_drag::HitTarget {
+                        id,
+                        layer: ui.layer_id(),
+                        tab: hit.intersect(ui.clip_rect()),
+                        strip: rect,
+                    },
+                );
+            #[cfg(not(windows))]
+            let native_drag = false;
             let response = ui.interact(
-                if can_close {
-                    tab.with_max_x(close.left())
-                } else {
-                    tab
-                },
+                hit,
                 ui.make_persistent_id(("display_tab", id)),
-                if can_detach {
+                if can_detach && !native_drag {
                     Sense::click_and_drag()
                 } else {
                     Sense::click()
@@ -243,12 +308,12 @@ impl DisplayTabs {
                 response.surrender_focus();
                 *action = Some(DisplayTabAction::Select(id));
             }
-            if response.is_pointer_button_down_on() {
+            if !native_drag && response.is_pointer_button_down_on() {
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(Id::new("pressed_display_tab"), response.id);
                 });
             }
-            if response.dragged() {
+            if !native_drag && response.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 if let Some(pointer) = response.interact_pointer_pos() {
                     let preview = Rect::from_min_size(pointer + vec2(14.0, 12.0), tab.size());
@@ -265,7 +330,7 @@ impl DisplayTabs {
                     paint_tab_label(&painter, preview, &label, true, false, false);
                 }
             }
-            if response.drag_stopped_by(egui::PointerButton::Primary) {
+            if !native_drag && response.drag_stopped_by(egui::PointerButton::Primary) {
                 if let Some(pointer) = response
                     .interact_pointer_pos()
                     .filter(|p| !rect.expand(10.0).contains(*p))
@@ -284,7 +349,7 @@ impl DisplayTabs {
             let hint = if detached {
                 " · 点击切到独立窗口"
             } else if can_detach {
-                " · 拖出标签即可分窗"
+                " · 单击切换，拖出分窗"
             } else {
                 ""
             };
@@ -313,29 +378,75 @@ impl DisplayTabs {
             let reopen = !hidden.is_empty();
             let glyph = if reopen { "+" } else { "⋯" };
             let button = ui
-                .put(
+                .interact(
                     menu_rect,
-                    egui::Button::new(egui::RichText::new(glyph).font(semibold(19.0))).frame(false),
+                    ui.make_persistent_id(SCREEN_MENU),
+                    Sense::click(),
                 )
+                .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(if reopen {
                     "重新打开屏幕"
                 } else {
                     "更多屏幕"
                 });
             let menu_id = Id::new(SCREEN_MENU);
+            let opening = button.clicked() && !is_menu_open(ui.ctx());
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    if reopen {
+                        "重新打开屏幕"
+                    } else {
+                        "更多屏幕"
+                    },
+                )
+            });
             if button.clicked() {
                 ui.memory_mut(|memory| memory.toggle_popup(menu_id));
             }
             egui::popup_below_widget(ui, menu_id, &button, |ui| {
                 ui.set_min_width(148.0);
-                for &(id, size) in displays.iter().skip(visible).chain(&hidden) {
+                for (index, &(id, size)) in displays.iter().skip(visible).chain(&hidden).enumerate()
+                {
                     let label = format!("屏幕 {id} · {}×{}", size.0, size.1);
-                    if ui.selectable_label(id == selected, label).clicked() {
+                    let entry = ui.selectable_label(id == selected, label);
+                    if opening && index == 0 {
+                        entry.request_focus();
+                    }
+                    if entry.clicked() {
                         *action = Some(DisplayTabAction::Select(id));
                         ui.memory_mut(|memory| memory.close_popup());
                     }
                 }
             });
+            let open = is_menu_open(ui.ctx());
+            let pressed = button.is_pointer_button_down_on();
+            let fill = if pressed {
+                hl(56)
+            } else if open {
+                hl(42)
+            } else if button.hovered() {
+                hl(24)
+            } else {
+                Color32::TRANSPARENT
+            };
+            ui.painter().rect(
+                menu_rect.shrink(1.0),
+                Rounding::same(6.0),
+                fill,
+                if button.has_focus() || open {
+                    Stroke::new(1.0_f32, BORDER_STRONG())
+                } else {
+                    Stroke::NONE
+                },
+            );
+            ui.painter().text(
+                menu_rect.center() + vec2(0.0, if pressed { 1.0 } else { 0.0 }),
+                Align2::CENTER_CENTER,
+                glyph,
+                semibold(19.0),
+                tab_text(open, dark_glass),
+            );
         }
     }
 }
