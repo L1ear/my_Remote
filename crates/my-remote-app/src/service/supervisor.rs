@@ -42,7 +42,13 @@ struct PendingMeshLaunch {
     handle: tokio::task::JoinHandle<Result<EmbeddedEasyTierMesh, String>>,
 }
 
+#[cfg(all(target_os = "macos", feature = "embedded-easytier"))]
+#[path = "macos_recovery.rs"]
+mod macos_recovery;
+
 pub(crate) struct MeshSupervisor {
+    #[cfg(all(target_os = "macos", feature = "embedded-easytier"))]
+    recovery: macos_recovery::Recovery,
     #[cfg(feature = "embedded-easytier")]
     active_mesh: Option<(String, Arc<EmbeddedEasyTierMesh>)>,
     #[cfg(feature = "embedded-easytier")]
@@ -57,6 +63,8 @@ impl MeshSupervisor {
         Self {
             #[cfg(feature = "embedded-easytier")]
             active_mesh: None,
+            #[cfg(all(target_os = "macos", feature = "embedded-easytier"))]
+            recovery: Default::default(),
             #[cfg(feature = "embedded-easytier")]
             pending_launch: None,
             #[cfg(feature = "embedded-easytier")]
@@ -85,6 +93,8 @@ impl MeshSupervisor {
                         Ok(Ok(m)) => {
                             if want_mesh && pending.key == want_key {
                                 tracing::info!("系统服务后台任务已拉起内嵌 EasyTier 组网");
+                                #[cfg(all(target_os = "macos", feature = "embedded-easytier"))]
+                                self.recovery.reset_instance();
                                 self.active_mesh = Some((pending.key, Arc::new(m)));
                                 self.last_error = None;
                                 self.last_launch_failed_at = None;
@@ -170,6 +180,32 @@ impl MeshSupervisor {
                     self.last_error = Some(err);
                 } else if virtual_ipv4.is_some() {
                     self.last_error = None;
+                }
+                // Decide from a successful, current snapshot only. A failed
+                // read is not evidence of a broken peer connection.
+                #[cfg(target_os = "macos")]
+                if let Some(sample) = macos_recovery::Sample::now(mesh.network_epoch()) {
+                    let direct = snap.peers.iter().any(|p| {
+                        !p.is_public_server
+                            && matches!(p.link_mode, my_remote_proto::LinkMode::P2pDirect)
+                            && p.virtual_ipv4 != snap.my_virtual_ipv4
+                    });
+                    match self.recovery.observe(sample, direct, cfg.always_on_mesh) {
+                        macos_recovery::Action::Refresh => mesh.invalidate_after_wake(),
+                        macos_recovery::Action::Restart => {
+                            tracing::info!("唤醒或切换网络后未恢复直连，重新启动 EasyTier");
+                            self.shutdown().await;
+                            return MeshStatusSnapshot {
+                                virtual_ipv4: None,
+                                nat_type: String::new(),
+                                my_hostname,
+                                peers,
+                                mesh_error: self.last_error.clone(),
+                                mesh_restarted: true,
+                            };
+                        }
+                        macos_recovery::Action::Wait => {}
+                    }
                 }
                 for p in &snap.peers {
                     if p.is_public_server {
