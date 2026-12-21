@@ -1,5 +1,6 @@
 //! Phase 2：跨平台 2K/4K 4:4:4 采集、GPU 硬件 H.264 编解码与 Build-to-Lossless 锐化引擎
 
+pub mod audio;
 pub mod cursor_capture;
 pub mod display_control;
 pub mod display_orchestrator;

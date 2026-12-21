@@ -1,7 +1,9 @@
 use super::icons::{self, Icon};
 use super::state::UiLocalState;
 use super::theme::*;
-use crate::engine::{ConnectedSessionInfo, EngineCommand, EngineHandle, RemoteDisplayStream};
+use crate::engine::{
+    ConnectedSessionInfo, EngineCommand, EngineHandle, RemoteDisplayStream, SessionId,
+};
 use egui::{
     pos2, vec2, Align2, Color32, CursorIcon, Id, LayerId, Order, Painter, Rect, Rounding, Sense,
     Stroke, Ui,
@@ -115,28 +117,30 @@ impl DisplayTabs {
         self.selected.map_or(PRIMARY_DISPLAY, |request| request.id)
     }
 
-    pub(super) fn select(&mut self, id: u32, engine: &EngineHandle) {
+    pub(super) fn select(&mut self, session_id: SessionId, id: u32, engine: &EngineHandle) {
         self.closed.retain(|closed| *closed != id);
         if let Some(old) = self.selected.take() {
             if old.id != id {
-                close_stream(old.id, engine);
+                close_stream(session_id, old.id, engine);
             }
         }
-        self.selected = (id != PRIMARY_DISPLAY).then(|| self.open_stream(id, engine));
+        self.selected =
+            (id != PRIMARY_DISPLAY).then(|| self.open_stream(session_id, id, engine));
     }
 
     pub(super) fn detach(
         &mut self,
+        session_id: SessionId,
         id: u32,
         placement: Option<TabPlacement>,
         fallback: Option<u32>,
         engine: &EngineHandle,
     ) {
         if let Some(fallback) = fallback {
-            self.select(fallback, engine);
+            self.select(session_id, fallback, engine);
         }
         // A fresh secondary subscription supplies an initial frame for its new renderer.
-        let request = (id != PRIMARY_DISPLAY).then(|| self.open_stream(id, engine));
+        let request = (id != PRIMARY_DISPLAY).then(|| self.open_stream(session_id, id, engine));
         self.detached.push(DetachedDisplay {
             id,
             request,
@@ -145,22 +149,22 @@ impl DisplayTabs {
         });
     }
 
-    pub(super) fn placement_failed(&mut self, id: u32, engine: &EngineHandle) {
+    pub(super) fn placement_failed(&mut self, session_id: SessionId, id: u32, engine: &EngineHandle) {
         let restore = self
             .detached
             .iter()
             .any(|display| display.id == id && display.fallback == Some(self.selected_id()));
         if restore {
-            self.promote(id, engine);
+            self.promote(session_id, id, engine);
         } else {
-            self.close_detached(id, engine);
+            self.close_detached(session_id, id, engine);
         }
     }
 
-    pub(super) fn close_detached(&mut self, id: u32, engine: &EngineHandle) {
+    pub(super) fn close_detached(&mut self, session_id: SessionId, id: u32, engine: &EngineHandle) {
         self.detached.retain(|request| request.id != id);
         if id != PRIMARY_DISPLAY {
-            close_stream(id, engine);
+            close_stream(session_id, id, engine);
         }
     }
 
@@ -170,9 +174,9 @@ impl DisplayTabs {
         }
     }
 
-    pub(super) fn promote(&mut self, id: u32, engine: &EngineHandle) {
+    pub(super) fn promote(&mut self, session_id: SessionId, id: u32, engine: &EngineHandle) {
         if let Some(selected) = self.selected.take() {
-            close_stream(selected.id, engine);
+            close_stream(session_id, selected.id, engine);
         }
         let index = self
             .detached
@@ -192,9 +196,15 @@ impl DisplayTabs {
         self.detached.iter().any(|request| request.id == id)
     }
 
-    fn open_stream(&mut self, id: u32, engine: &EngineHandle) -> DisplayRequest {
+    fn open_stream(
+        &mut self,
+        session_id: SessionId,
+        id: u32,
+        engine: &EngineHandle,
+    ) -> DisplayRequest {
         self.serial += 1;
         engine.send(EngineCommand::SetRemoteDisplayOpen {
+            session_id,
             display_id: id,
             request_id: Some(self.serial),
         });
@@ -629,8 +639,9 @@ pub(super) fn render_waiting(
         });
 }
 
-fn close_stream(id: u32, engine: &EngineHandle) {
+fn close_stream(session_id: SessionId, id: u32, engine: &EngineHandle) {
     engine.send(EngineCommand::SetRemoteDisplayOpen {
+        session_id,
         display_id: id,
         request_id: None,
     });

@@ -5,11 +5,11 @@ use crate::{
 use anyhow::{anyhow, Result};
 use jni::{
     objects::{GlobalRef, JClass, JObject, JString, JValue},
-    sys::{jint, jlong},
+    sys::{jboolean, jint, jlong, JNI_FALSE},
     JNIEnv,
 };
 use my_remote_media::tile_codec::DecodedBgraTile;
-use my_remote_proto::{HostWelcome, InputEvent};
+use my_remote_proto::{HostWelcome, InputEvent, SessionMode};
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex},
@@ -146,11 +146,27 @@ extern "system" fn Java_io_github_l1ear_lucidesk_NativeSession_nativeStart(
     mode: jint,
     address: JString,
     credential: JString,
+    extended_display: jboolean,
+    display_width: jint,
+    display_height: jint,
+    dpi_scale: jint,
 ) {
     let result = (|| -> Result<()> {
         let address: String = env.get_string(&address)?.into();
         let credential: String = env.get_string(&credential)?.into();
         let target = Target::parse_mode(mode, &address, &credential)?;
+        let session_mode = if extended_display != JNI_FALSE && mode == 0 {
+            let w = u32::try_from(display_width).unwrap_or(1920).clamp(640, 3840) & !1;
+            let h = u32::try_from(display_height).unwrap_or(1080).clamp(480, 2160) & !1;
+            let dpi = u16::try_from(dpi_scale).unwrap_or(125).clamp(100, 300);
+            SessionMode::ExtendedDisplay {
+                width: w.max(640),
+                height: h.max(480),
+                dpi_scale: dpi,
+            }
+        } else {
+            SessionMode::Desktop
+        };
         let vm = env.get_java_vm()?;
         let receiver = env.new_global_ref(receiver)?;
         let (commands, inbox) = mpsc::channel(128);
@@ -184,7 +200,7 @@ extern "system" fn Java_io_github_l1ear_lucidesk_NativeSession_nativeStart(
                                         "" => Ok(()),
                                         reason => Err(anyhow!(reason)),
                                     },
-                                    result = session::run(target, inbox, &mut listener) => result,
+                                    result = session::run(target, session_mode, inbox, &mut listener) => result,
                                 }
                             })
                         });

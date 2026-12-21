@@ -23,6 +23,7 @@ final class RemoteView extends View {
     private NativeSession session;
     private Bitmap bitmap;
     private boolean fill = true;
+    private boolean touchInputEnabled = true;
     private float zoom = 1f;
     private float panX;
     private float panY;
@@ -68,9 +69,28 @@ final class RemoteView extends View {
             session = next;
             bitmap = null;
             fill = true;
+            touchInputEnabled = true;
             resetViewport();
         }
         invalidate();
+    }
+
+    void setFill(boolean fillMode) {
+        synchronized (frameLock) {
+            fill = fillMode;
+            resetViewport();
+        }
+        invalidate();
+    }
+
+    boolean toggleTouchInput() {
+        boolean next;
+        synchronized (frameLock) {
+            touchInputEnabled = !touchInputEnabled;
+            next = touchInputEnabled;
+        }
+        if (!next) cancelGesture();
+        return next;
     }
 
     boolean hasFrame() {
@@ -185,7 +205,9 @@ final class RemoteView extends View {
     private void send(Point point, int action, int wheel) {
         if (point == null) return;
         synchronized (frameLock) {
-            if (session != null) session.pointer(point.x, point.y, action, wheel);
+            if (session != null && (touchInputEnabled || action == NativeSession.RELEASE_ALL)) {
+                session.pointer(point.x, point.y, action, wheel);
+            }
         }
     }
 
@@ -205,6 +227,10 @@ final class RemoteView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        boolean allowTouch;
+        synchronized (frameLock) {
+            allowTouch = touchInputEnabled;
+        }
         pinch.onTouchEvent(event);
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN -> {
@@ -212,7 +238,7 @@ final class RemoteView extends View {
                 multiTouch = false;
                 downX = event.getX();
                 downY = event.getY();
-                down = point(downX, downY, false);
+                down = allowTouch ? point(downX, downY, false) : null;
                 lastMove = 0;
                 if (down != null) postDelayed(rightClick, ViewConfiguration.getLongPressTimeout());
             }

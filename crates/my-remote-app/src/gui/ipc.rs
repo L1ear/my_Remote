@@ -9,7 +9,7 @@ use super::state::ThemeMode;
 use super::theme::AccentPreset;
 use crate::config::{local_hostname, AppConfig, ScaleMode};
 use crate::engine::{
-    EngineUiSnapshot, HostServiceStatus, MeshStatus, PeerCardModel, SessionStatus,
+    EngineUiSnapshot, HostServiceStatus, MeshStatus, PeerCardModel, PendingConnectStatus,
 };
 use crate::updater::{self, UpdateStatus};
 use crate::service::{self, WindowsServiceState};
@@ -47,9 +47,15 @@ pub enum WebIpcCommand {
     },
     /// 复制文本到系统剪贴板
     CopyText { text: String },
-    /// 唤起并聚焦当前独立远控窗口
-    FocusSessionWindow,
-    OpenFileTransfer,
+    /// 唤起并聚焦指定远控会话窗口（未指定时聚焦首个已连会话）
+    FocusSessionWindow {
+        #[serde(default)]
+        session_id: Option<u64>,
+    },
+    OpenFileTransfer {
+        #[serde(default)]
+        session_id: Option<u64>,
+    },
     FileTransfer { request: super::file_transfer::Command },
     /// 开关「允许被控」
     ToggleAllowIncoming { enabled: bool },
@@ -57,27 +63,45 @@ pub enum WebIpcCommand {
     ToggleAlwaysOnMesh { enabled: bool },
     /// 执行网络诊断
     RunQuickDoctor,
-    /// 发起远控连接（或提交固定访问密码重试）
+    /// 发起远控连接（或提交固定访问密码重试，或勾选强制接管断开原主控端）
     ConnectPeer {
         target_name: String,
         target_ip: String,
         view_only: bool,
         #[serde(default)]
         access_password: Option<String>,
+        #[serde(default)]
+        force_takeover: bool,
     },
+    /// 仅断开正在远控目标主机的其他设备（不建立自身远控连接）
+    DisconnectRemoteController {
+        target_name: String,
+        target_ip: String,
+        #[serde(default)]
+        access_password: Option<String>,
+    },
+    /// 在本机主动断开当前连入控制本机的远端设备
+    DisconnectLocalIncoming,
     StartAssistance,
     StartLanPairing,
     StartMobilePairing,
     ApproveMobile,
     CancelMobile,
     RevokeMobile { id: String },
+    StartLanExtendedDisplay,
     AllowAssistance,
     StopAssistance,
     ConnectAssistance { code: String },
-    /// 取消连接或断开当前远控会话
-    CancelOrDisconnect,
+    /// 断开指定的已连远控会话
+    DisconnectSession { session_id: u64 },
+    /// 断开所有已连远控会话
+    DisconnectAllSessions,
+    /// 取消正在拨号中的前置连接（不影响其他已连窗口）
+    CancelPendingConnect,
     /// 关闭密码验证弹窗
     DismissPasswordPrompt,
+    /// 关闭目标主机被占用（抢占/断开）确认弹窗
+    DismissHostBusy,
     /// 确认信任变更后的目标设备证书并立即重新连接
     TrustPeerAndReconnect {
         target_name: String,
@@ -111,6 +135,8 @@ pub enum WebIpcCommand {
     InstallVirtualDisplayDriver,
     /// 卸载 Windows 虚拟显示器驱动
     UninstallVirtualDisplayDriver,
+    /// 一键安装本机虚拟麦克风驱动（Windows VB-Cable）
+    InstallVirtualMicDriver,
     /// 手动检查 GitHub Releases 更新
     CheckForUpdates {
         #[serde(default)]
@@ -288,13 +314,15 @@ pub struct HubUiPayload {
     pub has_tray: bool,
     pub autostart_enabled: bool,
     pub virtual_display: VirtualDisplayInfoDto,
+    pub virtual_mic: VirtualMicInfoDto,
     pub local_node: LocalNodeDto,
     pub summary: NetworkSummaryDto,
     pub config: ConfigDto,
     pub service: ServiceInfoDto,
     pub update: UpdateInfoDto,
     pub peers: Vec<PeerDto>,
-    pub session: SessionDto,
+    pub sessions: Vec<ConnectedSessionDto>,
+    pub pending_connect: Option<PendingConnectDto>,
     pub share: crate::assistance::ShareStatus,
     pub mobile: crate::mobile_remote::MobileSnapshot,
     pub doctor_summary: Option<String>,
@@ -390,6 +418,15 @@ pub struct VirtualDisplayInfoDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct VirtualMicInfoDto {
+    pub ready: bool,
+    pub busy: bool,
+    pub device_name: Option<String>,
+    pub badge_text: String,
+    pub badge_tone: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UpdateInfoDto {
     pub state: &'static str,
     pub badge_text: String,
@@ -417,12 +454,29 @@ pub struct PeerDto {
     pub signal_bars: u8,
     pub nat_label: String,
     pub proto_meta: String,
+    /// 若本机当前已连接到该设备，返回对应 `session_id`
+    pub connected_session_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectedSessionDto {
+    pub session_id: u64,
+    pub host_name: String,
+    pub host_ip: String,
+    pub width: u32,
+    pub height: u32,
+    pub rtt_ms: f64,
+    pub fps: f64,
+    pub view_only: bool,
+    pub assisted: bool,
+    pub file_transfer_available: bool,
+    pub audio_active: bool,
+    pub mic_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SessionDto {
-    Idle,
+pub enum PendingConnectDto {
     Connecting {
         target_name: String,
         target_ip: String,
@@ -434,6 +488,7 @@ pub enum SessionDto {
         target_name: String,
         target_ip: String,
         view_only: bool,
+        force_takeover: bool,
         error: Option<String>,
     },
     CertChanged {
@@ -441,15 +496,12 @@ pub enum SessionDto {
         target_ip: String,
         view_only: bool,
     },
-    Connected {
-        host_name: String,
-        host_ip: String,
-        width: u32,
-        height: u32,
-        rtt_ms: f64,
-        fps: f64,
+    HostBusy {
+        target_name: String,
+        target_ip: String,
         view_only: bool,
-        file_transfer_available: bool,
+        occupied_by: String,
+        has_password: bool,
     },
 }
 
@@ -856,44 +908,46 @@ pub fn build_hub_payload(
         },
     };
 
-    let peers = snap.peers.iter().map(peer_to_dto).collect();
+    let virtual_mic = if snap.virtual_mic_busy {
+        VirtualMicInfoDto {
+            ready: snap.virtual_mic_ready,
+            busy: true,
+            device_name: snap.virtual_mic_device_name.clone(),
+            badge_text: "安装中...".to_string(),
+            badge_tone: "accent",
+        }
+    } else if snap.virtual_mic_ready {
+        VirtualMicInfoDto {
+            ready: true,
+            busy: false,
+            device_name: snap.virtual_mic_device_name.clone(),
+            badge_text: "已就绪".to_string(),
+            badge_tone: "green",
+        }
+    } else {
+        VirtualMicInfoDto {
+            ready: false,
+            busy: false,
+            device_name: None,
+            badge_text: "未安装".to_string(),
+            badge_tone: "amber",
+        }
+    };
 
-    let session = match &snap.session_status {
-        SessionStatus::Idle => SessionDto::Idle,
-        SessionStatus::Connecting {
-            target_name,
-            target_ip,
-            stage,
-            stage_kind,
-            assisted,
-        } => SessionDto::Connecting {
-            target_name: target_name.clone(),
-            target_ip: target_ip.clone(),
-            stage: stage.clone(),
-            active_step: stage_kind.pipeline_step(),
-            assisted: *assisted,
-        },
-        SessionStatus::NeedPassword {
-            target_name,
-            target_ip,
-            view_only,
-            error,
-        } => SessionDto::NeedPassword {
-            target_name: target_name.clone(),
-            target_ip: target_ip.clone(),
-            view_only: *view_only,
-            error: error.clone(),
-        },
-        SessionStatus::CertChanged {
-            target_name,
-            target_ip,
-            view_only,
-        } => SessionDto::CertChanged {
-            target_name: target_name.clone(),
-            target_ip: target_ip.clone(),
-            view_only: *view_only,
-        },
-        SessionStatus::Connected(info) => SessionDto::Connected {
+    let peers = snap
+        .peers
+        .iter()
+        .map(|p| {
+            let connected_session_id = snap.session_by_ip(&p.virtual_ipv4).map(|s| s.session_id);
+            peer_to_dto(p, connected_session_id)
+        })
+        .collect();
+
+    let sessions: Vec<ConnectedSessionDto> = snap
+        .sessions
+        .iter()
+        .map(|info| ConnectedSessionDto {
+            session_id: info.session_id,
             host_name: info.host_name.clone(),
             host_ip: info.host_ip.clone(),
             width: info.desktop_size.0,
@@ -901,9 +955,66 @@ pub fn build_hub_payload(
             rtt_ms: info.rtt_ms,
             fps: info.fps,
             view_only: info.view_only,
+            assisted: info.assisted,
             file_transfer_available: !info.view_only && info.file_transfer.is_some(),
+            audio_active: info.supports_audio
+                && !info.local_audio.local_speaker_muted
+                && info.audio_state.as_ref().is_none_or(|a| a.speaker_streaming),
+            mic_active: info.local_audio.mic_enabled && !info.local_audio.mic_muted,
+        })
+        .collect();
+
+    let pending_connect = snap.pending_connect.as_ref().map(|p| match p {
+        PendingConnectStatus::Connecting {
+            target_name,
+            target_ip,
+            stage,
+            stage_kind,
+            assisted,
+            ..
+        } => PendingConnectDto::Connecting {
+            target_name: target_name.clone(),
+            target_ip: target_ip.clone(),
+            stage: stage.clone(),
+            active_step: stage_kind.pipeline_step(),
+            assisted: *assisted,
         },
-    };
+        PendingConnectStatus::NeedPassword {
+            target_name,
+            target_ip,
+            view_only,
+            force_takeover,
+            error,
+        } => PendingConnectDto::NeedPassword {
+            target_name: target_name.clone(),
+            target_ip: target_ip.clone(),
+            view_only: *view_only,
+            force_takeover: *force_takeover,
+            error: error.clone(),
+        },
+        PendingConnectStatus::CertChanged {
+            target_name,
+            target_ip,
+            view_only,
+        } => PendingConnectDto::CertChanged {
+            target_name: target_name.clone(),
+            target_ip: target_ip.clone(),
+            view_only: *view_only,
+        },
+        PendingConnectStatus::HostBusy {
+            target_name,
+            target_ip,
+            view_only,
+            occupied_by,
+            access_password,
+        } => PendingConnectDto::HostBusy {
+            target_name: target_name.clone(),
+            target_ip: target_ip.clone(),
+            view_only: *view_only,
+            occupied_by: occupied_by.clone(),
+            has_password: access_password.is_some(),
+        },
+    });
 
     let default_repo_hint = updater::BUILD_GITHUB_REPO
         .filter(|s| !s.trim().is_empty())
@@ -924,6 +1035,7 @@ pub fn build_hub_payload(
         has_tray,
         autostart_enabled: snap.autostart_enabled,
         virtual_display,
+        virtual_mic,
         share: snap.share_status.clone(),
         mobile: snap.mobile.clone(),
         local_node: LocalNodeDto {
@@ -990,7 +1102,8 @@ pub fn build_hub_payload(
         },
         update,
         peers,
-        session,
+        sessions,
+        pending_connect,
         doctor_summary: snap.last_doctor_summary.clone(),
         toast: snap.toast.as_ref().map(|(m, e)| ToastDto {
             message: m.clone(),
@@ -1014,7 +1127,7 @@ fn query_macos_permissions() -> Option<MacOsPermissionsDto> {
     }
 }
 
-fn peer_to_dto(peer: &PeerCardModel) -> PeerDto {
+fn peer_to_dto(peer: &PeerCardModel, connected_session_id: Option<u64>) -> PeerDto {
     let (os_kind, os_label) = os_kind_and_label(&peer.os_hint);
     let rtt = peer
         .rtt_ms
@@ -1062,6 +1175,7 @@ fn peer_to_dto(peer: &PeerCardModel) -> PeerDto {
         signal_bars,
         nat_label: compact_nat_label(&peer.nat_type),
         proto_meta,
+        connected_session_id,
     }
 }
 

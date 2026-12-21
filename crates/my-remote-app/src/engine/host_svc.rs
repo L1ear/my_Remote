@@ -7,7 +7,10 @@ use super::{
 use crate::config::{
     derive_mesh_auth_token, local_hostname, AppConfig, ServiceLiveStatus, WorkerLiveStatus,
 };
-use crate::host_session::{run_host_server, HostAuthPolicy, HostStatusEvent};
+use crate::host_session::{
+    create_host_control, run_host_server_with_slot, HostAuthPolicy, HostServerControl,
+    HostStatusEvent,
+};
 use crate::service::{self, WindowsServiceState};
 use my_remote_proto::LinkMode;
 use std::collections::HashMap;
@@ -22,7 +25,41 @@ pub(super) struct RunningHost {
     pub bound_addr: SocketAddr,
     pub auth_fingerprint: String,
     pub shutdown_tx: watch::Sender<bool>,
+    pub control: HostServerControl,
     pub task: JoinHandle<()>,
+}
+
+/// 在本机（被控端）主动断开当前正在控制本机的远端主控会话（兼容进程内监听与系统服务态）
+pub(super) async fn disconnect_local_incoming(
+    running_host: &Option<RunningHost>,
+    config: &AppConfig,
+    local_mesh_ip: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(rh) = running_host {
+        let kicked = rh
+            .control
+            .disconnect_active(local_hostname(), "本机用户已主动断开远控连接".to_string())
+            .await;
+        return Ok(kicked);
+    }
+    // Windows / macOS / Linux 系统服务态：通过已鉴权的 HostControl 通道通知本机守护进程断开
+    let ip_str = local_mesh_ip
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("未检测到本机虚拟网络地址，无法通知系统服务"))?;
+    let ip: IpAddr = ip_str.parse()?;
+    let addr = SocketAddr::new(ip, config.desktop_port);
+    let network_token = derive_mesh_auth_token(&config.network_name, &config.network_secret, "");
+    let auth_token = if config.require_access_password && !config.access_password.trim().is_empty() {
+        derive_mesh_auth_token(
+            &config.network_name,
+            &config.network_secret,
+            &config.access_password,
+        )
+    } else {
+        network_token.clone()
+    };
+    let resp = super::preview::send_host_disconnect(addr, &network_token, auth_token, None).await?;
+    Ok(resp.disconnected_client)
 }
 
 pub(super) struct ServiceProbeSnapshot {
@@ -303,8 +340,11 @@ pub(super) async fn reconcile_host_service(
 
     let st_err = state.clone();
     let wake_err = wake.clone();
+    let (slot, control) = create_host_control();
     let task = tokio::spawn(async move {
-        if let Err(e) = run_host_server(want_addr, policy, shutdown_rx, Some(on_event)).await {
+        if let Err(e) =
+            run_host_server_with_slot(want_addr, policy, shutdown_rx, Some(on_event), slot).await
+        {
             let msg = format!("{e:#}");
             tracing::warn!("集成桌面被控端监听失败 ({want_addr}): {msg}");
             lock_unpoisoned(&st_err).host_status = HostServiceStatus::Error(msg);
@@ -316,6 +356,7 @@ pub(super) async fn reconcile_host_service(
         bound_addr: want_addr,
         auth_fingerprint: want_fp,
         shutdown_tx,
+        control,
         task,
     });
 }

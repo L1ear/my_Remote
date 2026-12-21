@@ -43,8 +43,9 @@ final class NativeSession {
         this.listener = listener;
     }
 
-    void start(int mode, String address, String code) {
-        nativeStart(id, mode, address, code);
+    void start(int mode, String address, String code,
+               boolean extendedDisplay, int displayWidth, int displayHeight, int dpiScale) {
+        nativeStart(id, mode, address, code, extendedDisplay, displayWidth, displayHeight, dpiScale);
     }
 
     void close() {
@@ -78,7 +79,8 @@ final class NativeSession {
         return listener.onBound(fingerprint, savedDesktop);
     }
 
-    private native void nativeStart(long sessionId, int mode, String address, String code);
+    private native void nativeStart(long sessionId, int mode, String address, String code,
+                                    boolean extendedDisplay, int displayWidth, int displayHeight, int dpiScale);
     private static native void nativeStop(long sessionId);
     private static native void nativePointer(long sessionId, int x, int y, int action, int wheel);
     private static native void nativeKey(long sessionId, String key, int modifiers);

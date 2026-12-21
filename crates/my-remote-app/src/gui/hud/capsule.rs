@@ -367,7 +367,10 @@ fn render_expanded_toolbar(
         };
         let r_qual = hud_chip_btn(ui, Icon::Bolt, Some(q_lbl), q_bg, Some(q_col));
         if r_qual.clicked() {
-            engine.send(EngineCommand::SetColorMode(next_mode));
+            engine.send(EngineCommand::SetColorMode {
+                session_id: info.session_id,
+                mode: next_mode,
+            });
         }
         widgets::tip(r_qual, q_tip, None);
 
@@ -410,7 +413,7 @@ fn render_expanded_toolbar(
             );
             if r_pan.clicked() {
                 ui_state.pan_mode = !ui_state.pan_mode;
-                engine.send_input(InputEvent::ReleaseAll);
+                engine.send_input(info.session_id, InputEvent::ReleaseAll);
             }
             widgets::tip(
                 r_pan,
@@ -423,7 +426,10 @@ fn render_expanded_toolbar(
         if info.view_only {
             let r_vo = hud_chip_btn(ui, Icon::Eye, Some("只读"), true, Some(AMBER()));
             if r_vo.clicked() {
-                engine.send(EngineCommand::SetViewOnly(false));
+                engine.send(EngineCommand::SetViewOnly {
+                    session_id: info.session_id,
+                    view_only: false,
+                });
             }
             widgets::tip(r_vo, "当前为只读观看模式，点击立即恢复键鼠控制", None);
         }
@@ -442,7 +448,7 @@ fn render_expanded_toolbar(
             let r_hk = hud_chip_btn(ui, Icon::Keyboard, Some(hk_lbl), hk_bg, hk_col);
             if r_hk.clicked() {
                 ui_state.capture_hotkeys = !ui_state.capture_hotkeys;
-                engine.send_input(InputEvent::ReleaseAll);
+                engine.send_input(info.session_id, InputEvent::ReleaseAll);
             }
             let hk_tip = if !ui_state.capture_hotkeys {
                 "全局热键透传已暂停：系统热键留给本机（点击开启透传）".to_string()
@@ -468,6 +474,40 @@ fn render_expanded_toolbar(
                 "全局热键透传已开启：F1~F12 / Win / Alt+Tab 直达远端（点击暂停）".to_string()
             };
             widgets::tip(r_hk, &hk_tip, Some("Ctrl+Alt+Pause"));
+        }
+
+        // 5.5 远程音频（扬声器 / 被控端静音 / 麦克风透传）
+        if info.supports_audio && !info.assisted {
+            let audio_open = ui_state.hud.is_popover_open(HudPopover::Audio);
+            let spk_on = info
+                .audio_state
+                .as_ref()
+                .map_or(true, |a| a.speaker_streaming)
+                && !info.local_audio.local_speaker_muted;
+            let mic_on = info.local_audio.mic_enabled && !info.local_audio.mic_muted;
+            let (aud_ic, aud_lbl, aud_bg, aud_col) = if mic_on {
+                (Icon::MicOn, "通话", true, Some(GREEN()))
+            } else if audio_open {
+                (
+                    if spk_on { Icon::VolumeOn } else { Icon::VolumeOff },
+                    "音频",
+                    true,
+                    Some(ACCENT_TEXT()),
+                )
+            } else if spk_on {
+                (Icon::VolumeOn, "音频", false, Some(CYAN()))
+            } else {
+                (Icon::VolumeOff, "静音", false, Some(TEXT_3()))
+            };
+            let r_aud = hud_chip_btn(ui, aud_ic, Some(aud_lbl), aud_bg, aud_col);
+            if r_aud.clicked() {
+                ui_state.hud.toggle_popover(HudPopover::Audio);
+            }
+            widgets::tip(
+                r_aud,
+                "远程音频控制：扬声器音量、被控端本机静音与本地麦克风透传",
+                None,
+            );
         }
 
         // 6. 文件传输直达

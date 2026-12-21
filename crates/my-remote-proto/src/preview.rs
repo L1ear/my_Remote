@@ -13,6 +13,8 @@ use crate::PlatformOs;
 
 /// 桌面预览请求/响应的首字段魔数（ASCII "PV"）
 pub const DESKTOP_PREVIEW_PROTOCOL: u16 = 0x5650;
+/// 主控端远程管理请求/响应的首字段魔数（ASCII "HC"，用于如「仅断开对方远控」等无会话管理指令）
+pub const HOST_CONTROL_PROTOCOL: u16 = 0x4348;
 /// 预览请求帧大小上限
 pub const MAX_PREVIEW_REQUEST_BYTES: usize = 4096;
 /// 预览响应帧大小上限（含 JPEG 载荷）
@@ -78,11 +80,22 @@ pub struct DesktopPreviewResponse {
     pub image_height: u32,
     /// 被控端完成采集时的 Unix 毫秒时间戳
     pub captured_unix_ms: u64,
+    /// 当 `status == InSession` 时，返回当前正在控制本机的主控端设备名称（供「断开并接管 / 仅断开对方」展示）
+    pub active_controller: Option<String>,
     pub jpeg: Vec<u8>,
 }
 
 impl DesktopPreviewResponse {
     pub fn status_only(status: DesktopPreviewStatus, message: Option<String>, host_name: String) -> Self {
+        Self::status_with_controller(status, message, host_name, None)
+    }
+
+    pub fn status_with_controller(
+        status: DesktopPreviewStatus,
+        message: Option<String>,
+        host_name: String,
+        active_controller: Option<String>,
+    ) -> Self {
         Self {
             preview_protocol: DESKTOP_PREVIEW_PROTOCOL,
             status,
@@ -94,6 +107,7 @@ impl DesktopPreviewResponse {
             image_width: 0,
             image_height: 0,
             captured_unix_ms: 0,
+            active_controller,
             jpeg: Vec::new(),
         }
     }
@@ -102,6 +116,70 @@ impl DesktopPreviewResponse {
 /// 判定一帧（已剥离 4 字节长度头的 bincode 载荷）是否为桌面预览请求
 pub fn is_preview_request_frame(payload: &[u8]) -> bool {
     payload.len() >= 2 && u16::from_le_bytes([payload[0], payload[1]]) == DESKTOP_PREVIEW_PROTOCOL
+}
+
+/// 判定一帧（已剥离 4 字节长度头的 bincode 载荷）是否为无会话主机管理请求
+pub fn is_host_control_request_frame(payload: &[u8]) -> bool {
+    payload.len() >= 2 && u16::from_le_bytes([payload[0], payload[1]]) == HOST_CONTROL_PROTOCOL
+}
+
+/// 主控端 → 被控端：独立管理操作（无需建立完整桌面会话）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostControlAction {
+    /// 断开目标主机上当前正在远控的其他设备
+    DisconnectActiveController,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostControlRequest {
+    pub control_protocol: u16,
+    pub client_name: String,
+    pub auth_token: String,
+    pub action: HostControlAction,
+}
+
+impl HostControlRequest {
+    pub fn disconnect_active(client_name: String, auth_token: String) -> Self {
+        Self {
+            control_protocol: HOST_CONTROL_PROTOCOL,
+            client_name,
+            auth_token,
+            action: HostControlAction::DisconnectActiveController,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostControlStatus {
+    Ok,
+    NoActiveSession,
+    NeedPassword,
+    WrongPassword,
+    Unauthorized,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostControlResponse {
+    pub control_protocol: u16,
+    pub status: HostControlStatus,
+    pub disconnected_client: Option<String>,
+    pub message: Option<String>,
+}
+
+impl HostControlResponse {
+    pub fn new(
+        status: HostControlStatus,
+        disconnected_client: Option<String>,
+        message: Option<String>,
+    ) -> Self {
+        Self {
+            control_protocol: HOST_CONTROL_PROTOCOL,
+            status,
+            disconnected_client,
+            message,
+        }
+    }
 }
 
 /// 在保持宽高比的前提下计算缩略图尺寸（不放大；结果宽高至少为 1，且为偶数以利于编码器）
@@ -131,15 +209,26 @@ mod tests {
             auth_token: "t".into(),
             preferred_color_mode: ColorMode::Yuv444,
             preferred_keymap: KeymapProfile::Native,
+            force_takeover: false,
+            session_mode: crate::SessionMode::Desktop,
         };
         let hello_bytes = bincode::serialize(&hello).unwrap();
         assert!(!is_preview_request_frame(&hello_bytes));
+        assert!(!is_host_control_request_frame(&hello_bytes));
 
         let req = DesktopPreviewRequest::new("viewer".into(), "tok".into(), 960, 540);
         let req_bytes = bincode::serialize(&req).unwrap();
         assert!(is_preview_request_frame(&req_bytes));
+        assert!(!is_host_control_request_frame(&req_bytes));
         let back: DesktopPreviewRequest = decode_frame_payload(&req_bytes).unwrap();
         assert_eq!(back, req);
+
+        let hc = HostControlRequest::disconnect_active("viewer".into(), "tok".into());
+        let hc_bytes = bincode::serialize(&hc).unwrap();
+        assert!(is_host_control_request_frame(&hc_bytes));
+        assert!(!is_preview_request_frame(&hc_bytes));
+        let hc_back: HostControlRequest = decode_frame_payload(&hc_bytes).unwrap();
+        assert_eq!(hc_back, hc);
     }
 
     #[test]
@@ -154,6 +243,7 @@ mod tests {
             display_height: 0,
             active_color_mode: ColorMode::Yuv444,
             capabilities: Default::default(),
+            busy_by: None,
         };
         let bytes = bincode::serialize(&welcome).unwrap();
         let parsed = decode_frame_payload::<DesktopPreviewResponse>(&bytes);

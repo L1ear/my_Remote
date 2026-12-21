@@ -75,6 +75,7 @@ pub(super) fn render_privacy_popover(
                 .changed()
                 {
                     engine.send(EngineCommand::SetRemotePrivacyConfig {
+                        session_id: info.session_id,
                         privacy_curtain: Some(curtain_flag),
                         auto_lock_on_disconnect: None,
                     });
@@ -96,6 +97,7 @@ pub(super) fn render_privacy_popover(
                 .changed()
                 {
                     engine.send(EngineCommand::SetRemotePrivacyConfig {
+                        session_id: info.session_id,
                         privacy_curtain: None,
                         auto_lock_on_disconnect: Some(lock_flag),
                     });

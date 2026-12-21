@@ -5,13 +5,15 @@
 //!   2. 由 `HostDisplayCoordinator` 独占卸载会话虚拟屏并按面板类型条件恢复物理屏；
 //!   3. 并行在 `spawn_blocking` 中完成隐私锁屏撤罩与剪贴板线程退出（绝不在 Tokio 异步线程上同步 `join()`）。
 
+use super::audio_pipeline::HostAudioController;
 use super::control_router::{enrich_vdd_snapshot, run_control_reader, ControlContext};
 use super::handshake::{
-    create_platform_capturer, read_host_request, resolve_keymap, verify_auth, ClientHandshake,
+    create_capturer_for_mode, read_host_request, resolve_keymap, verify_auth, ClientHandshake,
     HostRequest,
 };
 use super::input_pipeline::{run_input_pipeline, InputPipelineContext};
 use super::monitors;
+use super::slot::{HostSessionSlot, SlotBusyError};
 use super::video_pipeline::{
     color_mode_to_u8, is_current_cursor_baked, u8_to_color_mode, video, BakedCursorMap,
     VideoOutput, VideoSettings,
@@ -19,7 +21,7 @@ use super::video_pipeline::{
 use super::{lock_unpoisoned, read_unpoisoned, HostAuthPolicy, HostStatusEvent};
 use crate::config::local_hostname;
 use crate::privacy::SessionPrivacyController;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Result};
 use my_remote_media::cursor_capture::CursorMonitor;
 #[cfg(windows)]
 use my_remote_media::display_orchestrator::EnableExclusiveOutcome;
@@ -27,14 +29,14 @@ use my_remote_media::display_orchestrator::HostDisplayCoordinator;
 use my_remote_net::quic_transport::QuicConnection;
 use my_remote_proto::{
     write_framed_msg, ControlMsg, HostCapabilities, HostWelcome, LinkMode, NatType, PlatformOs,
-    RemoteMonitor, SessionHudSnapshot, StreamQuality, DESKTOP_PROTOCOL_VERSION,
+    RemoteMonitor, SessionHudSnapshot, SessionMode, StreamQuality, DESKTOP_PROTOCOL_VERSION,
     MAX_ADDITIONAL_DISPLAYS,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -45,7 +47,7 @@ use my_remote_input::linux::LinuxX11Injector;
 pub(super) async fn run_session(
     conn: &QuicConnection,
     auth: &HostAuthPolicy,
-    slot: Arc<Semaphore>,
+    slot: Arc<HostSessionSlot>,
     session_shutdown: watch::Receiver<bool>,
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
     announced_connected: &AtomicBool,
@@ -54,6 +56,9 @@ pub(super) async fn run_session(
         HostRequest::Desktop(hello) => hello,
         HostRequest::Preview { tx, request } => {
             return super::preview::serve_preview(conn, tx, request, auth, &slot).await;
+        }
+        HostRequest::Control { tx, request } => {
+            return super::preview::serve_host_control(conn, tx, request, auth, &slot).await;
         }
     };
     session_with_hello(
@@ -72,31 +77,48 @@ pub(super) async fn session_with_hello(
     conn: &QuicConnection,
     (mut ctrl_tx, ctrl_rx, hello): ClientHandshake,
     auth: &HostAuthPolicy,
-    slot: Arc<Semaphore>,
+    slot: Arc<HostSessionSlot>,
     mut session_shutdown: watch::Receiver<bool>,
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
     announced_connected: &AtomicBool,
 ) -> Result<()> {
     let keymap = resolve_keymap(&hello);
+    let session_mode = hello.session_mode;
+    let is_extended_display = matches!(session_mode, SessionMode::ExtendedDisplay { .. });
+    let mut busy_by: Option<String> = None;
 
     let setup = async {
         verify_auth(auth, &hello)?;
-        let permit = slot.try_acquire_owned().context("已有主控端连接")?;
+        let (slot_guard, kick_rx) = match slot
+            .acquire(
+                hello.client_name.clone(),
+                conn.remote_address(),
+                hello.force_takeover,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(SlotBusyError { occupied_by }) => {
+                busy_by = Some(occupied_by.clone());
+                return Err(anyhow!("已有主控端「{occupied_by}」正在控制本机"));
+            }
+        };
+
         #[cfg(target_os = "linux")]
-        let (capture, display_coord, linux_injector) = tokio::task::spawn_blocking(move || {
-            let auto_vdd =
-                crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
-            let display_coord = Arc::new(HostDisplayCoordinator::new(auto_vdd));
-            display_coord.prepare_initial_display((1920, 1080));
-            let cap = create_platform_capturer(&display_coord)?;
-            let inj = LinuxX11Injector::new(keymap, cap.display_size()).context(
-                "Linux X11 远程键鼠输入不可用（请确认 X11 已启用 XTest 扩展并安装 libxtst6）",
-            )?;
-            Ok::<_, anyhow::Error>((cap, display_coord, inj))
-        })
-        .await??;
+        let (capture, initial_area, display_coord, linux_injector) =
+            tokio::task::spawn_blocking(move || {
+                let auto_vdd =
+                    crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
+                let display_coord = Arc::new(HostDisplayCoordinator::new(auto_vdd));
+                let (cap, area) = create_capturer_for_mode(&display_coord, session_mode)?;
+                let inj = LinuxX11Injector::new(keymap, cap.display_size()).context(
+                    "Linux X11 远程键鼠输入不可用（请确认 X11 已启用 XTest 扩展并安装 libxtst6）",
+                )?;
+                Ok::<_, anyhow::Error>((cap, area, display_coord, inj))
+            })
+            .await??;
         #[cfg(not(target_os = "linux"))]
-        let (capture, display_coord) = tokio::task::spawn_blocking(|| {
+        let (capture, initial_area, display_coord) = tokio::task::spawn_blocking(move || {
             let auto_vdd =
                 crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
             let display_coord = Arc::new(HostDisplayCoordinator::new(auto_vdd));
@@ -107,22 +129,28 @@ pub(super) async fn session_with_hello(
                 my_remote_input::macos::wake_display();
                 my_remote_media::macos_capture::has_screen_capture_access()
             };
-            display_coord.prepare_initial_display((1920, 1080));
-            let cap = create_platform_capturer(&display_coord)?;
+            let (cap, area) = create_capturer_for_mode(&display_coord, session_mode)?;
             #[cfg(target_os = "macos")]
             {
                 let _ = my_remote_input::macos::ensure_accessibility_or_open_settings(screen_ok);
             }
-            Ok::<_, anyhow::Error>((cap, display_coord))
+            Ok::<_, anyhow::Error>((cap, area, display_coord))
         })
         .await??;
         #[cfg(target_os = "linux")]
         {
-            Ok::<_, anyhow::Error>((permit, capture, display_coord, linux_injector))
+            Ok::<_, anyhow::Error>((
+                slot_guard,
+                kick_rx,
+                capture,
+                initial_area,
+                display_coord,
+                linux_injector,
+            ))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Ok::<_, anyhow::Error>((permit, capture, display_coord))
+            Ok::<_, anyhow::Error>((slot_guard, kick_rx, capture, initial_area, display_coord))
         }
     }
     .await;
@@ -130,18 +158,19 @@ pub(super) async fn session_with_hello(
     #[cfg(target_os = "linux")]
     let (width, height) = setup
         .as_ref()
-        .map(|(_, c, _, _)| c.display_size())
+        .map(|(_, _, c, _, _, _)| c.display_size())
         .unwrap_or_default();
     #[cfg(not(target_os = "linux"))]
     let (width, height) = setup
         .as_ref()
-        .map(|(_, c, _)| c.display_size())
+        .map(|(_, _, c, _, _)| c.display_size())
         .unwrap_or_default();
 
-    let trusted_session = !matches!(auth, HostAuthPolicy::Assistance(_));
+    let trusted_session = !matches!(auth, HostAuthPolicy::Assistance(_)) && !is_extended_display;
     let host_cfg = crate::config::AppConfig::load_effective_for_host();
-    let allow_file_transfer =
-        matches!(auth, HostAuthPolicy::MeshTrusted { .. }) && host_cfg.allow_file_transfer;
+    let allow_file_transfer = trusted_session
+        && matches!(auth, HostAuthPolicy::MeshTrusted { .. })
+        && host_cfg.allow_file_transfer;
     let capabilities = HostCapabilities {
         multi_monitor: trusted_session,
         stream_quality: true,
@@ -149,6 +178,10 @@ pub(super) async fn session_with_hello(
         virtual_display: trusted_session,
         secondary_resolution: trusted_session,
         clipboard_bulk: trusted_session,
+        remote_audio: trusted_session,
+        remote_mic: trusted_session,
+        session_takeover: true,
+        extended_display_session: true,
     };
 
     let active_mode = hello.preferred_color_mode;
@@ -162,6 +195,7 @@ pub(super) async fn session_with_hello(
         display_height: height,
         active_color_mode: active_mode,
         capabilities,
+        busy_by,
     };
     write_framed_msg(&mut ctrl_tx, &welcome).await?;
     if !welcome.accepted {
@@ -169,9 +203,9 @@ pub(super) async fn session_with_hello(
         let _ = timeout(Duration::from_secs(2), ctrl_tx.stopped()).await;
     }
     #[cfg(target_os = "linux")]
-    let (_permit, capture, display_coord, linux_injector) = setup?;
+    let (slot_guard, mut kick_rx, capture, initial_area, display_coord, linux_injector) = setup?;
     #[cfg(not(target_os = "linux"))]
-    let (_permit, capture, display_coord) = setup?;
+    let (slot_guard, mut kick_rx, capture, initial_area, display_coord) = setup?;
     #[cfg(windows)]
     let _awake_guard = my_remote_input::win32::DisplayAwakeGuard::acquire();
     #[cfg(target_os = "macos")]
@@ -226,6 +260,15 @@ pub(super) async fn session_with_hello(
     ));
 
     let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::channel::<ControlMsg>(64);
+    let primary_input_area: Option<monitors::InputArea> =
+        is_extended_display.then(|| Arc::new(Mutex::new(initial_area)));
+
+    let audio_ctrl = HostAudioController::new(
+        trusted_session,
+        is_extended_display,
+        ctrl_out_tx.clone(),
+        cancel.clone(),
+    );
 
     let clipboard_sync = trusted_session.then(|| {
         Arc::new(crate::clipboard::ClipboardSyncHandle::start(
@@ -282,6 +325,7 @@ pub(super) async fn session_with_hello(
         let cat_serve = display_catalog.clone();
         let inputs_serve = inputs.clone();
         let clip_serve = clipboard_sync.clone();
+        let audio_serve = trusted_session.then(|| audio_ctrl.clone());
         Some(tokio::spawn(async move {
             let _ = monitors::serve_substreams(
                 &sub_conn,
@@ -291,6 +335,7 @@ pub(super) async fn session_with_hello(
                 secondary_video,
                 clip_serve,
                 file_server,
+                audio_serve,
             )
             .await;
         }))
@@ -309,14 +354,19 @@ pub(super) async fn session_with_hello(
             initial_warn,
         );
         let _ = ctrl_out_tx.try_send(ControlMsg::VirtualDisplayState(initial_vdd));
+        let audio_init = audio_ctrl.clone();
+        tokio::spawn(async move {
+            audio_init.push_state().await;
+        });
     }
 
-    let ctrl_writer = async move {
+    let ctrl_writer_task = tokio::spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
             write_framed_msg(&mut ctrl_tx, &msg).await?;
         }
+        let _ = ctrl_tx.finish();
         Ok::<(), anyhow::Error>(())
-    };
+    });
 
     let host_telemetry = run_host_telemetry(
         conn.clone(),
@@ -344,6 +394,7 @@ pub(super) async fn session_with_hello(
             primary_is_hdr: primary_is_hdr.clone(),
             capture_warning: capture_warning.clone(),
             clipboard_sync: clipboard_sync.clone(),
+            audio_ctrl: audio_ctrl.clone(),
         },
     );
 
@@ -381,15 +432,20 @@ pub(super) async fn session_with_hello(
             left_button_down: left_button_down.clone(),
             active_desktop_size: active_desktop_size.clone(),
             inputs: inputs.clone(),
+            primary_input_area: primary_input_area.clone(),
             cancel: cancel.clone(),
             #[cfg(target_os = "linux")]
             linux_injector,
         },
     );
 
+    let mut ctrl_writer_join = ctrl_writer_task;
     let res = tokio::select! {
         result = control_reader => result,
-        result = ctrl_writer => result,
+        result = &mut ctrl_writer_join => match result {
+            Ok(inner) => inner,
+            Err(e) => Err(e.into()),
+        },
         _ = host_telemetry => Ok(()),
         result = cursor_watcher => match result {
             Ok(inner) => inner,
@@ -406,18 +462,40 @@ pub(super) async fn session_with_hello(
                 auto_vdd_active,
                 capture_warning,
                 default_desktop_frame_ready,
+                primary_input_area,
             }).await
         } => result,
+        kick = &mut kick_rx => {
+            if let Ok(notice) = kick {
+                tracing::info!(
+                    "当前会话收到踢出指令: by={}, reason={}",
+                    notice.by_client,
+                    notice.reason
+                );
+                let _ = ctrl_out_tx
+                    .send(ControlMsg::SessionKicked {
+                        by_client: notice.by_client,
+                        reason: notice.reason.clone(),
+                    })
+                    .await;
+                drop(ctrl_out_tx);
+                let _ = timeout(Duration::from_millis(200), &mut ctrl_writer_join).await;
+                Err(anyhow!("{}", notice.reason))
+            } else {
+                Ok(())
+            }
+        }
         _ = conn.closed() => Ok(()),
         _ = session_shutdown.changed() => Ok(()),
     };
 
     // === 确定性顺序关闭栅栏（并行回收无依赖子阶段，单会话清理控制在 <= 1,800ms） ===
-    // 1. 广播统一取消令牌，同时唤醒视频采集、控制阻塞任务、光标线程、输入线程、剪贴板流与文件服务
+    // 1. 广播统一取消令牌，同时唤醒视频采集、音频管线、控制阻塞任务、光标线程、输入线程、剪贴板流与文件服务
     cancel.cancel();
     video_workers.close();
+    ctrl_writer_join.abort();
 
-    // 2. 并行等待采集/显示工作线程、光标线程与剪贴板流任务退出，确保全部 DXGI/GDI 句柄彻底释放
+    // 2. 并行等待采集/显示工作线程、光标线程、音频/子流任务退出，确保全部 DXGI/GDI/WASAPI 句柄彻底释放
     let wait_workers = async {
         if timeout(Duration::from_millis(1200), video_workers.wait())
             .await
@@ -442,9 +520,13 @@ pub(super) async fn session_with_hello(
             let _ = timeout(Duration::from_millis(350), task).await;
         }
     };
-    tokio::join!(wait_workers, wait_cursor, wait_substreams);
+    let audio_cleanup = {
+        let a = audio_ctrl.clone();
+        tokio::task::spawn_blocking(move || a.teardown_sync())
+    };
+    let (_, _, _, _) = tokio::join!(wait_workers, wait_cursor, wait_substreams, audio_cleanup);
 
-    // 3. 在隐私遮罩仍覆盖物理屏幕期间，由 HostDisplayCoordinator 执行确定性收尾
+    // 3. 在隐私遮罩仍覆盖物理屏幕期间，由 HostDisplayCoordinator 执行确定性收尾（含卸载手机副屏虚拟显示器）
     let coord_cleanup = display_coord.clone();
     let _ = tokio::task::spawn_blocking(move || {
         coord_cleanup.teardown_for_shutdown();
@@ -464,6 +546,9 @@ pub(super) async fn session_with_hello(
     };
     let _ = tokio::join!(privacy_join, clip_join);
     drop(privacy_ctrl);
+
+    // 5. 全部硬件资源（DXGI / VDD / 音频静音守护）清理完毕后再释放槽位，通知等待接管的新主控端
+    slot_guard.release().await;
     res
 }
 

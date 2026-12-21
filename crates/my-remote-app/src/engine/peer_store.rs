@@ -251,3 +251,26 @@ pub(super) fn remove_saved_peer(
     st.config = config.clone();
     st.peers.retain(|p| p.online || p.virtual_ipv4 != ip);
 }
+
+pub(super) fn persist_audio_prefs(
+    config: &mut AppConfig,
+    state: &Arc<Mutex<EngineUiSnapshot>>,
+    ip: &str,
+    remote_speaker_enabled: Option<bool>,
+    mute_host_speaker: Option<bool>,
+    remote_speaker_volume: Option<u8>,
+) {
+    if let Some(p) = config.find_saved_peer_mut(ip) {
+        if let Some(v) = remote_speaker_enabled {
+            p.remote_speaker_enabled = Some(v);
+        }
+        if let Some(v) = mute_host_speaker {
+            p.mute_host_speaker = Some(v);
+        }
+        if let Some(v) = remote_speaker_volume {
+            p.remote_speaker_volume = Some(v);
+        }
+        let _ = config.save();
+        lock_unpoisoned(state).config = config.clone();
+    }
+}

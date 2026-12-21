@@ -4,10 +4,11 @@
 //! - 双车道高可靠输入流（键盘/点击/松键/滚轮零丢包，高频移动按 8ms/16ms 合并节流）；
 //! - 多副屏热开窗与硬件 H.264 + 4:4:4 混合解码管线。
 
+use super::audio_client::{run_viewer_audio_stream, ViewerAudioCmd};
 use super::{
     lock_unpoisoned, write_unpoisoned, ConnectStage, ConnectedSessionInfo, EngineCommand,
-    EngineUiSnapshot, FrameBufferState, GuiWake, InputGateState, InputSender, NetworkTelemetry,
-    RemoteDisplayStream, SessionStatus,
+    EngineUiSnapshot, FrameBufferState, GuiWake, InputSender, NetworkTelemetry,
+    PendingConnectStatus, RemoteDisplayStream, SessionHandles, SessionId, ViewerAudioUiState,
 };
 use crate::config::{local_hostname, SavedPeer, NEED_PASSWORD_MARKER};
 use crate::host_session::WRONG_PASSWORD_MARKER;
@@ -21,7 +22,7 @@ use my_remote_net::quic_transport::{QuicConnection, QuicViewerClient, RecvStream
 use my_remote_proto::*;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -31,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 pub(super) enum SessionEnd {
     ClosedByUser,
     NeedPassword { wrong: bool },
+    HostBusy { occupied_by: String },
+    Kicked { by_client: String, reason: String },
 }
 
 pub(crate) fn compute_packet_loss_pct(delta_lost: u64, delta_sent: u64) -> f64 {
@@ -172,23 +175,23 @@ where
 }
 
 pub(super) struct ViewerSessionParams {
+    pub session_id: SessionId,
     pub target_name: String,
     pub target_ip: String,
     pub target_addr: SocketAddr,
     pub client: Arc<QuicViewerClient>,
     pub auth_token: String,
     pub password_supplied: bool,
+    pub force_takeover: bool,
     pub view_only: bool,
     pub assisted: bool,
     pub cancel_rx: watch::Receiver<bool>,
     pub ctrl_cmd_tx: mpsc::UnboundedSender<ControlMsg>,
     pub ctrl_cmd_rx: mpsc::UnboundedReceiver<ControlMsg>,
     pub display_rx: mpsc::UnboundedReceiver<(u32, Option<u64>)>,
+    pub audio_cmd_rx: mpsc::UnboundedReceiver<ViewerAudioCmd>,
     pub state: Arc<Mutex<EngineUiSnapshot>>,
-    pub frames: Arc<Mutex<FrameBufferState>>,
-    pub input_slot: Arc<RwLock<Option<InputSender>>>,
-    pub input_gate: Arc<InputGateState>,
-    pub clipboard_slot: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
+    pub handles: Arc<SessionHandles>,
     pub wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     pub peer_modes: Arc<Mutex<HashMap<String, LinkMode>>>,
     pub engine_cmd_tx: Option<mpsc::UnboundedSender<EngineCommand>>,
@@ -196,36 +199,44 @@ pub(super) struct ViewerSessionParams {
 
 pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Result<SessionEnd> {
     let ViewerSessionParams {
+        session_id,
         target_name,
         target_ip,
         target_addr,
         client,
         auth_token,
         password_supplied,
+        force_takeover,
         view_only,
         assisted,
         mut cancel_rx,
         ctrl_cmd_tx,
         mut ctrl_cmd_rx,
         display_rx,
+        audio_cmd_rx,
         state,
-        frames,
-        input_slot,
-        input_gate,
-        clipboard_slot,
+        handles,
         wake,
         peer_modes,
         engine_cmd_tx,
     } = params;
 
+    let frames = handles.frames.clone();
+    let input_slot = handles.input_tx.clone();
+    let input_gate = handles.input_gate.clone();
+    let clipboard_slot = handles.clipboard_sync.clone();
+
     let set_stage = |stage: &str, stage_kind: ConnectStage| {
-        lock_unpoisoned(&state).session_status = SessionStatus::Connecting {
+        let mut st = lock_unpoisoned(&state);
+        st.pending_connect = Some(PendingConnectStatus::Connecting {
+            session_id,
             target_name: target_name.clone(),
             target_ip: target_ip.clone(),
             stage: stage.to_string(),
             stage_kind,
             assisted,
-        };
+        });
+        drop(st);
         (wake)(GuiWake::StateChanged);
     };
 
@@ -339,10 +350,15 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         auth_token,
         preferred_color_mode,
         preferred_keymap: KeymapProfile::Native,
+        force_takeover,
+        session_mode: SessionMode::Desktop,
     };
     let (mut ctrl_tx, mut ctrl_rx, welcome) = exchange_desktop_hello(&conn, &hello).await?;
     if !welcome.accepted {
         conn.close(0u32.into(), b"auth rejected");
+        if let Some(occupied_by) = welcome.busy_by {
+            return Ok(SessionEnd::HostBusy { occupied_by });
+        }
         let reason = welcome.reason.unwrap_or_else(|| "被控端拒绝连接".to_string());
         if reason.contains(NEED_PASSWORD_MARKER) {
             return Ok(SessionEnd::NeedPassword {
@@ -414,7 +430,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
             .is_some_and(|p| p.completed || p.error.is_some());
         {
             let mut st = lock_unpoisoned(&clip_prog_state);
-            if let SessionStatus::Connected(info) = &mut st.session_status {
+            if let Some(info) = st.session_mut(session_id) {
                 info.clipboard_transfer = prog;
             } else {
                 return;
@@ -431,7 +447,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
                     let mut changed = false;
                     {
                         let mut st = lock_unpoisoned(&st_delayed);
-                        if let SessionStatus::Connected(info) = &mut st.session_status {
+                        if let Some(info) = st.session_mut(session_id) {
                             if info.clipboard_transfer.is_some() {
                                 info.clipboard_transfer = None;
                                 changed = true;
@@ -491,9 +507,24 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         ColorMode::Yuv420 => "H.264 极速 4:2:0".to_string(),
     };
 
+    let init_speaker_volume = remembered_peer
+        .as_ref()
+        .and_then(|p| p.remote_speaker_volume)
+        .unwrap_or(100)
+        .min(150);
+    let supports_audio = !assisted && host_caps.remote_audio;
+
     {
         let mut st = lock_unpoisoned(&state);
-        st.session_status = SessionStatus::Connected(ConnectedSessionInfo {
+        if matches!(
+            st.pending_connect,
+            Some(PendingConnectStatus::Connecting { session_id: sid, .. }) if sid == session_id
+        ) {
+            st.pending_connect = None;
+        }
+        st.sessions.retain(|s| s.session_id != session_id);
+        st.sessions.push(ConnectedSessionInfo {
+            session_id,
             host_name: host_name.clone(),
             host_ip: target_ip.clone(),
             host_os: welcome.host_os,
@@ -514,6 +545,12 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
             display_state: None,
             privacy_state: None,
             virtual_display_state: None,
+            audio_state: None,
+            local_audio: ViewerAudioUiState {
+                speaker_volume: init_speaker_volume,
+                ..Default::default()
+            },
+            supports_audio,
             auto_exclusive_virtual_display: !assisted
                 && !view_only
                 && remembered_peer
@@ -531,6 +568,32 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         });
     }
     (wake)(GuiWake::StateChanged);
+
+    let audio_cancel = CancellationToken::new();
+    let audio_task = if supports_audio {
+        let a_conn = conn.clone();
+        let a_state = state.clone();
+        let a_wake = wake.clone();
+        let a_cancel = audio_cancel.clone();
+        Some(tokio::spawn(async move {
+            if let Err(e) = run_viewer_audio_stream(
+                a_conn,
+                session_id,
+                init_speaker_volume,
+                audio_cmd_rx,
+                a_state,
+                a_wake,
+                a_cancel,
+            )
+            .await
+            {
+                tracing::debug!("远程音频流结束 (session={session_id}): {e:#}");
+            }
+        }))
+    } else {
+        drop(audio_cmd_rx);
+        None
+    };
 
     // 控制流下发任务（无界可靠命令队列 + 有界剪贴板文本队列合并，绝不丢弃控制指令）
     let mut ctrl_task = tokio::spawn(async move {
@@ -557,6 +620,8 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
 
     let host_loss_slot: Arc<Mutex<Option<(f64, Instant)>>> = Arc::new(Mutex::new(None));
     let host_loss_for_recv = host_loss_slot.clone();
+    let kicked_slot: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let kicked_for_recv = kicked_slot.clone();
     let ctrl_rx_state = state.clone();
     let ctrl_rx_wake = wake.clone();
     let clip_for_recv = clipboard_sync.clone();
@@ -566,6 +631,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         let mut cursor_cache = RemoteCursorCache::new();
         let mut synced_initial_display = assisted || view_only;
         let mut synced_initial_privacy = assisted || view_only;
+        let mut synced_initial_audio = assisted;
         loop {
             let msg = read_framed_msg_limited::<_, ControlMsg>(
                 &mut ctrl_rx,
@@ -596,7 +662,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
                     }
                     {
                         let mut st = lock_unpoisoned(&ctrl_rx_state);
-                        if let SessionStatus::Connected(info) = &mut st.session_status {
+                        if let Some(info) = st.session_mut(session_id) {
                             info.display_state = Some(ds);
                         } else {
                             break;
@@ -624,13 +690,52 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
                     }
                     {
                         let mut st = lock_unpoisoned(&ctrl_rx_state);
-                        if let SessionStatus::Connected(info) = &mut st.session_status {
+                        if let Some(info) = st.session_mut(session_id) {
                             info.privacy_state = Some(ps);
                         } else {
                             break;
                         }
                     }
                     (ctrl_rx_wake)(GuiWake::StateChanged);
+                }
+                ControlMsg::AudioState(ast) if !assisted && host_caps.remote_audio => {
+                    if !synced_initial_audio {
+                        synced_initial_audio = true;
+                        if let Some(peer) = &remembered_for_recv {
+                            let want_spk = peer
+                                .remote_speaker_enabled
+                                .filter(|&w| w != ast.speaker_streaming);
+                            let want_mute = peer
+                                .mute_host_speaker
+                                .filter(|&w| {
+                                    ast.supports_mute_host_speaker && w != ast.host_speaker_muted
+                                });
+                            if want_spk.is_some() || want_mute.is_some() {
+                                let _ = ctrl_tx_for_recv.send(ControlMsg::SetAudioConfig(
+                                    RemoteAudioConfig {
+                                        speaker_enabled: want_spk,
+                                        mute_host_speaker: want_mute,
+                                        mic_enabled: None,
+                                        host_mic_target_id: None,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    {
+                        let mut st = lock_unpoisoned(&ctrl_rx_state);
+                        if let Some(info) = st.session_mut(session_id) {
+                            info.audio_state = Some(ast);
+                        } else {
+                            break;
+                        }
+                    }
+                    (ctrl_rx_wake)(GuiWake::StateChanged);
+                }
+                ControlMsg::SessionKicked { by_client, reason } => {
+                    tracing::info!("会话收到被踢出通知: by={by_client}, reason={reason}");
+                    *lock_unpoisoned(&kicked_for_recv) = Some((by_client, reason));
+                    break;
                 }
                 ControlMsg::MonitorList(list) if host_caps.multi_monitor => {
                     let mut displays = list;
@@ -640,9 +745,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
                     });
                     displays.sort_by_key(|m| m.id);
                     displays.dedup_by_key(|m| m.id);
-                    if let SessionStatus::Connected(info) =
-                        &mut lock_unpoisoned(&ctrl_rx_state).session_status
-                    {
+                    if let Some(info) = lock_unpoisoned(&ctrl_rx_state).session_mut(session_id) {
                         info.monitors = displays;
                     }
                     (ctrl_rx_wake)(GuiWake::StateChanged);
@@ -651,7 +754,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
                     if let Ok(resolved) = cursor_cache.apply(upd) {
                         {
                             let mut st = lock_unpoisoned(&ctrl_rx_state);
-                            if let SessionStatus::Connected(info) = &mut st.session_status {
+                            if let Some(info) = st.session_mut(session_id) {
                                 info.remote_cursor = resolved;
                             } else {
                                 break;
@@ -674,7 +777,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
                 {
                     {
                         let mut st = lock_unpoisoned(&ctrl_rx_state);
-                        if let SessionStatus::Connected(info) = &mut st.session_status {
+                        if let Some(info) = st.session_mut(session_id) {
                             info.virtual_display_state = Some(vds);
                         } else {
                             break;
@@ -784,6 +887,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         let mut stream = vid_conn.accept_uni().await?;
         receive_video(
             &mut stream,
+            session_id,
             vid_frames,
             desktop,
             vid_wake,
@@ -793,7 +897,13 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         .await
     });
 
-    let display_task = drive_display_windows(conn.clone(), display_rx, state.clone(), wake.clone());
+    let display_task = drive_display_windows(
+        conn.clone(),
+        session_id,
+        display_rx,
+        state.clone(),
+        wake.clone(),
+    );
 
     let stat_conn = conn.clone();
     let stat_frames = frames.clone();
@@ -871,7 +981,7 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
                 .unwrap_or(LinkMode::P2pDirect);
             {
                 let mut st = lock_unpoisoned(&stat_state);
-                if let SessionStatus::Connected(info) = &mut st.session_status {
+                if let Some(info) = st.session_mut(session_id) {
                     info.rtt_ms = rtt_ms;
                     info.fps = fps;
                     info.mbps = mbps;
@@ -914,7 +1024,6 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         }
     });
 
-    // 统一监管控制流收发、视频流、输入流、多副屏流与 QUIC 连接，消除“控制流静默断死僵尸会话”
     let result: Result<SessionEnd> = tokio::select! {
         _ = cancel_rx.changed() => Ok(SessionEnd::ClosedByUser),
         res = &mut video_task => match res {
@@ -932,15 +1041,28 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
             Ok(Err(e)) => Err(e.context("控制流发送中断")),
             Err(e) => Err(anyhow!("控制流发送任务异常: {e}")),
         },
-        res = &mut ctrl_recv_task => match res {
-            Ok(Ok(())) => Ok(SessionEnd::ClosedByUser),
-            Ok(Err(e)) => Err(e.context("控制流接收中断")),
-            Err(e) => Err(anyhow!("控制流接收任务异常: {e}")),
-        },
+        res = &mut ctrl_recv_task => {
+            if let Some((by_client, reason)) = lock_unpoisoned(&kicked_slot).take() {
+                Ok(SessionEnd::Kicked { by_client, reason })
+            } else {
+                match res {
+                    Ok(Ok(())) => Ok(SessionEnd::ClosedByUser),
+                    Ok(Err(e)) => Err(e.context("控制流接收中断")),
+                    Err(e) => Err(anyhow!("控制流接收任务异常: {e}")),
+                }
+            }
+        }
         _ = display_task => Ok(SessionEnd::ClosedByUser),
-        reason = conn.closed() => Err(anyhow!("{reason}")),
+        reason = conn.closed() => {
+            if let Some((by_client, r)) = lock_unpoisoned(&kicked_slot).take() {
+                Ok(SessionEnd::Kicked { by_client, reason: r })
+            } else {
+                Err(anyhow!("{reason}"))
+            }
+        }
     };
 
+    audio_cancel.cancel();
     input_gate.set_disconnected();
     conn.close(0u32.into(), b"session ended");
     let old_clip = lock_unpoisoned(&clipboard_slot).take();
@@ -950,6 +1072,9 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
     ctrl_recv_task.abort();
     if let Some(task) = clip_stream_task {
         task.abort();
+    }
+    if let Some(task) = audio_task {
+        let _ = timeout(Duration::from_millis(400), task).await;
     }
     stats_task.abort();
     if let Some(clip) = old_clip {
@@ -1011,6 +1136,7 @@ struct DisplayWorker {
 
 pub(super) async fn drive_display_windows(
     conn: QuicConnection,
+    session_id: SessionId,
     mut requests: mpsc::UnboundedReceiver<(u32, Option<u64>)>,
     state: Arc<Mutex<EngineUiSnapshot>>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
@@ -1022,7 +1148,9 @@ pub(super) async fn drive_display_windows(
         let closing = CancellationToken::new();
         let worker_closing = closing.clone();
         let task = streams.spawn(async move {
-            let result = receive_display(conn, id, request_id, state, wake, worker_closing).await;
+            let result =
+                receive_display(conn, session_id, id, request_id, state, wake, worker_closing)
+                    .await;
             (id, result)
         });
         DisplayWorker {
@@ -1036,8 +1164,9 @@ pub(super) async fn drive_display_windows(
         tokio::select! {
             request = requests.recv() => match request {
                 Some((id, request_id)) => {
-                    let supported = matches!(&lock_unpoisoned(&state).session_status,
-                        SessionStatus::Connected(info) if info.monitors.iter().any(|m| m.id == id));
+                    let supported = lock_unpoisoned(&state)
+                        .session(session_id)
+                        .is_some_and(|info| info.monitors.iter().any(|m| m.id == id));
                     if !supported {
                         continue;
                     }
@@ -1045,7 +1174,7 @@ pub(super) async fn drive_display_windows(
                         worker.closing.cancel();
                         worker.reopen = request_id;
                     }
-                    if let SessionStatus::Connected(info) = &mut lock_unpoisoned(&state).session_status {
+                    if let Some(info) = lock_unpoisoned(&state).session_mut(session_id) {
                         info.display_streams.remove(&id);
                     }
                     if let Some(request_id) = request_id.filter(|_| !active.contains_key(&id)) {
@@ -1073,7 +1202,7 @@ pub(super) async fn drive_display_windows(
                 } else if !worker.closing.is_cancelled() {
                     let error = error.unwrap_or_else(|| "副屏连接已结束".into());
                     let mut snapshot = lock_unpoisoned(&state);
-                    if let SessionStatus::Connected(info) = &mut snapshot.session_status {
+                    if let Some(info) = snapshot.session_mut(session_id) {
                         info.display_streams.insert(id, RemoteDisplayStream {
                             request_id: worker.request_id,
                             frames: Err(error.clone()),
@@ -1090,6 +1219,7 @@ pub(super) async fn drive_display_windows(
 
 async fn receive_display(
     conn: QuicConnection,
+    session_id: SessionId,
     id: u32,
     request_id: u64,
     state: Arc<Mutex<EngineUiSnapshot>>,
@@ -1117,7 +1247,7 @@ async fn receive_display(
         }));
         {
             let mut snapshot = lock_unpoisoned(&state);
-            let SessionStatus::Connected(info) = &mut snapshot.session_status else {
+            let Some(info) = snapshot.session_mut(session_id) else {
                 return Ok(());
             };
             if closing.is_cancelled() {
@@ -1132,7 +1262,7 @@ async fn receive_display(
             );
         }
         (wake)(GuiWake::StateChanged);
-        receive_video(&mut stream, frames, size, wake, Some(id), None).await
+        receive_video(&mut stream, session_id, frames, size, wake, Some(id), None).await
     };
     tokio::select! {
         biased;
@@ -1183,6 +1313,7 @@ pub(crate) fn merge_incoming_nv12_hints(
 
 async fn receive_video(
     stream: &mut RecvStream,
+    session_id: SessionId,
     frames: Arc<Mutex<FrameBufferState>>,
     desktop: (u32, u32),
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
@@ -1283,15 +1414,16 @@ async fn receive_video(
                         drop(fb);
                         if switched {
                             if let Some((state, _)) = &primary {
-                                if let SessionStatus::Connected(info) =
-                                    &mut lock_unpoisoned(state).session_status
-                                {
+                                if let Some(info) = lock_unpoisoned(state).session_mut(session_id) {
                                     info.desktop_size = pkt_dims;
                                 }
                             }
                             (wake)(GuiWake::StateChanged);
                         } else if wake_needed {
-                            (wake)(GuiWake::VideoFrame(display_id));
+                            (wake)(GuiWake::VideoFrame {
+                                session_id,
+                                display_id,
+                            });
                         }
                     } else {
                         let mut fb = lock_unpoisoned(&frames);
@@ -1333,15 +1465,16 @@ async fn receive_video(
                     drop(fb);
                     if switched {
                         if let Some((state, _)) = &primary {
-                            if let SessionStatus::Connected(info) =
-                                &mut lock_unpoisoned(state).session_status
-                            {
+                            if let Some(info) = lock_unpoisoned(state).session_mut(session_id) {
                                 info.desktop_size = pkt_dims;
                             }
                         }
                         (wake)(GuiWake::StateChanged);
                     } else if wake_needed && !decoded_tiles.is_empty() {
-                        (wake)(GuiWake::VideoFrame(display_id));
+                        (wake)(GuiWake::VideoFrame {
+                            session_id,
+                            display_id,
+                        });
                     }
                 }
                 other => {

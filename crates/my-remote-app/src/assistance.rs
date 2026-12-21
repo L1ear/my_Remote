@@ -1,5 +1,5 @@
-use crate::{
-    host_session::{serve_assistance, HostStatusEvent},
+use crate::host_session::{
+    serve_assistance, serve_assistance_extended_display, HostStatusEvent,
 };
 use anyhow::{bail, Context, Result};
 use my_remote_net::{
@@ -30,11 +30,20 @@ pub enum ShareStatus {
         code: String,
         qr: QrGrid,
     },
+    ExtDisplayWaiting {
+        address: String,
+        code: String,
+        qr: QrGrid,
+    },
     Request {
         name: String,
     },
     Connecting,
     Active,
+    ExtDisplayActive {
+        client_name: String,
+        resolution: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,6 +184,55 @@ pub async fn share(
         _ = stop.changed() => Ok(()),
         result = serve_assistance(&server, token, Duration::from_secs(30), session_stop, on_event) => result,
         result = relay.forward(bridge) => result,
+    };
+    server.close();
+    result
+}
+
+/// 手机局域网无线扩展副屏模式：不改动电脑物理主屏，动态挂载虚拟副屏供手机显示与触控
+pub async fn share_lan_extended_display(
+    mut stop: watch::Receiver<bool>,
+    update: Arc<dyn Fn(ShareStatus) + Send + Sync>,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if !my_remote_media::win_vdd::query_driver_status().is_ready() {
+            bail!("请先安装 Parsec 虚拟显示器驱动，安装完成后即可将手机作为无线扩展副屏");
+        }
+    }
+    let nic = my_remote_net::nic_filter::select_best_physical_nic()
+        .context("未找到可用于局域网配对的网卡")?;
+    let server = QuicHostServer::bind(SocketAddr::from((nic.ipv4, 0)))
+        .context("无法启动局域网手机副屏服务")?;
+    let token = random_token();
+    let address = server.local_addr().to_string();
+    let code = format!("{}.{token}", server.certificate_fingerprint());
+    let qr = connection_qr("ext_display", &address, &code)?;
+    update(ShareStatus::ExtDisplayWaiting { address, code, qr });
+    let on_event = Arc::new(move |event| {
+        if let HostStatusEvent::ClientConnected {
+            client_name,
+            desktop_size,
+            ..
+        } = event
+        {
+            update(ShareStatus::ExtDisplayActive {
+                client_name,
+                resolution: format!("{}×{}", desktop_size.0, desktop_size.1),
+            });
+        }
+    });
+    let session_stop = stop.clone();
+    let result = tokio::select! {
+        biased;
+        _ = stop.changed() => Ok(()),
+        result = serve_assistance_extended_display(
+            &server,
+            token,
+            Duration::from_secs(CODE_LIFETIME_SECONDS),
+            session_stop,
+            on_event,
+        ) => result,
     };
     server.close();
     result

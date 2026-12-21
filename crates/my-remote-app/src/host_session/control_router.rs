@@ -1,5 +1,6 @@
 //! Stream 0 双向控制消息路由与显示/虚拟屏/隐私/质量控制执行器。
 
+use super::audio_pipeline::HostAudioController;
 use super::lock_unpoisoned;
 use super::monitors::{self, DisplayCatalog};
 use super::video_pipeline::color_mode_to_u8;
@@ -69,6 +70,7 @@ pub(super) struct ControlContext {
     pub primary_is_hdr: Arc<AtomicBool>,
     pub capture_warning: Arc<watch::Sender<Option<String>>>,
     pub clipboard_sync: Option<Arc<ClipboardSyncHandle>>,
+    pub audio_ctrl: Arc<HostAudioController>,
 }
 
 impl ControlContext {
@@ -231,6 +233,15 @@ pub(super) async fn run_control_reader(
                 height: req_h,
             } if ctx.trusted_session && display_id >= 2 => {
                 handle_set_monitor_resolution(&ctx, display_id, req_w, req_h).await?;
+            }
+            ControlMsg::QueryAudioState if ctx.trusted_session => {
+                ctx.audio_ctrl.push_state().await;
+            }
+            ControlMsg::SetAudioConfig(cfg) if ctx.trusted_session => {
+                ctx.audio_ctrl.apply_config(cfg).await;
+            }
+            ControlMsg::InstallVirtualMicDriver if ctx.trusted_session => {
+                ctx.audio_ctrl.trigger_install_virtual_mic();
             }
             _ => {}
         }

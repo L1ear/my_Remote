@@ -1,16 +1,18 @@
-//! 引擎主事件循环与非阻塞后台任务调度（零 10 秒建连阻塞、零 UAC 阻塞、带代际号的条件断开）。
+//! 引擎主事件循环与非阻塞后台任务调度（支持同时连接多台远控设备、抢占/断开其他主控端、
+//! 手机扩展副屏与双向远程音频，零 UAC 阻塞、带代际号的条件断开）。
 
+use super::audio_client::ViewerAudioCmd;
 use super::host_svc::{
-    apply_system_service_probe, probe_service_snapshot, reconcile_host_service, stop_host,
-    RunningHost,
+    apply_system_service_probe, disconnect_local_incoming, probe_service_snapshot,
+    reconcile_host_service, stop_host, RunningHost,
 };
 use super::viewer_session::{
     fire_udp_wake_probe, run_viewer_session_task, SessionEnd, ViewerSessionParams,
 };
 use super::{
     detect_external_easytier_ip, lock_unpoisoned, peer_store, updater_svc, write_unpoisoned,
-    ConnectStage, EngineCommand, EngineUiSnapshot, FrameBufferState, GuiWake, InputGateState,
-    InputSender, MeshStatus, SessionStatus,
+    ConnectStage, EngineCommand, EngineUiSnapshot, GuiWake, MeshStatus, PendingConnectStatus,
+    SessionHandles, SessionId,
 };
 use crate::assistance::{self, ShareStatus};
 use crate::config::{
@@ -19,6 +21,9 @@ use crate::config::{
 use crate::{mobile_remote::MobileHost, service};
 use crate::updater::{self, UpdateStatus};
 use anyhow::{anyhow, Context};
+use my_remote_media::audio::{
+    enumerate_capture_devices, enumerate_playback_devices, probe_host_audio_capabilities,
+};
 use my_remote_media::win_vdd;
 use my_remote_net::quic_transport::QuicViewerClient;
 use my_remote_net::run_network_doctor;
@@ -34,10 +39,11 @@ use tokio::time::timeout;
 use tokio_util::task::TaskTracker;
 
 struct ActiveSessionTask {
-    session_id: u64,
+    session_id: SessionId,
     cancel_tx: watch::Sender<bool>,
     ctrl_tx: mpsc::UnboundedSender<ControlMsg>,
     display_tx: mpsc::UnboundedSender<(u32, Option<u64>)>,
+    audio_tx: mpsc::UnboundedSender<ViewerAudioCmd>,
     task: JoinHandle<()>,
 }
 
@@ -53,7 +59,9 @@ enum ViewerRequest {
         network_token: String,
         expected_fingerprint: Option<String>,
         auth_token: String,
+        access_password: Option<String>,
         password_supplied: bool,
+        force_takeover: bool,
         wait_service_ip: bool,
     },
     Assistance {
@@ -62,21 +70,29 @@ enum ViewerRequest {
     },
 }
 
+#[derive(Clone, Copy)]
+enum ShareKind {
+    RelayAssistance,
+    LanPairing,
+    LanExtendedDisplay,
+}
+
 struct EngineRuntime {
     config: AppConfig,
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     state: Arc<Mutex<EngineUiSnapshot>>,
-    frames: Arc<Mutex<FrameBufferState>>,
-    input_tx: Arc<RwLock<Option<InputSender>>>,
-    input_gate: Arc<InputGateState>,
-    clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
+    session_handles: Arc<RwLock<HashMap<SessionId, Arc<SessionHandles>>>>,
+    focused_session: Arc<RwLock<Option<(SessionId, Arc<SessionHandles>)>>>,
     previews: Arc<super::PreviewHub>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
     running_host: Option<RunningHost>,
     active_share: Option<ActiveShare>,
     mobile: Option<MobileHost>,
-    active_session: Option<ActiveSessionTask>,
-    next_session_id: u64,
+    /// 所有并发中的远控会话（包含仍在拨号中的待连会话与已连接的多个主机窗口）
+    sessions: HashMap<SessionId, ActiveSessionTask>,
+    /// 当前正在拨号中的前置会话 ID（取消待连时只取消它，不影响其他已连主机）
+    pending_dial_id: Option<SessionId>,
+    next_session_id: SessionId,
     latest_peer_modes: Arc<Mutex<HashMap<String, LinkMode>>>,
     last_host_bind_attempt: Instant,
     synced_user_creds_to_svc: bool,
@@ -208,31 +224,37 @@ impl EngineRuntime {
 
     fn is_connecting(&self) -> bool {
         matches!(
-            lock_unpoisoned(&self.state).session_status,
-            SessionStatus::Connecting {
+            lock_unpoisoned(&self.state).pending_connect,
+            Some(PendingConnectStatus::Connecting {
                 assisted: false,
                 ..
-            }
+            })
         )
     }
 
-    fn reap_finished_session(&mut self) {
-        if self
-            .active_session
-            .as_ref()
-            .is_some_and(|s| s.task.is_finished())
-        {
-            self.active_session = None;
+    fn reap_finished_sessions(&mut self) {
+        let finished_ids: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.task.is_finished())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in finished_ids {
+            self.sessions.remove(&id);
+            if self.pending_dial_id == Some(id) {
+                self.pending_dial_id = None;
+            }
         }
     }
 
     fn has_live_connected_session(&mut self) -> bool {
-        self.reap_finished_session();
-        self.active_session.is_some()
-            && matches!(
-                lock_unpoisoned(&self.state).session_status,
-                SessionStatus::Connected(_)
-            )
+        self.reap_finished_sessions();
+        let st = lock_unpoisoned(&self.state);
+        !st.sessions.is_empty()
+            && st
+                .sessions
+                .iter()
+                .any(|s| self.sessions.contains_key(&s.session_id))
     }
 
     async fn refresh_peer_modes_fast(&mut self) {
@@ -254,10 +276,40 @@ impl EngineRuntime {
         target_ip: String,
         view_only: bool,
         access_password: Option<String>,
+        force_takeover: bool,
     ) {
-        self.cancel_or_disconnect_session().await;
-
+        self.reap_finished_sessions();
         let target_ip_clean = target_ip.trim().to_string();
+
+        // 若该目标主机当前已存在活跃远控窗口，直接聚焦原窗口而不重复建立连接
+        let existing_sid = lock_unpoisoned(&self.state)
+            .session_by_ip(&target_ip_clean)
+            .map(|s| s.session_id);
+        if let Some(sid) = existing_sid {
+            if self.sessions.contains_key(&sid) {
+                lock_unpoisoned(&self.state).pending_connect = None;
+                self.notify(GuiWake::FocusSessionWindow(sid));
+                self.notify(GuiWake::StateChanged);
+                return;
+            }
+        }
+
+        // 若从 HostBusy 弹窗点击「断开并接管」，自动沿用先前验证通过的缓存密码，无需重复输入
+        let access_password = access_password.or_else(|| {
+            let st = lock_unpoisoned(&self.state);
+            match &st.pending_connect {
+                Some(PendingConnectStatus::HostBusy {
+                    target_ip: busy_ip,
+                    access_password: cached_pw,
+                    ..
+                }) if busy_ip == &target_ip_clean => cached_pw.clone(),
+                _ => None,
+            }
+        });
+
+        // 只取消上一次尚未连上的待连拨号，绝不影响其他已连接的远控主机窗口！
+        self.cancel_pending_dial().await;
+
         let Ok(parsed_ip) = target_ip_clean.parse::<IpAddr>() else {
             self.set_toast(format!("无效的目标 IP 地址: {target_ip_clean}"), true);
             return;
@@ -273,7 +325,7 @@ impl EngineRuntime {
             let probe = probe_service_snapshot(true).await;
             let svc_active = probe.svc_state.is_active();
             if !svc_active && probe.ext_ip.is_none() {
-                lock_unpoisoned(&self.state).session_status = SessionStatus::Idle;
+                lock_unpoisoned(&self.state).pending_connect = None;
                 self.set_toast(
                     format!(
                         "{}未运行，请先点击左下角「安装并启动服务」或在「设置 → 系统服务」开启",
@@ -298,7 +350,7 @@ impl EngineRuntime {
             } else {
                 self.reconcile_background_services().await;
                 if self.current_mesh_ip().is_none() {
-                    lock_unpoisoned(&self.state).session_status = SessionStatus::Idle;
+                    lock_unpoisoned(&self.state).pending_connect = None;
                     self.set_toast(
                         "暂未分配到虚拟 IP，请检查「设置 → 系统服务」与网络配置",
                         true,
@@ -308,26 +360,13 @@ impl EngineRuntime {
             }
         }
 
-        {
-            let mut st = lock_unpoisoned(&self.state);
-            st.toast = None;
-            st.session_status = SessionStatus::Connecting {
-                target_name: target_name.clone(),
-                target_ip: target_ip_clean.clone(),
-                stage: if wait_service_ip {
-                    "正在等待系统服务分配虚拟 IP...".to_string()
-                } else {
-                    "正在准备 P2P 虚拟组网...".to_string()
-                },
-                stage_kind: if wait_service_ip {
-                    ConnectStage::WaitingServiceIp
-                } else {
-                    ConnectStage::PreparingMesh
-                },
-                assisted: false,
-            };
-        }
-        self.notify(GuiWake::StateChanged);
+        let initial_stage = if wait_service_ip {
+            "正在等待系统服务分配虚拟 IP..."
+        } else if force_takeover {
+            "正在断开原主控端并接管连接..."
+        } else {
+            "正在准备 P2P 虚拟组网..."
+        };
 
         if !wait_service_ip {
             fire_udp_wake_probe(parsed_ip);
@@ -364,13 +403,149 @@ impl EngineRuntime {
                 network_token,
                 expected_fingerprint,
                 auth_token,
+                access_password,
                 password_supplied,
+                force_takeover,
                 wait_service_ip,
             },
             target_name,
             target_ip_clean,
             view_only,
+            initial_stage,
+            if wait_service_ip {
+                ConnectStage::WaitingServiceIp
+            } else {
+                ConnectStage::PreparingMesh
+            },
         );
+    }
+
+    /// 独立断开占用目标主机的另一台远控设备（不建立新的自身会话）
+    fn handle_disconnect_remote_controller(
+        &mut self,
+        target_name: String,
+        target_ip: String,
+        access_password: Option<String>,
+    ) {
+        let ip_clean = target_ip.trim().to_string();
+        let Ok(parsed_ip) = ip_clean.parse::<IpAddr>() else {
+            self.set_toast(format!("无效的目标 IP 地址: {ip_clean}"), true);
+            return;
+        };
+        if !self.config.has_network_credentials() {
+            self.set_toast("请先配置私人网络凭证", true);
+            return;
+        }
+        let access_password = access_password.or_else(|| {
+            let st = lock_unpoisoned(&self.state);
+            match &st.pending_connect {
+                Some(PendingConnectStatus::HostBusy {
+                    target_ip: busy_ip,
+                    access_password: cached_pw,
+                    ..
+                }) if busy_ip == &ip_clean => cached_pw.clone(),
+                _ => None,
+            }
+        });
+        fire_udp_wake_probe(parsed_ip);
+        let target_addr = SocketAddr::new(parsed_ip, self.config.desktop_port);
+        let network_token = derive_mesh_auth_token(
+            &self.config.network_name,
+            &self.config.network_secret,
+            "",
+        );
+        let auth_token = derive_mesh_auth_token(
+            &self.config.network_name,
+            &self.config.network_secret,
+            access_password.as_deref().unwrap_or(""),
+        );
+        let expected_fingerprint = self
+            .config
+            .find_saved_peer(&ip_clean)
+            .and_then(|p| p.cert_fingerprint.clone());
+
+        // 关闭 HostBusy 弹窗（如果当前正好弹着）
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            if matches!(
+                st.pending_connect,
+                Some(PendingConnectStatus::HostBusy { ref target_ip, .. }) if *target_ip == ip_clean
+            ) {
+                st.pending_connect = None;
+            }
+            st.toast = Some((format!("正在断开「{target_name}」上的其他远控连接..."), false));
+        }
+        self.notify(GuiWake::StateChanged);
+
+        let state = self.state.clone();
+        let wake = self.wake.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        self.bg_tasks.spawn(async move {
+            let res = super::preview::send_host_disconnect(
+                target_addr,
+                &network_token,
+                auth_token,
+                expected_fingerprint.as_deref(),
+            )
+            .await;
+            match res {
+                Ok(resp) => {
+                    let (msg, is_err) = match resp.status {
+                        HostControlStatus::Ok => {
+                            let who = resp
+                                .disconnected_client
+                                .unwrap_or_else(|| "其他设备".to_string());
+                            (format!("已断开「{who}」对「{target_name}」的远控连接"), false)
+                        }
+                        HostControlStatus::NoActiveSession => {
+                            (format!("「{target_name}」当前已空闲，可直接连接"), false)
+                        }
+                        HostControlStatus::NeedPassword => {
+                            (format!("「{target_name}」已开启访问密码，请点击连接并输入密码后再接管"), true)
+                        }
+                        HostControlStatus::WrongPassword => {
+                            ("访问密码不正确，无法断开对方连接".to_string(), true)
+                        }
+                        HostControlStatus::Unauthorized | HostControlStatus::Unsupported => (
+                            resp.message
+                                .unwrap_or_else(|| "断开对方远控失败（权限或凭证校验未通过）".into()),
+                            true,
+                        ),
+                    };
+                    lock_unpoisoned(&state).toast = Some((msg, is_err));
+                    (wake)(GuiWake::StateChanged);
+                    if !is_err {
+                        // 刷新该设备的壁纸/在线状态预览
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        let _ = cmd_tx.send(EngineCommand::RequestDesktopPreview {
+                            target_ip: ip_clean,
+                        });
+                    }
+                }
+                Err(e) => {
+                    lock_unpoisoned(&state).toast =
+                        Some((format!("断开「{target_name}」上的远控失败: {e:#}"), true));
+                    (wake)(GuiWake::StateChanged);
+                }
+            }
+        });
+    }
+
+    async fn handle_disconnect_local_incoming(&mut self) {
+        let local_ip = self.current_mesh_ip();
+        let res = disconnect_local_incoming(&self.running_host, &self.config, local_ip.as_deref()).await;
+        match res {
+            Ok(Some(who)) => {
+                self.set_toast(format!("已主动断开「{who}」对本机的远控连接"), false);
+                self.reconcile_background_services().await;
+            }
+            Ok(None) => {
+                self.set_toast("本机当前没有正在进行的远控会话", false);
+            }
+            Err(e) => {
+                self.set_toast(format!("断开本机被控会话失败: {e:#}"), true);
+            }
+        }
     }
 
     /// 按需拉取目标设备桌面缩略图（纯后台任务，不影响会话状态机；同一 IP 在途期间直接忽略重复请求）
@@ -442,37 +617,43 @@ impl EngineRuntime {
             self.set_toast("请先在设置里填写临时协助服务器", true);
             return;
         }
-        self.cancel_or_disconnect_session().await;
+        self.cancel_pending_dial().await;
         let name = String::from("临时协助");
         let target = String::from("协助中继");
-        {
-            let mut state = lock_unpoisoned(&self.state);
-            state.toast = None;
-            state.session_status = SessionStatus::Connecting {
-                target_name: name.clone(),
-                target_ip: target.clone(),
-                stage: "正在匹配远控码并等待对方确认…".to_string(),
-                stage_kind: ConnectStage::AssistanceWaiting,
-                assisted: true,
-            };
-        }
-        self.notify(GuiWake::StateChanged);
         self.start_viewer_task(
             ViewerRequest::Assistance { endpoint, code },
             name,
             target,
             false,
+            "正在匹配远控码并等待对方确认…",
+            ConnectStage::AssistanceWaiting,
         );
     }
 
-    fn start_assistance(&mut self, lan: bool) {
-        if !lan && !cfg!(any(windows, target_os = "macos")) {
-            self.set_toast("临时协助的被控端支持 Windows 和 macOS", true);
-            return;
-        }
-        if lan && !self.config.allow_incoming {
-            self.set_toast("开启「允许被控」后可生成局域网配对码", true);
-            return;
+    fn start_share(&mut self, kind: ShareKind) {
+        match kind {
+            ShareKind::RelayAssistance => {
+                if !cfg!(any(windows, target_os = "macos")) {
+                    self.set_toast("临时协助的被控端支持 Windows 和 macOS", true);
+                    return;
+                }
+            }
+            ShareKind::LanPairing => {
+                if !self.config.allow_incoming {
+                    self.set_toast("开启「允许被控」后可生成局域网配对码", true);
+                    return;
+                }
+            }
+            ShareKind::LanExtendedDisplay => {
+                #[cfg(windows)]
+                if !win_vdd::query_driver_status().is_ready() {
+                    self.set_toast(
+                        "请先点击「一键安装虚拟显示器驱动」，安装完成后即可把手机变成电脑副屏",
+                        true,
+                    );
+                    return;
+                }
+            }
         }
         if self
             .active_share
@@ -482,7 +663,7 @@ impl EngineRuntime {
             return;
         }
         let endpoint = self.config.assistance_endpoint().to_owned();
-        if !lan && endpoint.is_empty() {
+        if matches!(kind, ShareKind::RelayAssistance) && endpoint.is_empty() {
             self.set_toast("请先在设置里填写临时协助服务器", true);
             return;
         }
@@ -504,16 +685,24 @@ impl EngineRuntime {
                 lock_unpoisoned(&state_for_update).share_status = status;
                 (wake_for_update)(GuiWake::StateChanged);
             });
-            let result = if lan {
-                assistance::share_lan(stop_rx, update).await
-            } else {
-                assistance::share(&endpoint, stop_rx, allow_rx, update).await
+            let result = match kind {
+                ShareKind::LanPairing => assistance::share_lan(stop_rx, update).await,
+                ShareKind::LanExtendedDisplay => {
+                    assistance::share_lan_extended_display(stop_rx, update).await
+                }
+                ShareKind::RelayAssistance => {
+                    assistance::share(&endpoint, stop_rx, allow_rx, update).await
+                }
             };
             {
                 let mut snap = lock_unpoisoned(&state);
                 snap.share_status = ShareStatus::Idle;
                 if let Err(err) = result {
-                    let mode = if lan { "局域网配对" } else { "临时协助" };
+                    let mode = match kind {
+                        ShareKind::LanPairing => "局域网配对",
+                        ShareKind::LanExtendedDisplay => "手机无线副屏",
+                        ShareKind::RelayAssistance => "临时协助",
+                    };
                     snap.toast = Some((format!("{mode}结束: {err:#}"), true));
                 }
             }
@@ -565,138 +754,177 @@ impl EngineRuntime {
         target_name: String,
         target_ip_clean: String,
         view_only: bool,
+        initial_stage: &str,
+        initial_stage_kind: ConnectStage,
     ) {
         self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
         let session_id = self.next_session_id;
+        let is_assisted = matches!(request, ViewerRequest::Assistance { .. });
+
+        {
+            let mut st = lock_unpoisoned(&self.state);
+            st.toast = None;
+            st.pending_connect = Some(PendingConnectStatus::Connecting {
+                session_id,
+                target_name: target_name.clone(),
+                target_ip: target_ip_clean.clone(),
+                stage: initial_stage.to_string(),
+                stage_kind: initial_stage_kind,
+                assisted: is_assisted,
+            });
+        }
+        self.notify(GuiWake::StateChanged);
+
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let cancel_for_relay = cancel_tx.clone();
         let (ctrl_cmd_tx, ctrl_cmd_rx) = mpsc::unbounded_channel::<ControlMsg>();
         let (display_tx, display_rx) = mpsc::unbounded_channel();
+        let (audio_tx, audio_cmd_rx) = mpsc::unbounded_channel();
+
+        let handles = Arc::new(SessionHandles::new());
+        write_unpoisoned(&self.session_handles).insert(session_id, Arc::clone(&handles));
+
         let state = self.state.clone();
-        let frames = self.frames.clone();
-        let input_slot = self.input_tx.clone();
-        let input_gate = self.input_gate.clone();
-        let clipboard_slot = self.clipboard_sync.clone();
+        let handles_map = self.session_handles.clone();
+        let focused_slot = self.focused_session.clone();
         let wake = self.wake.clone();
         let peer_modes = self.latest_peer_modes.clone();
         let engine_cmd_tx = self.cmd_tx.clone();
-
         let ctrl_cmd_tx_for_task = ctrl_cmd_tx.clone();
-        let is_assisted = matches!(request, ViewerRequest::Assistance { .. });
+
+        let (saved_access_pw, saved_force_takeover) = match &request {
+            ViewerRequest::Mesh {
+                access_password,
+                force_takeover,
+                ..
+            } => (access_password.clone(), *force_takeover),
+            ViewerRequest::Assistance { .. } => (None, false),
+        };
+
         let task = tokio::spawn(async move {
             let outcome = async {
-                let (client, target_addr, auth_token, password_supplied, relay_task, peer_modes) =
-                    match request {
-                        ViewerRequest::Mesh {
+                let (
+                    client,
+                    target_addr,
+                    auth_token,
+                    password_supplied,
+                    force_takeover,
+                    relay_task,
+                    peer_modes,
+                ) = match request {
+                    ViewerRequest::Mesh {
+                        target_addr,
+                        network_token,
+                        expected_fingerprint,
+                        auth_token,
+                        password_supplied,
+                        force_takeover,
+                        wait_service_ip,
+                        ..
+                    } => {
+                        if wait_service_ip {
+                            let wait_start = Instant::now();
+                            let mut got_ip = false;
+                            while wait_start.elapsed() < Duration::from_secs(10) {
+                                if *cancel_rx.borrow() {
+                                    return Ok(SessionEnd::ClosedByUser);
+                                }
+                                let ready = tokio::task::spawn_blocking(|| {
+                                    if let Some(svc) = ServiceLiveStatus::load_fresh(12) {
+                                        if svc.virtual_ipv4.is_some() {
+                                            return Ok(true);
+                                        }
+                                        if let Some(err) = svc.last_error {
+                                            return Err(anyhow!("系统服务组网异常: {err}"));
+                                        }
+                                    }
+                                    Ok(detect_external_easytier_ip().is_some())
+                                })
+                                .await
+                                .unwrap_or(Ok(false))?;
+                                if ready {
+                                    got_ip = true;
+                                    break;
+                                }
+                                tokio::select! {
+                                    _ = cancel_rx.changed() => {
+                                        if *cancel_rx.borrow() {
+                                            return Ok(SessionEnd::ClosedByUser);
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                                }
+                            }
+                            if !got_ip {
+                                return Err(anyhow!(
+                                    "系统守护服务暂未分配到虚拟 IP，请检查「设置 → 系统服务」与网络配置"
+                                ));
+                            }
+                            fire_udp_wake_probe(target_addr.ip());
+                        }
+                        (
+                            Arc::new(QuicViewerClient::new_mesh_verified(
+                                &network_token,
+                                expected_fingerprint.as_deref(),
+                            )?),
                             target_addr,
-                            network_token,
-                            expected_fingerprint,
                             auth_token,
                             password_supplied,
-                            wait_service_ip,
-                        } => {
-                            // 将最多 10s 的服务虚拟 IP 等待移出 engine_loop，随时响应 CancelOrDisconnect
-                            if wait_service_ip {
-                                let wait_start = Instant::now();
-                                let mut got_ip = false;
-                                while wait_start.elapsed() < Duration::from_secs(10) {
-                                    if *cancel_rx.borrow() {
-                                        return Ok(SessionEnd::ClosedByUser);
-                                    }
-                                    let ready = tokio::task::spawn_blocking(|| {
-                                        if let Some(svc) = ServiceLiveStatus::load_fresh(12) {
-                                            if svc.virtual_ipv4.is_some() {
-                                                return Ok(true);
-                                            }
-                                            if let Some(err) = svc.last_error {
-                                                return Err(anyhow!("系统服务组网异常: {err}"));
-                                            }
-                                        }
-                                        Ok(detect_external_easytier_ip().is_some())
-                                    })
-                                    .await
-                                    .unwrap_or(Ok(false))?;
-                                    if ready {
-                                        got_ip = true;
-                                        break;
-                                    }
-                                    tokio::select! {
-                                        _ = cancel_rx.changed() => {
-                                            if *cancel_rx.borrow() {
-                                                return Ok(SessionEnd::ClosedByUser);
-                                            }
-                                        }
-                                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-                                    }
+                            force_takeover,
+                            None,
+                            peer_modes,
+                        )
+                    }
+                    ViewerRequest::Assistance { endpoint, code } => {
+                        let (relay, fingerprint, token) = tokio::select! {
+                            biased;
+                            _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
+                            result = my_remote_net::assistance::request(&endpoint, code, local_hostname()) => result?,
+                        };
+                        let client = Arc::new(QuicViewerClient::new_pinned(&fingerprint)?);
+                        let client_addr =
+                            SocketAddr::from(([127, 0, 0, 1], client.local_addr()?.port()));
+                        let bridge = my_remote_net::assistance::bind_bridge(client_addr).await?;
+                        let bridge_addr = bridge.local_addr()?;
+                        let relay_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                            async move {
+                                if let Err(error) = relay.forward(bridge).await {
+                                    tracing::debug!("临时协助中继断开: {error:#}");
                                 }
-                                if !got_ip {
-                                    return Err(anyhow!(
-                                        "系统守护服务暂未分配到虚拟 IP，请检查「设置 → 系统服务」与网络配置"
-                                    ));
-                                }
-                                fire_udp_wake_probe(target_addr.ip());
-                            }
-                            (
-                                Arc::new(QuicViewerClient::new_mesh_verified(
-                                    &network_token,
-                                    expected_fingerprint.as_deref(),
-                                )?),
-                                target_addr,
-                                auth_token,
-                                password_supplied,
-                                None,
-                                peer_modes,
-                            )
-                        }
-                        ViewerRequest::Assistance { endpoint, code } => {
-                            let (relay, fingerprint, token) = tokio::select! {
-                                biased;
-                                _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
-                                result = my_remote_net::assistance::request(&endpoint, code, local_hostname()) => result?,
-                            };
-                            let client = Arc::new(QuicViewerClient::new_pinned(&fingerprint)?);
-                            let client_addr =
-                                SocketAddr::from(([127, 0, 0, 1], client.local_addr()?.port()));
-                            let bridge = my_remote_net::assistance::bind_bridge(client_addr).await?;
-                            let bridge_addr = bridge.local_addr()?;
-                            let relay_task = tokio_util::task::AbortOnDropHandle::new(
-                                tokio::spawn(async move {
-                                    if let Err(error) = relay.forward(bridge).await {
-                                        tracing::debug!("临时协助中继断开: {error:#}");
-                                    }
-                                    let _ = cancel_for_relay.send(true);
-                                }),
-                            );
-                            let link = LinkMode::CloudRelay { endpoint };
-                            let modes = HashMap::from([(target_ip_clean.clone(), link)]);
-                            (
-                                client,
-                                bridge_addr,
-                                token,
-                                false,
-                                Some(relay_task),
-                                Arc::new(Mutex::new(modes)),
-                            )
-                        }
-                    };
+                                let _ = cancel_for_relay.send(true);
+                            },
+                        ));
+                        let link = LinkMode::CloudRelay { endpoint };
+                        let modes = HashMap::from([(target_ip_clean.clone(), link)]);
+                        (
+                            client,
+                            bridge_addr,
+                            token,
+                            false,
+                            false,
+                            Some(relay_task),
+                            Arc::new(Mutex::new(modes)),
+                        )
+                    }
+                };
                 run_viewer_session_task(ViewerSessionParams {
+                    session_id,
                     target_name: target_name.clone(),
                     target_ip: target_ip_clean.clone(),
                     target_addr,
                     client,
                     auth_token,
                     password_supplied,
+                    force_takeover,
                     view_only,
                     assisted: relay_task.is_some(),
                     cancel_rx,
                     ctrl_cmd_tx: ctrl_cmd_tx_for_task,
                     ctrl_cmd_rx,
                     display_rx,
+                    audio_cmd_rx,
                     state: state.clone(),
-                    frames,
-                    input_slot: input_slot.clone(),
-                    input_gate: input_gate.clone(),
-                    clipboard_slot: clipboard_slot.clone(),
+                    handles: Arc::clone(&handles),
                     wake: wake.clone(),
                     peer_modes,
                     engine_cmd_tx: Some(engine_cmd_tx),
@@ -705,87 +933,173 @@ impl EngineRuntime {
             }
             .await;
 
-            input_gate.set_disconnected();
-            *write_unpoisoned(&input_slot) = None;
-            let old_clip = lock_unpoisoned(&clipboard_slot).take();
+            // 清理本会话专属句柄与快照条目（完全不影响其他并发远控主机）
+            handles.input_gate.set_disconnected();
+            *write_unpoisoned(&handles.input_tx) = None;
+            let old_clip = lock_unpoisoned(&handles.clipboard_sync).take();
             if let Some(clip) = old_clip {
                 clip.shutdown_and_join().await;
             }
+            write_unpoisoned(&handles_map).remove(&session_id);
+            {
+                let mut foc = write_unpoisoned(&focused_slot);
+                if foc.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                    *foc = None;
+                }
+            }
 
-            match outcome {
-                Ok(SessionEnd::ClosedByUser) => {
-                    lock_unpoisoned(&state).session_status = SessionStatus::Idle;
-                    (wake)(GuiWake::StateChanged);
-                }
-                Ok(SessionEnd::NeedPassword { wrong }) => {
-                    lock_unpoisoned(&state).session_status = SessionStatus::NeedPassword {
-                        target_name,
-                        target_ip: target_ip_clean,
-                        view_only,
-                        error: if wrong {
-                            Some("访问密码错误，请重新输入".to_string())
-                        } else {
-                            None
-                        },
-                    };
-                    (wake)(GuiWake::StateChanged);
-                }
-                Err(e) => {
-                    let err_msg = format!("{e:#}");
-                    let mut st = lock_unpoisoned(&state);
-                    if !is_assisted
-                        && err_msg.contains(
-                            my_remote_net::quic_transport::MESH_CERT_FINGERPRINT_CHANGED_MARKER,
-                        )
-                    {
-                        st.session_status = SessionStatus::CertChanged {
+            {
+                let mut st = lock_unpoisoned(&state);
+                st.sessions.retain(|s| s.session_id != session_id);
+                let is_my_pending = matches!(
+                    st.pending_connect,
+                    Some(PendingConnectStatus::Connecting { session_id: sid, .. }) if sid == session_id
+                );
+
+                match outcome {
+                    Ok(SessionEnd::ClosedByUser) => {
+                        if is_my_pending {
+                            st.pending_connect = None;
+                        }
+                    }
+                    Ok(SessionEnd::Kicked { by_client, reason }) => {
+                        if is_my_pending {
+                            st.pending_connect = None;
+                        }
+                        tracing::info!(
+                            "会话 {} ({target_name}) 被「{by_client}」断开: {reason}",
+                            session_id
+                        );
+                        st.toast = Some((format!("已从「{target_name}」断开：{reason}"), false));
+                    }
+                    Ok(SessionEnd::NeedPassword { wrong }) => {
+                        st.pending_connect = Some(PendingConnectStatus::NeedPassword {
                             target_name,
                             target_ip: target_ip_clean,
                             view_only,
-                        };
-                        st.toast = None;
-                    } else {
-                        st.session_status = SessionStatus::Idle;
-                        st.toast = Some((format!("连接中断: {err_msg}"), true));
+                            force_takeover: saved_force_takeover,
+                            error: if wrong {
+                                Some("访问密码错误，请重新输入".to_string())
+                            } else {
+                                None
+                            },
+                        });
                     }
-                    drop(st);
-                    (wake)(GuiWake::StateChanged);
+                    Ok(SessionEnd::HostBusy { occupied_by }) => {
+                        st.pending_connect = Some(PendingConnectStatus::HostBusy {
+                            target_name,
+                            target_ip: target_ip_clean,
+                            view_only,
+                            occupied_by,
+                            access_password: saved_access_pw,
+                        });
+                    }
+                    Err(e) => {
+                        let err_msg = format!("{e:#}");
+                        if !is_assisted
+                            && err_msg.contains(
+                                my_remote_net::quic_transport::MESH_CERT_FINGERPRINT_CHANGED_MARKER,
+                            )
+                        {
+                            st.pending_connect = Some(PendingConnectStatus::CertChanged {
+                                target_name,
+                                target_ip: target_ip_clean,
+                                view_only,
+                            });
+                            st.toast = None;
+                        } else {
+                            if is_my_pending {
+                                st.pending_connect = None;
+                            }
+                            st.toast = Some((format!("「{target_name}」连接中断: {err_msg}"), true));
+                        }
+                    }
                 }
             }
+            (wake)(GuiWake::StateChanged);
         });
 
-        self.active_session = Some(ActiveSessionTask {
+        self.pending_dial_id = Some(session_id);
+        self.sessions.insert(
             session_id,
-            cancel_tx,
-            ctrl_tx: ctrl_cmd_tx,
-            display_tx,
-            task,
-        });
+            ActiveSessionTask {
+                session_id,
+                cancel_tx,
+                ctrl_tx: ctrl_cmd_tx,
+                display_tx,
+                audio_tx,
+                task,
+            },
+        );
     }
 
-    async fn cancel_or_disconnect_session(&mut self) {
-        if let Some(mut sess) = self.active_session.take() {
+    async fn cancel_pending_dial(&mut self) {
+        if let Some(pid) = self.pending_dial_id.take() {
+            // 仅当该会话尚未进入 `state.sessions`（即仍在拨号中）时才取消
+            let already_connected = lock_unpoisoned(&self.state).session(pid).is_some();
+            if !already_connected {
+                self.disconnect_session(pid).await;
+            }
+        }
+        let mut st = lock_unpoisoned(&self.state);
+        if matches!(
+            st.pending_connect,
+            Some(PendingConnectStatus::Connecting { .. })
+        ) {
+            st.pending_connect = None;
+        }
+        drop(st);
+        self.notify(GuiWake::StateChanged);
+    }
+
+    async fn disconnect_session(&mut self, session_id: SessionId) {
+        if self.pending_dial_id == Some(session_id) {
+            self.pending_dial_id = None;
+        }
+        if let Some(mut sess) = self.sessions.remove(&session_id) {
             let _ = sess.cancel_tx.send(true);
-            if timeout(Duration::from_secs(2), &mut sess.task).await.is_err() {
+            if timeout(Duration::from_secs(2), &mut sess.task)
+                .await
+                .is_err()
+            {
                 sess.task.abort();
                 let _ = sess.task.await;
             }
         }
-        self.input_gate.set_disconnected();
-        *write_unpoisoned(&self.input_tx) = None;
-        let old_clip = lock_unpoisoned(&self.clipboard_sync).take();
-        if let Some(clip) = old_clip {
-            clip.shutdown_and_join().await;
+        let removed_handles = write_unpoisoned(&self.session_handles).remove(&session_id);
+        if let Some(handles) = removed_handles {
+            handles.input_gate.set_disconnected();
+            *write_unpoisoned(&handles.input_tx) = None;
+            let old_clip = lock_unpoisoned(&handles.clipboard_sync).take();
+            if let Some(clip) = old_clip {
+                clip.shutdown_and_join().await;
+            }
+        }
+        {
+            let mut foc = write_unpoisoned(&self.focused_session);
+            if foc.as_ref().is_some_and(|(id, _)| *id == session_id) {
+                *foc = None;
+            }
         }
         {
             let mut st = lock_unpoisoned(&self.state);
-            if !matches!(
-                st.session_status,
-                SessionStatus::NeedPassword { .. } | SessionStatus::CertChanged { .. }
+            st.sessions.retain(|s| s.session_id != session_id);
+            if matches!(
+                st.pending_connect,
+                Some(PendingConnectStatus::Connecting { session_id: sid, .. }) if sid == session_id
             ) {
-                st.session_status = SessionStatus::Idle;
+                st.pending_connect = None;
             }
         }
+        self.notify(GuiWake::StateChanged);
+    }
+
+    async fn disconnect_all_sessions(&mut self) {
+        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        for id in ids {
+            self.disconnect_session(id).await;
+        }
+        lock_unpoisoned(&self.state).pending_connect = None;
         self.notify(GuiWake::StateChanged);
     }
 }
@@ -796,10 +1110,8 @@ pub(super) async fn engine_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
     cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     state: Arc<Mutex<EngineUiSnapshot>>,
-    frames: Arc<Mutex<FrameBufferState>>,
-    input_tx: Arc<RwLock<Option<InputSender>>>,
-    input_gate: Arc<InputGateState>,
-    clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
+    session_handles: Arc<RwLock<HashMap<SessionId, Arc<SessionHandles>>>>,
+    focused_session: Arc<RwLock<Option<(SessionId, Arc<SessionHandles>)>>>,
     previews: Arc<super::PreviewHub>,
     shutdown_done: Arc<(Mutex<bool>, Condvar)>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
@@ -808,16 +1120,15 @@ pub(super) async fn engine_loop(
         config,
         cmd_tx: cmd_tx.clone(),
         state,
-        frames,
-        input_tx,
-        input_gate,
-        clipboard_sync,
+        session_handles,
+        focused_session,
         previews,
         wake,
         running_host: None,
         active_share: None,
         mobile: None,
-        active_session: None,
+        sessions: HashMap::new(),
+        pending_dial_id: None,
         next_session_id: 0,
         latest_peer_modes: Arc::new(Mutex::new(HashMap::new())),
         last_host_bind_attempt: Instant::now() - Duration::from_secs(10),
@@ -851,7 +1162,7 @@ pub(super) async fn engine_loop(
     fast_connect_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        rt.reap_finished_session();
+        rt.reap_finished_sessions();
         let connecting_now = rt.is_connecting();
         tokio::select! {
             _ = ticker.tick() => {
@@ -1011,17 +1322,36 @@ pub(super) async fn engine_loop(
                         target_ip,
                         view_only,
                         access_password,
+                        force_takeover,
                     } => {
                         rt.handle_connect_peer(
                             target_name,
                             target_ip,
                             view_only,
                             access_password,
+                            force_takeover,
                         )
                         .await;
                     }
-                    EngineCommand::StartAssistance => rt.start_assistance(false),
-                    EngineCommand::StartLanPairing => rt.start_assistance(true),
+                    EngineCommand::DisconnectRemoteController {
+                        target_name,
+                        target_ip,
+                        access_password,
+                    } => {
+                        rt.handle_disconnect_remote_controller(
+                            target_name,
+                            target_ip,
+                            access_password,
+                        );
+                    }
+                    EngineCommand::DisconnectLocalIncoming => {
+                        rt.handle_disconnect_local_incoming().await;
+                    }
+                    EngineCommand::StartAssistance => rt.start_share(ShareKind::RelayAssistance),
+                    EngineCommand::StartLanPairing => rt.start_share(ShareKind::LanPairing),
+                    EngineCommand::StartLanExtendedDisplay => {
+                        rt.start_share(ShareKind::LanExtendedDisplay)
+                    }
                     EngineCommand::AllowAssistance => {
                         if matches!(
                             lock_unpoisoned(&rt.state).share_status,
@@ -1058,26 +1388,27 @@ pub(super) async fn engine_loop(
                         }
                     }
                     EngineCommand::ConnectAssistance(code) => rt.connect_assistance(code).await,
-                    EngineCommand::SetViewOnly(vo) => {
-                        if let SessionStatus::Connected(info) =
-                            &mut lock_unpoisoned(&rt.state).session_status
-                        {
+                    EngineCommand::SetViewOnly {
+                        session_id,
+                        view_only: vo,
+                    } => {
+                        if let Some(info) = lock_unpoisoned(&rt.state).session_mut(session_id) {
                             info.view_only = vo;
-                            rt.input_gate.set_view_only(vo);
                         }
-                        if let Some(cb) = lock_unpoisoned(&rt.clipboard_sync).as_ref() {
-                            cb.set_outbound_enabled(!vo);
+                        if let Some(h) = super::read_unpoisoned(&rt.session_handles).get(&session_id) {
+                            h.input_gate.set_view_only(vo);
+                            if let Some(cb) = lock_unpoisoned(&h.clipboard_sync).as_ref() {
+                                cb.set_outbound_enabled(!vo);
+                            }
                         }
                         rt.notify(GuiWake::StateChanged);
                     }
-                    EngineCommand::SetColorMode(mode) => {
-                        if let Some(sess) = &rt.active_session {
+                    EngineCommand::SetColorMode { session_id, mode } => {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
                             let _ = sess.ctrl_tx.send(ControlMsg::SetColorMode(mode));
                         }
                         let mut active_mesh_ip = None;
-                        if let SessionStatus::Connected(info) =
-                            &mut lock_unpoisoned(&rt.state).session_status
-                        {
+                        if let Some(info) = lock_unpoisoned(&rt.state).session_mut(session_id) {
                             info.color_mode = mode;
                             info.codec_label = match mode {
                                 ColorMode::BuildToLossless444 => "H.264 硬解 + 4:4:4".to_string(),
@@ -1094,15 +1425,16 @@ pub(super) async fn engine_loop(
                         rt.notify(GuiWake::StateChanged);
                     }
                     EngineCommand::SetStreamQuality {
+                        session_id,
                         display_id,
                         bitrate_mbps,
                         max_fps,
                     } => {
-                        let Some(session) = &rt.active_session else {
+                        let Some(session) = rt.sessions.get(&session_id) else {
                             continue;
                         };
                         let mut state = lock_unpoisoned(&rt.state);
-                        let SessionStatus::Connected(info) = &mut state.session_status else {
+                        let Some(info) = state.session_mut(session_id) else {
                             continue;
                         };
                         let Some(qualities) = &mut info.stream_qualities else {
@@ -1131,7 +1463,6 @@ pub(super) async fn engine_loop(
                         {
                             continue;
                         }
-
                         qualities.insert(display_id, quality);
                         let peer_ip = (!info.assisted).then(|| info.host_ip.clone());
                         drop(state);
@@ -1150,21 +1481,23 @@ pub(super) async fn engine_loop(
                         rt.notify(GuiWake::StateChanged);
                     }
                     EngineCommand::SetRemoteDisplayOpen {
+                        session_id,
                         display_id,
                         request_id,
                     } => {
-                        if let Some(sess) = &rt.active_session {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
                             let _ = sess.display_tx.send((display_id, request_id));
                         }
                     }
                     EngineCommand::SetRemoteDisplayConfig {
+                        session_id,
                         width,
                         height,
                         scale_percent,
                         restore_on_disconnect,
                         drag_wireframe,
                     } => {
-                        if let Some(sess) = &rt.active_session {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
                             let _ = sess.ctrl_tx.send(ControlMsg::SetDisplayConfig {
                                 width,
                                 height,
@@ -1174,12 +1507,10 @@ pub(super) async fn engine_loop(
                             });
                         }
                         if restore_on_disconnect.is_some() || drag_wireframe.is_some() {
-                            let mesh_ip = match &lock_unpoisoned(&rt.state).session_status {
-                                SessionStatus::Connected(info) if !info.assisted => {
-                                    Some(info.host_ip.clone())
-                                }
-                                _ => None,
-                            };
+                            let mesh_ip = lock_unpoisoned(&rt.state)
+                                .session(session_id)
+                                .filter(|info| !info.assisted)
+                                .map(|info| info.host_ip.clone());
                             if let Some(ip) = mesh_ip {
                                 peer_store::persist_display_prefs(
                                     &mut rt.config,
@@ -1191,17 +1522,16 @@ pub(super) async fn engine_loop(
                             }
                         }
                     }
-                    EngineCommand::RestoreRemoteDisplay => {
-                        if let Some(sess) = &rt.active_session {
+                    EngineCommand::RestoreRemoteDisplay(session_id) => {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
                             let _ = sess.ctrl_tx.send(ControlMsg::RestoreOriginalDisplay);
                         }
                     }
-                    EngineCommand::VirtualDisplayCommand(action) => {
-                        if let Some(sess) = &rt.active_session {
-                            let supports_sec = matches!(
-                                &lock_unpoisoned(&rt.state).session_status,
-                                SessionStatus::Connected(info) if info.supports_secondary_resolution
-                            );
+                    EngineCommand::VirtualDisplayCommand { session_id, action } => {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
+                            let supports_sec = lock_unpoisoned(&rt.state)
+                                .session(session_id)
+                                .is_some_and(|info| info.supports_secondary_resolution);
                             let wire_action = match action {
                                 VirtualDisplayAction::AddExtendedDisplayWithSize { .. }
                                     if !supports_sec =>
@@ -1216,13 +1546,14 @@ pub(super) async fn engine_loop(
                         }
                     }
                     EngineCommand::SetAutoExclusiveVirtualDisplay {
+                        session_id,
                         enabled,
                         width,
                         height,
                     } => {
                         let peer_info = {
                             let mut st = lock_unpoisoned(&rt.state);
-                            if let SessionStatus::Connected(info) = &mut st.session_status {
+                            if let Some(info) = st.session_mut(session_id) {
                                 if !info.assisted && !info.view_only {
                                     info.auto_exclusive_virtual_display = enabled;
                                     let should_enable_now = enabled
@@ -1260,7 +1591,7 @@ pub(super) async fn engine_loop(
                             );
                             rt.notify(GuiWake::StateChanged);
                             if should_enable_now {
-                                if let Some(sess) = &rt.active_session {
+                                if let Some(sess) = rt.sessions.get(&session_id) {
                                     let _ = sess.ctrl_tx.send(ControlMsg::VirtualDisplayCommand(
                                         VirtualDisplayAction::EnableExclusive { width, height },
                                     ));
@@ -1269,15 +1600,15 @@ pub(super) async fn engine_loop(
                         }
                     }
                     EngineCommand::SetSecondaryDisplayResolution {
+                        session_id,
                         display_id,
                         width,
                         height,
                     } => {
-                        if let Some(sess) = &rt.active_session {
-                            let supports_sec = matches!(
-                                &lock_unpoisoned(&rt.state).session_status,
-                                SessionStatus::Connected(info) if info.supports_secondary_resolution
-                            );
+                        if let Some(sess) = rt.sessions.get(&session_id) {
+                            let supports_sec = lock_unpoisoned(&rt.state)
+                                .session(session_id)
+                                .is_some_and(|info| info.supports_secondary_resolution);
                             if supports_sec && display_id >= 2 {
                                 let _ = sess.ctrl_tx.send(ControlMsg::SetMonitorResolution {
                                     display_id,
@@ -1287,29 +1618,28 @@ pub(super) async fn engine_loop(
                             }
                         }
                     }
-                    EngineCommand::SendSecureAttentionSequence => {
-                        if let Some(sess) = &rt.active_session {
+                    EngineCommand::SendSecureAttentionSequence(session_id) => {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
                             let _ = sess
                                 .ctrl_tx
                                 .send(ControlMsg::SendSecureAttentionSequence);
                         }
                     }
                     EngineCommand::SetRemotePrivacyConfig {
+                        session_id,
                         privacy_curtain,
                         auto_lock_on_disconnect,
                     } => {
-                        if let Some(sess) = &rt.active_session {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
                             let _ = sess.ctrl_tx.send(ControlMsg::SetPrivacyConfig {
                                 privacy_curtain,
                                 auto_lock_on_disconnect,
                             });
                         }
-                        let mesh_ip = match &lock_unpoisoned(&rt.state).session_status {
-                            SessionStatus::Connected(info) if !info.assisted => {
-                                Some(info.host_ip.clone())
-                            }
-                            _ => None,
-                        };
+                        let mesh_ip = lock_unpoisoned(&rt.state)
+                            .session(session_id)
+                            .filter(|info| !info.assisted)
+                            .map(|info| info.host_ip.clone());
                         if let Some(ip) = mesh_ip {
                             peer_store::persist_privacy_prefs(
                                 &mut rt.config,
@@ -1319,6 +1649,193 @@ pub(super) async fn engine_loop(
                                 auto_lock_on_disconnect,
                             );
                         }
+                    }
+                    EngineCommand::SetSessionAudio {
+                        session_id,
+                        remote_speaker_enabled,
+                        mute_host_speaker,
+                        local_speaker_muted,
+                        speaker_volume,
+                        local_output_device_id,
+                        mic_enabled,
+                        mic_muted,
+                        mic_gain,
+                        local_input_device_id,
+                        host_mic_device_id,
+                    } => {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
+                            // 远端被控音频设置（扬声器采集开关 / 被控端静音 / 虚拟麦接收开关与目标设备）
+                            if remote_speaker_enabled.is_some()
+                                || mute_host_speaker.is_some()
+                                || mic_enabled.is_some()
+                                || host_mic_device_id.is_some()
+                            {
+                                let _ = sess.ctrl_tx.send(ControlMsg::SetAudioConfig(
+                                    RemoteAudioConfig {
+                                        speaker_enabled: remote_speaker_enabled,
+                                        mute_host_speaker,
+                                        mic_enabled,
+                                        host_mic_target_id: host_mic_device_id
+                                            .as_ref()
+                                            .map(|opt| opt.clone().unwrap_or_default()),
+                                    },
+                                ));
+                            }
+                            // 本地主控音频流设置
+                            if let Some(m) = local_speaker_muted {
+                                let _ = sess.audio_tx.send(ViewerAudioCmd::SetSpeakerMuted(m));
+                            }
+                            if let Some(v) = speaker_volume {
+                                let _ = sess.audio_tx.send(ViewerAudioCmd::SetSpeakerVolume(v));
+                            }
+                            if let Some(dev) = local_output_device_id.clone() {
+                                let _ = sess.audio_tx.send(ViewerAudioCmd::SetOutputDevice(dev));
+                            }
+                            if let Some(en) = mic_enabled {
+                                let _ = sess.audio_tx.send(ViewerAudioCmd::SetMicEnabled(en));
+                            }
+                            if let Some(m) = mic_muted {
+                                let _ = sess.audio_tx.send(ViewerAudioCmd::SetMicMuted(m));
+                            }
+                            if let Some(g) = mic_gain {
+                                let _ = sess.audio_tx.send(ViewerAudioCmd::SetMicGain(g));
+                            }
+                            if let Some(dev) = local_input_device_id.clone() {
+                                let _ = sess.audio_tx.send(ViewerAudioCmd::SetInputDevice(dev));
+                            }
+                        }
+
+                        let mut mesh_ip = None;
+                        {
+                            let mut st = lock_unpoisoned(&rt.state);
+                            if let Some(info) = st.session_mut(session_id) {
+                                if let Some(m) = local_speaker_muted {
+                                    info.local_audio.local_speaker_muted = m;
+                                }
+                                if let Some(v) = speaker_volume {
+                                    info.local_audio.speaker_volume = v.min(150);
+                                }
+                                if let Some(dev) = local_output_device_id {
+                                    info.local_audio.output_device_id = dev;
+                                }
+                                if let Some(en) = mic_enabled {
+                                    info.local_audio.mic_enabled = en;
+                                }
+                                if let Some(m) = mic_muted {
+                                    info.local_audio.mic_muted = m;
+                                }
+                                if let Some(g) = mic_gain {
+                                    info.local_audio.mic_gain = g.min(200);
+                                }
+                                if let Some(dev) = local_input_device_id {
+                                    info.local_audio.input_device_id = dev;
+                                }
+                                if !info.assisted {
+                                    mesh_ip = Some(info.host_ip.clone());
+                                }
+                            }
+                        }
+                        if let Some(ip) = mesh_ip {
+                            if remote_speaker_enabled.is_some()
+                                || mute_host_speaker.is_some()
+                                || speaker_volume.is_some()
+                            {
+                                peer_store::persist_audio_prefs(
+                                    &mut rt.config,
+                                    &rt.state,
+                                    &ip,
+                                    remote_speaker_enabled,
+                                    mute_host_speaker,
+                                    speaker_volume,
+                                );
+                            }
+                        }
+                        rt.notify(GuiWake::StateChanged);
+                    }
+                    EngineCommand::InstallHostVirtualMic(session_id) => {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
+                            let _ = sess.ctrl_tx.send(ControlMsg::InstallVirtualMicDriver);
+                        }
+                    }
+                    EngineCommand::InstallLocalVirtualMic => {
+                        let already_busy = lock_unpoisoned(&rt.state).virtual_mic_busy;
+                        if !already_busy {
+                            {
+                                let mut st = lock_unpoisoned(&rt.state);
+                                st.virtual_mic_busy = true;
+                                st.toast = Some((
+                                    "正在下载并安装 VB-Cable 虚拟麦克风驱动（如弹出 UAC 请点「是」）..."
+                                        .to_string(),
+                                    false,
+                                ));
+                            }
+                            rt.notify(GuiWake::StateChanged);
+                            let st_c = rt.state.clone();
+                            let wake_c = rt.wake.clone();
+                            rt.bg_tasks.spawn(async move {
+                                let res =
+                                    crate::audio_driver_installer::install_virtual_mic_driver()
+                                        .await;
+                                let (caps, outs, ins) = tokio::task::spawn_blocking(|| {
+                                    (
+                                        probe_host_audio_capabilities(),
+                                        enumerate_playback_devices(),
+                                        enumerate_capture_devices(),
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|_| {
+                                    (
+                                        probe_host_audio_capabilities(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                    )
+                                });
+                                {
+                                    let mut st = lock_unpoisoned(&st_c);
+                                    st.virtual_mic_busy = false;
+                                    st.virtual_mic_ready = caps.virtual_mic_ready;
+                                    st.virtual_mic_device_name = caps.virtual_mic_device_name;
+                                    st.local_audio_outputs = outs;
+                                    st.local_audio_inputs = ins;
+                                    match res {
+                                        Ok(msg) => st.toast = Some((msg, false)),
+                                        Err(e) => {
+                                            st.toast = Some((
+                                                format!("安装虚拟麦克风驱动失败: {e:#}"),
+                                                true,
+                                            ))
+                                        }
+                                    }
+                                }
+                                (wake_c)(GuiWake::StateChanged);
+                            });
+                        }
+                    }
+                    EngineCommand::RefreshLocalAudioDevices => {
+                        let st_c = rt.state.clone();
+                        let wake_c = rt.wake.clone();
+                        rt.bg_tasks.spawn(async move {
+                            let (caps, outs, ins) = tokio::task::spawn_blocking(|| {
+                                (
+                                    probe_host_audio_capabilities(),
+                                    enumerate_playback_devices(),
+                                    enumerate_capture_devices(),
+                                )
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                (probe_host_audio_capabilities(), Vec::new(), Vec::new())
+                            });
+                            {
+                                let mut st = lock_unpoisoned(&st_c);
+                                st.virtual_mic_ready = caps.virtual_mic_ready;
+                                st.virtual_mic_device_name = caps.virtual_mic_device_name;
+                                st.local_audio_outputs = outs;
+                                st.local_audio_inputs = ins;
+                            }
+                            (wake_c)(GuiWake::StateChanged);
+                        });
                     }
                     EngineCommand::RememberSessionUiPrefs {
                         host_ip,
@@ -1335,26 +1852,32 @@ pub(super) async fn engine_loop(
                             rt.notify(GuiWake::StateChanged);
                         }
                     }
-                    EngineCommand::LockAndDisconnectRemote => {
-                        if let Some(sess) = &rt.active_session {
+                    EngineCommand::LockAndDisconnectRemote(session_id) => {
+                        if let Some(sess) = rt.sessions.get(&session_id) {
                             let target_sid = sess.session_id;
                             let _ = sess.ctrl_tx.send(ControlMsg::EndSessionAndLockNow);
                             let cmd_tx_c = cmd_tx.clone();
                             rt.bg_tasks.spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(320)).await;
-                                let _ = cmd_tx_c.send(EngineCommand::CancelSessionIfMatch(target_sid));
+                                let _ =
+                                    cmd_tx_c.send(EngineCommand::CancelSessionIfMatch(target_sid));
                             });
                             rt.set_toast("已通知远端锁定系统屏幕并结束远控", false);
                         }
                     }
                     EngineCommand::CancelSessionIfMatch(sid) => {
-                        if rt
-                            .active_session
-                            .as_ref()
-                            .is_some_and(|s| s.session_id == sid)
-                        {
-                            rt.cancel_or_disconnect_session().await;
+                        if rt.sessions.contains_key(&sid) {
+                            rt.disconnect_session(sid).await;
                         }
+                    }
+                    EngineCommand::DisconnectSession(sid) => {
+                        rt.disconnect_session(sid).await;
+                    }
+                    EngineCommand::DisconnectAllSessions => {
+                        rt.disconnect_all_sessions().await;
+                    }
+                    EngineCommand::CancelPendingConnect => {
+                        rt.cancel_pending_dial().await;
                     }
                     EngineCommand::InstallWindowsService => {
                         if rt.service_op_busy.swap(true, Ordering::AcqRel) {
@@ -1394,12 +1917,13 @@ pub(super) async fn engine_loop(
                         if rt.service_op_busy.swap(true, Ordering::AcqRel) {
                             continue;
                         }
-                        rt.cancel_or_disconnect_session().await;
+                        rt.disconnect_all_sessions().await;
                         rt.stop_host().await;
                         let busy_flag = rt.service_op_busy.clone();
                         let cmd_tx_c = cmd_tx.clone();
                         rt.bg_tasks.spawn(async move {
-                            let res = tokio::task::spawn_blocking(service::uninstall_service).await;
+                            let res =
+                                tokio::task::spawn_blocking(service::uninstall_service).await;
                             busy_flag.store(false, Ordering::Release);
                             let (installed_ok, toast) = match res {
                                 Ok(Ok(())) => (
@@ -1493,7 +2017,7 @@ pub(super) async fn engine_loop(
                                         Ok(minor) => {
                                             st.toast = Some((
                                                 format!(
-                                                    "Parsec 虚拟显示器驱动 (v0.{minor}) 已就绪！关显示器或无显示器时将自动启用虚拟屏"
+                                                    "Parsec 虚拟显示器驱动 (v0.{minor}) 已就绪！现已支持关屏自动虚拟屏与手机无线扩展副屏"
                                                 ),
                                                 false,
                                             ));
@@ -1589,25 +2113,19 @@ pub(super) async fn engine_loop(
                         }
                         if matches!(
                             lock_unpoisoned(&rt.state).share_status,
-                            ShareStatus::Connecting | ShareStatus::Active
+                            ShareStatus::Connecting
+                                | ShareStatus::Active
+                                | ShareStatus::ExtDisplayActive { .. }
                         ) {
-                            rt.set_toast("请先结束共享再安装更新", true);
+                            rt.set_toast("请先结束共享或手机副屏再安装更新", true);
                             continue;
                         }
                         rt.stop_assistance().await;
                         if rt.has_live_connected_session() {
-                            rt.set_toast("请先断开当前远控会话后再执行更新安装", true);
+                            rt.set_toast("请先断开所有远控会话后再执行更新安装", true);
                             continue;
                         }
-                        if rt.active_session.is_some()
-                            || !matches!(
-                                lock_unpoisoned(&rt.state).session_status,
-                                SessionStatus::Idle
-                            )
-                        {
-                            rt.cancel_or_disconnect_session().await;
-                            lock_unpoisoned(&rt.state).session_status = SessionStatus::Idle;
-                        }
+                        rt.cancel_pending_dial().await;
                         updater_svc::spawn_install_available_update(
                             &rt.bg_tasks,
                             rt.state.clone(),
@@ -1616,12 +2134,22 @@ pub(super) async fn engine_loop(
                             rt.config.update_mirror_prefix.clone(),
                         );
                     }
-                    EngineCommand::CancelOrDisconnect => {
-                        rt.cancel_or_disconnect_session().await;
-                    }
                     EngineCommand::DismissPasswordPrompt => {
-                        rt.reap_finished_session();
-                        lock_unpoisoned(&rt.state).session_status = SessionStatus::Idle;
+                        rt.reap_finished_sessions();
+                        let mut st = lock_unpoisoned(&rt.state);
+                        if matches!(st.pending_connect, Some(PendingConnectStatus::NeedPassword { .. })) {
+                            st.pending_connect = None;
+                        }
+                        drop(st);
+                        rt.notify(GuiWake::StateChanged);
+                    }
+                    EngineCommand::DismissHostBusy => {
+                        rt.reap_finished_sessions();
+                        let mut st = lock_unpoisoned(&rt.state);
+                        if matches!(st.pending_connect, Some(PendingConnectStatus::HostBusy { .. })) {
+                            st.pending_connect = None;
+                        }
+                        drop(st);
                         rt.notify(GuiWake::StateChanged);
                     }
                     EngineCommand::TrustPeerAndReconnect {
@@ -1630,14 +2158,14 @@ pub(super) async fn engine_loop(
                         view_only,
                     } => {
                         peer_store::clear_peer_fingerprint(&mut rt.config, &rt.state, &target_ip);
-                        rt.handle_connect_peer(target_name, target_ip, view_only, None)
+                        rt.handle_connect_peer(target_name, target_ip, view_only, None, false)
                             .await;
                     }
                     EngineCommand::DismissCertChanged => {
-                        rt.reap_finished_session();
+                        rt.reap_finished_sessions();
                         let mut st = lock_unpoisoned(&rt.state);
-                        if matches!(st.session_status, SessionStatus::CertChanged { .. }) {
-                            st.session_status = SessionStatus::Idle;
+                        if matches!(st.pending_connect, Some(PendingConnectStatus::CertChanged { .. })) {
+                            st.pending_connect = None;
                             drop(st);
                             rt.notify(GuiWake::StateChanged);
                         }
@@ -1667,7 +2195,7 @@ pub(super) async fn engine_loop(
                     EngineCommand::Shutdown => {
                         rt.stop_mobile().await;
                         rt.stop_assistance().await;
-                        rt.cancel_or_disconnect_session().await;
+                        rt.disconnect_all_sessions().await;
                         rt.stop_host().await;
                         rt.bg_tasks.close();
                         let _ = timeout(Duration::from_millis(600), rt.bg_tasks.wait()).await;
@@ -1687,7 +2215,7 @@ pub(super) async fn engine_loop(
 mod tests {
     use super::*;
     use crate::engine::viewer_session::{drive_display_windows, restore_stream_qualities};
-    use crate::engine::{ConnectedSessionInfo, NetworkTelemetry};
+    use crate::engine::{ConnectedSessionInfo, InputGateState, InputSender, NetworkTelemetry, ViewerAudioUiState};
     use anyhow::Result;
     use my_remote_media::cursor_capture::ResolvedCursor;
     use tokio::io::AsyncReadExt;
@@ -1769,16 +2297,15 @@ mod tests {
             state: Arc::new(Mutex::new(EngineUiSnapshot::new(cfg.clone()))),
             config: cfg,
             cmd_tx,
-            frames: Arc::new(Mutex::new(FrameBufferState::default())),
-            input_tx: Arc::new(RwLock::new(None)),
-            input_gate: Arc::new(InputGateState::new()),
-            clipboard_sync: Arc::new(Mutex::new(None)),
+            session_handles: Arc::new(RwLock::new(HashMap::new())),
+            focused_session: Arc::new(RwLock::new(None)),
             previews: Arc::new(super::super::PreviewHub::default()),
             wake: Arc::new(|_| {}),
             running_host: None,
             active_share: None,
             mobile: None,
-            active_session: None,
+            sessions: HashMap::new(),
+            pending_dial_id: None,
             next_session_id: 0,
             latest_peer_modes: Arc::new(Mutex::new(HashMap::new())),
             last_host_bind_attempt: Instant::now(),
@@ -1788,10 +2315,11 @@ mod tests {
         }
     }
 
-    fn connected_info() -> ConnectedSessionInfo {
+    fn connected_info(session_id: SessionId, ip: &str) -> ConnectedSessionInfo {
         ConnectedSessionInfo {
-            host_name: "peer".to_string(),
-            host_ip: "10.126.126.2".to_string(),
+            session_id,
+            host_name: format!("peer-{session_id}"),
+            host_ip: ip.to_string(),
             host_os: PlatformOs::Windows,
             desktop_size: (1920, 1080),
             view_only: false,
@@ -1806,6 +2334,9 @@ mod tests {
             display_state: None,
             privacy_state: None,
             virtual_display_state: None,
+            audio_state: None,
+            local_audio: ViewerAudioUiState::default(),
+            supports_audio: true,
             auto_exclusive_virtual_display: false,
             supports_secondary_resolution: true,
             monitors: Vec::new(),
@@ -1848,14 +2379,14 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             });
             let conn = client.connect(addr).await?;
-            let mut info = connected_info();
+            let mut info = connected_info(1, "10.126.126.2");
             info.monitors.push(RemoteMonitor {
                 id: 2,
                 width: 320,
                 height: 180,
             });
             let state = dummy_runtime().state;
-            lock_unpoisoned(&state).session_status = SessionStatus::Connected(info);
+            lock_unpoisoned(&state).sessions.push(info);
             let (requests, request_rx) = mpsc::unbounded_channel();
             let (events, mut events_rx) = mpsc::unbounded_channel();
             let notify = Arc::new(move |event| {
@@ -1863,6 +2394,7 @@ mod tests {
             });
             let driver = tokio::spawn(drive_display_windows(
                 conn,
+                1,
                 request_rx,
                 state.clone(),
                 notify,
@@ -1871,9 +2403,9 @@ mod tests {
                 requests.send((2, Some(ticket)))?;
                 while events_rx.recv().await.is_some() {
                     let snapshot = lock_unpoisoned(&state);
-                    let SessionStatus::Connected(info) = &snapshot.session_status else {
-                        panic!("session ended while switching displays");
-                    };
+                    let info = snapshot
+                        .session(1)
+                        .expect("session ended while switching displays");
                     if let Some(stream) = info
                         .display_streams
                         .get(&2)
@@ -1894,50 +2426,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finished_or_non_connected_session_never_blocks_update() {
+    async fn multi_host_sessions_disconnect_independently_and_reap_cleanly() {
         let mut rt = dummy_runtime();
 
-        let (cancel_tx, _cancel_rx) = watch::channel(false);
-        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
-        let finished_task = tokio::spawn(async {});
-        tokio::task::yield_now().await;
-        assert!(finished_task.is_finished());
-
-        rt.active_session = Some(ActiveSessionTask {
-            session_id: 1,
-            cancel_tx,
-            ctrl_tx,
-            display_tx: mpsc::unbounded_channel().0,
-            task: finished_task,
-        });
-        assert!(!rt.has_live_connected_session());
-        assert!(rt.active_session.is_none());
-
-        let (cancel_tx2, mut cancel_rx2) = watch::channel(false);
-        let (ctrl_tx2, _ctrl_rx2) = mpsc::unbounded_channel();
-        let pending_task = tokio::spawn(async move {
-            let _ = cancel_rx2.changed().await;
-        });
-        rt.active_session = Some(ActiveSessionTask {
-            session_id: 2,
-            cancel_tx: cancel_tx2,
-            ctrl_tx: ctrl_tx2,
-            display_tx: mpsc::unbounded_channel().0,
-            task: pending_task,
-        });
-        lock_unpoisoned(&rt.state).session_status = SessionStatus::Connecting {
-            target_name: "peer".to_string(),
-            target_ip: "10.126.126.2".to_string(),
-            stage: "dialing".to_string(),
-            stage_kind: ConnectStage::PunchingP2p,
-            assisted: false,
+        let spawn_dummy = |id: SessionId| {
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                let _ = cancel_rx.changed().await;
+            });
+            ActiveSessionTask {
+                session_id: id,
+                cancel_tx,
+                ctrl_tx: mpsc::unbounded_channel().0,
+                display_tx: mpsc::unbounded_channel().0,
+                audio_tx: mpsc::unbounded_channel().0,
+                task,
+            }
         };
-        assert!(!rt.has_live_connected_session());
 
-        lock_unpoisoned(&rt.state).session_status = SessionStatus::Connected(connected_info());
+        rt.sessions.insert(1, spawn_dummy(1));
+        rt.sessions.insert(2, spawn_dummy(2));
+        {
+            let mut st = lock_unpoisoned(&rt.state);
+            st.sessions.push(connected_info(1, "10.126.126.2"));
+            st.sessions.push(connected_info(2, "10.126.126.3"));
+        }
         assert!(rt.has_live_connected_session());
 
-        rt.cancel_or_disconnect_session().await;
+        // 断开会话 1 不应影响会话 2
+        rt.disconnect_session(1).await;
+        assert_eq!(rt.sessions.len(), 1);
+        assert!(rt.sessions.contains_key(&2));
+        assert!(lock_unpoisoned(&rt.state).session(1).is_none());
+        assert!(lock_unpoisoned(&rt.state).session(2).is_some());
+        assert!(rt.has_live_connected_session());
+
+        // 断开全部后彻底清空
+        rt.disconnect_all_sessions().await;
+        assert!(rt.sessions.is_empty());
+        assert!(lock_unpoisoned(&rt.state).sessions.is_empty());
         assert!(!rt.has_live_connected_session());
     }
 

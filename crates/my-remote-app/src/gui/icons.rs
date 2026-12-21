@@ -60,10 +60,14 @@ pub enum Icon {
     Moon,
     AutoTheme,
     Search,
+    VolumeOn,
+    VolumeOff,
+    MicOn,
+    MicOff,
 }
 
 impl Icon {
-    pub const COUNT: usize = 42;
+    pub const COUNT: usize = 46;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Monitor,
         Self::Windows,
@@ -107,6 +111,10 @@ impl Icon {
         Self::Moon,
         Self::AutoTheme,
         Self::Search,
+        Self::VolumeOn,
+        Self::VolumeOff,
+        Self::MicOn,
+        Self::MicOff,
     ];
 }
 
@@ -795,6 +803,45 @@ fn build_icon_canvas(icon: Icon) -> Canvas24 {
             }
             c.closed(&v);
             c.circle(12.0, 12.0, 3.0);
+        }
+        Icon::VolumeOn => {
+            // 扬声器轮廓 + 两道声波弧
+            c.closed(&[
+                (3.0, 9.2),
+                (7.2, 9.2),
+                (11.6, 5.2),
+                (11.6, 18.8),
+                (7.2, 14.8),
+                (3.0, 14.8),
+            ]);
+            c.arc(12.5, 12.0, 4.2, -45.0, 45.0);
+            c.arc(12.5, 12.0, 7.8, -48.0, 48.0);
+        }
+        Icon::VolumeOff => {
+            c.closed(&[
+                (3.0, 9.2),
+                (7.2, 9.2),
+                (11.6, 5.2),
+                (11.6, 18.8),
+                (7.2, 14.8),
+                (3.0, 14.8),
+            ]);
+            c.line(&[(15.5, 9.0), (21.0, 15.0)]);
+            c.line(&[(21.0, 9.0), (15.5, 15.0)]);
+        }
+        Icon::MicOn => {
+            // 胶囊话筒 + U 形底座 + 支架
+            c.rrect(9.0, 3.0, 15.0, 13.0, 3.0);
+            c.arc(12.0, 10.5, 6.2, 10.0, 170.0);
+            c.line(&[(12.0, 16.7), (12.0, 21.0)]);
+            c.line(&[(8.2, 21.0), (15.8, 21.0)]);
+        }
+        Icon::MicOff => {
+            c.rrect(9.0, 3.0, 15.0, 13.0, 3.0);
+            c.arc(12.0, 10.5, 6.2, 15.0, 165.0);
+            c.line(&[(12.0, 16.7), (12.0, 21.0)]);
+            c.line(&[(8.2, 21.0), (15.8, 21.0)]);
+            c.line(&[(3.5, 3.5), (20.5, 20.5)]);
         }
     }
     c

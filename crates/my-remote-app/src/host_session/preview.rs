@@ -6,6 +6,7 @@
 //!   Linux 支持 GNOME/KDE/XFCE/feh/nitrogen），锁屏或息屏时仍可正常返回壁纸；
 //! - 按 `(壁纸源指纹, 修改时间, 文件大小, 目标尺寸)` 缓存编码结果，壁纸未变更时零 I/O 毫秒级命中。
 
+use super::slot::HostSessionSlot;
 use super::HostAuthPolicy;
 use crate::config::{local_hostname, AppConfig};
 use anyhow::{ensure, Context, Result};
@@ -13,11 +14,11 @@ use my_remote_net::quic_transport::{QuicConnection, SendStream};
 use my_remote_proto::preview::fit_preview_size;
 use my_remote_proto::{
     write_framed_msg, DesktopPreviewRequest, DesktopPreviewResponse, DesktopPreviewStatus,
-    PlatformOs, DESKTOP_PREVIEW_PROTOCOL,
+    HostControlAction, HostControlRequest, HostControlResponse, HostControlStatus, PlatformOs,
+    DESKTOP_PREVIEW_PROTOCOL, HOST_CONTROL_PROTOCOL,
 };
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
-use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 const JPEG_QUALITY: u8 = 84;
@@ -52,11 +53,18 @@ pub(super) async fn serve_preview(
     mut tx: SendStream,
     request: DesktopPreviewRequest,
     auth: &HostAuthPolicy,
-    slot: &Semaphore,
+    slot: &HostSessionSlot,
 ) -> Result<()> {
     let host_name = local_hostname();
     let allow_preview = AppConfig::load_effective_for_host().allow_desktop_preview;
-    let response = match gate_preview(auth, &request, allow_preview, slot.available_permits() == 0) {
+    let active_ctrl = slot.active_client_name();
+    let response = match gate_preview(auth, &request, allow_preview, active_ctrl.is_some()) {
+        Err(DesktopPreviewStatus::InSession) => DesktopPreviewResponse::status_with_controller(
+            DesktopPreviewStatus::InSession,
+            None,
+            host_name,
+            active_ctrl,
+        ),
         Err(status) => DesktopPreviewResponse::status_only(status, None, host_name),
         Ok(()) => load_wallpaper_cached((request.max_width, request.max_height), host_name).await,
     };
@@ -71,6 +79,94 @@ pub(super) async fn serve_preview(
     tx.finish()?;
     let _ = timeout(Duration::from_secs(3), conn.closed()).await;
     Ok(())
+}
+
+/// 处理独立管理控制请求（如：不断开自己当前其他会话的情况下，单独断开占用目标主机的其他主控端）
+pub(super) async fn serve_host_control(
+    conn: &QuicConnection,
+    mut tx: SendStream,
+    request: HostControlRequest,
+    auth: &HostAuthPolicy,
+    slot: &HostSessionSlot,
+) -> Result<()> {
+    let auth_check = gate_host_control(auth, &request);
+    let response = match auth_check {
+        Err(status) => HostControlResponse::new(
+            status,
+            None,
+            match status {
+                HostControlStatus::NeedPassword => {
+                    Some("该主机已开启访问密码保护，请输入密码".into())
+                }
+                HostControlStatus::WrongPassword => Some("访问密码不正确".into()),
+                HostControlStatus::Unauthorized => Some("无权操作该主机".into()),
+                _ => None,
+            },
+        ),
+        Ok(()) => match request.action {
+            HostControlAction::DisconnectActiveController => {
+                let by = if request.client_name.trim().is_empty() {
+                    "其他设备".to_string()
+                } else {
+                    request.client_name.clone()
+                };
+                let reason = format!("设备「{by}」已主动断开了当前远控连接");
+                if let Some(prev) = slot.kick_active(by, reason).await {
+                    tracing::info!(
+                        "响应来自 {} ({}) 的独立断开指令，已断开原主控端「{}」",
+                        request.client_name,
+                        conn.remote_address(),
+                        prev
+                    );
+                    HostControlResponse::new(
+                        HostControlStatus::Ok,
+                        Some(prev.clone()),
+                        Some(format!("已断开「{prev}」的远控连接")),
+                    )
+                } else {
+                    HostControlResponse::new(
+                        HostControlStatus::NoActiveSession,
+                        None,
+                        Some("当前没有正在进行的远控会话".into()),
+                    )
+                }
+            }
+        },
+    };
+    write_framed_msg(&mut tx, &response).await?;
+    tx.finish()?;
+    let _ = timeout(Duration::from_secs(3), conn.closed()).await;
+    Ok(())
+}
+
+pub(super) fn gate_host_control(
+    auth: &HostAuthPolicy,
+    request: &HostControlRequest,
+) -> std::result::Result<(), HostControlStatus> {
+    if request.control_protocol != HOST_CONTROL_PROTOCOL {
+        return Err(HostControlStatus::Unauthorized);
+    }
+    let token = request.auth_token.as_str();
+    match auth {
+        HostAuthPolicy::Assistance(_) => Err(HostControlStatus::Unauthorized),
+        HostAuthPolicy::PairingCode(expected) => {
+            if token == expected {
+                Ok(())
+            } else {
+                Err(HostControlStatus::Unauthorized)
+            }
+        }
+        HostAuthPolicy::MeshTrusted {
+            network_token,
+            password_token,
+        } => match password_token {
+            None if token == network_token => Ok(()),
+            None => Err(HostControlStatus::Unauthorized),
+            Some(pw) if token == pw => Ok(()),
+            Some(_) if token == network_token => Err(HostControlStatus::NeedPassword),
+            Some(_) => Err(HostControlStatus::WrongPassword),
+        },
+    }
 }
 
 /// 纯逻辑鉴权与策略闸门（先鉴权，再判定本机策略与会话占用，避免向未授权方泄露状态）
@@ -150,6 +246,7 @@ async fn load_wallpaper_cached(max: (u32, u32), host_name: String) -> DesktopPre
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or_default(),
+                active_controller: None,
                 jpeg: image.jpeg,
             };
             *cache = Some(CachedPreview {

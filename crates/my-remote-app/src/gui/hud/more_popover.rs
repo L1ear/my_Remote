@@ -75,7 +75,7 @@ pub(super) fn render_more_popover(
                     .on_hover_text("释放远端所有可能卡住的修饰键与按键")
                     .clicked()
                     {
-                        engine.send_input(InputEvent::ReleaseAll);
+                        engine.send_input(info.session_id, InputEvent::ReleaseAll);
                         ui_state.hud.release_flash_until = now + 0.9;
                         ui.ctx().request_repaint_after(Duration::from_millis(950));
                     }
@@ -94,9 +94,12 @@ pub(super) fn render_more_popover(
                     {
                         let next = !info.view_only;
                         if next {
-                            engine.send_input(InputEvent::ReleaseAll);
+                            engine.send_input(info.session_id, InputEvent::ReleaseAll);
                         }
-                        engine.send(EngineCommand::SetViewOnly(next));
+                        engine.send(EngineCommand::SetViewOnly {
+                            session_id: info.session_id,
+                            view_only: next,
+                        });
                     }
                 });
 
@@ -121,7 +124,7 @@ pub(super) fn render_more_popover(
                     .clicked()
                         && can_cad
                     {
-                        engine.send(EngineCommand::SendSecureAttentionSequence);
+                        engine.send(EngineCommand::SendSecureAttentionSequence(info.session_id));
                         ui_state.hud.set_popover(HudPopover::More, false);
                     }
 

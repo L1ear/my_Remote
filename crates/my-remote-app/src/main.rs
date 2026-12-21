@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod assistance;
+mod audio_driver_installer;
 mod autostart;
 mod clipboard;
 mod config;

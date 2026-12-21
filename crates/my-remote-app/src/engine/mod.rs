@@ -1,13 +1,16 @@
 //! 统一后台引擎子系统 (`engine/`)
 //!
 //! 职责拆分：
-//! - `mod.rs`：公共类型（`EngineHandle`、`EngineCommand`、`EngineUiSnapshot`、`InputSender`、`InputGateState`、`ConnectStage`）与无毒锁工具；
-//! - `runtime.rs`：`EngineRuntime` 非阻塞主事件循环与 `TaskTracker` 后台任务生命周期监管；
-//! - `host_svc.rs`：系统服务状态轮询（卸载至 `spawn_blocking`）、外部网卡检测与本地被控服务端生命周期；
-//! - `viewer_session.rs`：QUIC Happy-Eyeballs 竞速拨号、受监管控制流、高可靠输入流、多副屏与硬件解码管线；
+//! - `mod.rs`：公共类型（`SessionId`、`SessionHandles`、`EngineHandle`、`EngineCommand`、`EngineUiSnapshot`、`PendingConnectStatus`、`ViewerAudioUiState`）；
+//! - `runtime.rs`：`EngineRuntime` 非阻塞主事件循环、多设备并发会话调度与 `TaskTracker` 后台任务生命周期监管；
+//! - `host_svc.rs`：系统服务状态轮询、外部网卡检测与本地被控服务端生命周期（含本机主动踢出远控）；
+//! - `viewer_session.rs`：QUIC Happy-Eyeballs 竞速拨号、抢占接管、多副屏、远程双向音频与硬件解码管线；
+//! - `audio_client.rs`：主控端双向远程音频流（扬声器播放 + 本地麦克风采集上行）；
 //! - `peer_store.rs`：权威配置补丁 (`WebConfigDraft`)、设备偏好记忆与离线/在线节点合并；
+//! - `preview.rs`：壁纸预览拉取与独立主机断开控制通道；
 //! - `updater_svc.rs`：受 `TaskTracker` 监管的自动更新检查与原子热替换编排。
 
+mod audio_client;
 mod host_svc;
 mod peer_store;
 mod preview;
@@ -20,6 +23,9 @@ use crate::config::{AppConfig, ScaleMode};
 use crate::gui::ipc::WebConfigDraft;
 use crate::service::{self, WindowsServiceState};
 use crate::updater::UpdateStatus;
+use my_remote_media::audio::{
+    enumerate_capture_devices, enumerate_playback_devices, probe_host_audio_capabilities,
+};
 use my_remote_media::cursor_capture::ResolvedCursor;
 use my_remote_media::tile_codec::Tile444Decoder;
 use my_remote_media::video_codec::Nv12Frame;
@@ -34,9 +40,12 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+pub use preview::{DesktopPreviewUpdate, PreviewHub};
 #[cfg(test)]
 pub(crate) use viewer_session::{compute_packet_loss_pct, smooth_jitter_ms};
-pub use preview::{DesktopPreviewUpdate, PreviewHub};
+
+/// 单条远控会话唯一标识（支持同时连接多台不同主机）
+pub type SessionId = u64;
 
 #[inline]
 pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -57,10 +66,14 @@ pub(crate) fn write_unpoisoned<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 #[derive(Debug, Clone, Copy)]
 pub enum GuiWake {
     StateChanged,
-    VideoFrame(Option<u32>),
+    VideoFrame {
+        session_id: SessionId,
+        display_id: Option<u32>,
+    },
     WebIpc,
     FileTransferUpdated,
-    OpenFileTransfer,
+    OpenFileTransfer(SessionId),
+    FocusSessionWindow(SessionId),
     #[cfg(windows)]
     SyncHubDpi,
     ToggleFullscreen,
@@ -84,7 +97,13 @@ pub struct InputSender {
 }
 
 impl InputSender {
-    pub fn channel(move_capacity: usize) -> (Self, mpsc::Receiver<InputEvent>, mpsc::UnboundedReceiver<InputEvent>) {
+    pub fn channel(
+        move_capacity: usize,
+    ) -> (
+        Self,
+        mpsc::Receiver<InputEvent>,
+        mpsc::UnboundedReceiver<InputEvent>,
+    ) {
         let (move_tx, move_rx) = mpsc::channel(move_capacity);
         let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
         (
@@ -132,6 +151,7 @@ impl InputGateState {
         self.view_only.store(view_only, Ordering::Release);
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
@@ -140,6 +160,48 @@ impl InputGateState {
     #[inline]
     pub fn can_send_input(&self) -> bool {
         self.connected.load(Ordering::Acquire) && !self.view_only.load(Ordering::Acquire)
+    }
+}
+
+/// 单条远控会话的高频热路径句柄集（每台已连主机独立持有，零跨会话争用）
+pub struct SessionHandles {
+    pub frames: Arc<Mutex<FrameBufferState>>,
+    pub input_tx: Arc<RwLock<Option<InputSender>>>,
+    pub input_gate: Arc<InputGateState>,
+    pub clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
+}
+
+impl SessionHandles {
+    pub fn new() -> Self {
+        Self {
+            frames: Arc::new(Mutex::new(FrameBufferState::default())),
+            input_tx: Arc::new(RwLock::new(None)),
+            input_gate: Arc::new(InputGateState::new()),
+            clipboard_sync: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[inline]
+    pub fn can_send_input(&self) -> bool {
+        self.input_gate.can_send_input()
+    }
+
+    pub fn send_input(&self, ev: InputEvent) {
+        if let Some(tx) = read_unpoisoned(&self.input_tx).as_ref() {
+            tx.send(ev);
+        }
+    }
+
+    pub fn sync_clipboard_now(&self) {
+        if let Some(cb) = lock_unpoisoned(&self.clipboard_sync).as_ref() {
+            cb.trigger_immediate_sync();
+        }
+    }
+}
+
+impl Default for SessionHandles {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -269,7 +331,37 @@ pub struct NetworkTelemetry {
     pub host_loss_reported: bool,
 }
 
-/// 结构化建连阶段枚举（彻底消除 `gui/ipc.rs` 对中文提示文案做子串猜测）
+/// 主控端本地音频会话状态（与被控端 `RemoteAudioState` 配合呈现 UU 风格远程音频面板）
+#[derive(Debug, Clone)]
+pub struct ViewerAudioUiState {
+    pub local_speaker_muted: bool,
+    pub speaker_volume: u8,
+    pub output_device_id: Option<String>,
+    pub mic_enabled: bool,
+    pub mic_muted: bool,
+    pub mic_gain: u8,
+    pub input_device_id: Option<String>,
+    pub speaker_level: f32,
+    pub mic_level: f32,
+}
+
+impl Default for ViewerAudioUiState {
+    fn default() -> Self {
+        Self {
+            local_speaker_muted: false,
+            speaker_volume: 100,
+            output_device_id: None,
+            mic_enabled: false,
+            mic_muted: false,
+            mic_gain: 100,
+            input_device_id: None,
+            speaker_level: 0.0,
+            mic_level: 0.0,
+        }
+    }
+}
+
+/// 结构化建连阶段枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectStage {
     #[default]
@@ -295,6 +387,7 @@ impl ConnectStage {
 
 #[derive(Debug, Clone)]
 pub struct ConnectedSessionInfo {
+    pub session_id: SessionId,
     pub host_name: String,
     pub host_ip: String,
     pub host_os: PlatformOs,
@@ -311,6 +404,9 @@ pub struct ConnectedSessionInfo {
     pub display_state: Option<RemoteDisplayState>,
     pub privacy_state: Option<RemotePrivacyState>,
     pub virtual_display_state: Option<RemoteVirtualDisplayState>,
+    pub audio_state: Option<RemoteAudioState>,
+    pub local_audio: ViewerAudioUiState,
+    pub supports_audio: bool,
     pub auto_exclusive_virtual_display: bool,
     pub supports_secondary_resolution: bool,
     pub monitors: Vec<RemoteMonitor>,
@@ -321,10 +417,11 @@ pub struct ConnectedSessionInfo {
     pub file_transfer: Option<crate::file_transfer::Client>,
 }
 
+/// 正在拨号 / 待验证 / 冲突抢占的前置连接状态（独立于已连会话列表，允许已连多台主机的同时继续连下一台）
 #[derive(Debug, Clone)]
-pub enum SessionStatus {
-    Idle,
+pub enum PendingConnectStatus {
     Connecting {
+        session_id: SessionId,
         target_name: String,
         target_ip: String,
         stage: String,
@@ -335,6 +432,7 @@ pub enum SessionStatus {
         target_name: String,
         target_ip: String,
         view_only: bool,
+        force_takeover: bool,
         error: Option<String>,
     },
     CertChanged {
@@ -342,7 +440,14 @@ pub enum SessionStatus {
         target_ip: String,
         view_only: bool,
     },
-    Connected(ConnectedSessionInfo),
+    /// 目标主机当前已被另一台设备远控，供用户选择「断开并接管」或「仅断开对方」
+    HostBusy {
+        target_name: String,
+        target_ip: String,
+        view_only: bool,
+        occupied_by: String,
+        access_password: Option<String>,
+    },
 }
 
 /// 供 GUI 零阻塞读取的完整前端状态快照
@@ -356,12 +461,20 @@ pub struct EngineUiSnapshot {
     pub autostart_enabled: bool,
     pub vdd_status: VirtualDisplayDriverStatus,
     pub vdd_busy: bool,
+    pub virtual_mic_ready: bool,
+    pub virtual_mic_device_name: Option<String>,
+    pub virtual_mic_busy: bool,
+    pub local_audio_outputs: Vec<AudioDeviceInfo>,
+    pub local_audio_inputs: Vec<AudioDeviceInfo>,
     pub mesh_status: MeshStatus,
     pub host_status: HostServiceStatus,
     pub share_status: ShareStatus,
     pub mobile: crate::mobile_remote::MobileSnapshot,
     pub peers: Vec<PeerCardModel>,
-    pub session_status: SessionStatus,
+    /// 所有同时连接中的远控会话（每台主机对应独立原生远控窗口）
+    pub sessions: Vec<ConnectedSessionInfo>,
+    /// 当前正在发起的连接/验证/接管确认状态
+    pub pending_connect: Option<PendingConnectStatus>,
     pub toast: Option<(String, bool)>,
     pub last_doctor_summary: Option<String>,
     pub update_status: UpdateStatus,
@@ -384,6 +497,9 @@ impl EngineUiSnapshot {
                 protos: Vec::new(),
             })
             .collect();
+        let host_audio = probe_host_audio_capabilities();
+        let local_audio_outputs = enumerate_playback_devices();
+        let local_audio_inputs = enumerate_capture_devices();
         Self {
             config,
             is_elevated: is_process_elevated(),
@@ -392,17 +508,37 @@ impl EngineUiSnapshot {
             autostart_enabled: crate::autostart::is_enabled(),
             vdd_status: win_vdd::query_driver_status(),
             vdd_busy: false,
+            virtual_mic_ready: host_audio.virtual_mic_ready,
+            virtual_mic_device_name: host_audio.virtual_mic_device_name,
+            virtual_mic_busy: false,
+            local_audio_outputs,
+            local_audio_inputs,
             mesh_status: MeshStatus::Stopped,
             host_status: HostServiceStatus::Off,
             share_status: ShareStatus::Idle,
             mobile: Default::default(),
             peers,
-            session_status: SessionStatus::Idle,
+            sessions: Vec::new(),
+            pending_connect: None,
             toast: None,
             last_doctor_summary: None,
             update_status: UpdateStatus::Idle,
             exit_for_update: false,
         }
+    }
+
+    pub fn session(&self, id: SessionId) -> Option<&ConnectedSessionInfo> {
+        self.sessions.iter().find(|s| s.session_id == id)
+    }
+
+    pub fn session_mut(&mut self, id: SessionId) -> Option<&mut ConnectedSessionInfo> {
+        self.sessions.iter_mut().find(|s| s.session_id == id)
+    }
+
+    pub fn session_by_ip(&self, ip: &str) -> Option<&ConnectedSessionInfo> {
+        self.sessions
+            .iter()
+            .find(|s| !s.assisted && s.host_ip == ip)
     }
 }
 
@@ -421,59 +557,103 @@ pub enum EngineCommand {
         target_ip: String,
         view_only: bool,
         access_password: Option<String>,
+        force_takeover: bool,
     },
+    /// 仅断开占用目标主机的另一台主控端（不发起自身远控）
+    DisconnectRemoteController {
+        target_name: String,
+        target_ip: String,
+        access_password: Option<String>,
+    },
+    /// 在本机（被控端）主动断开当前正在控制本机的远端设备
+    DisconnectLocalIncoming,
     StartAssistance,
     StartLanPairing,
     StartMobilePairing,
     ApproveMobile,
     CancelMobile,
     RevokeMobile { id: String },
+    StartLanExtendedDisplay,
     AllowAssistance,
     StopAssistance,
     ConnectAssistance(String),
-    SetViewOnly(bool),
-    SetColorMode(ColorMode),
+    SetViewOnly {
+        session_id: SessionId,
+        view_only: bool,
+    },
+    SetColorMode {
+        session_id: SessionId,
+        mode: ColorMode,
+    },
     SetStreamQuality {
+        session_id: SessionId,
         display_id: u32,
         bitrate_mbps: Option<u8>,
         max_fps: Option<u8>,
     },
     SetRemoteDisplayOpen {
+        session_id: SessionId,
         display_id: u32,
         request_id: Option<u64>,
     },
     SetRemoteDisplayConfig {
+        session_id: SessionId,
         width: Option<u32>,
         height: Option<u32>,
         scale_percent: Option<u32>,
         restore_on_disconnect: Option<bool>,
         drag_wireframe: Option<bool>,
     },
-    RestoreRemoteDisplay,
-    VirtualDisplayCommand(VirtualDisplayAction),
+    RestoreRemoteDisplay(SessionId),
+    VirtualDisplayCommand {
+        session_id: SessionId,
+        action: VirtualDisplayAction,
+    },
     SetAutoExclusiveVirtualDisplay {
+        session_id: SessionId,
         enabled: bool,
         width: Option<u32>,
         height: Option<u32>,
     },
     SetSecondaryDisplayResolution {
+        session_id: SessionId,
         display_id: u32,
         width: u32,
         height: u32,
     },
-    SendSecureAttentionSequence,
+    SendSecureAttentionSequence(SessionId),
     SetRemotePrivacyConfig {
+        session_id: SessionId,
         privacy_curtain: Option<bool>,
         auto_lock_on_disconnect: Option<bool>,
     },
+    SetSessionAudio {
+        session_id: SessionId,
+        remote_speaker_enabled: Option<bool>,
+        mute_host_speaker: Option<bool>,
+        local_speaker_muted: Option<bool>,
+        speaker_volume: Option<u8>,
+        local_output_device_id: Option<Option<String>>,
+        mic_enabled: Option<bool>,
+        mic_muted: Option<bool>,
+        mic_gain: Option<u8>,
+        local_input_device_id: Option<Option<String>>,
+        host_mic_device_id: Option<Option<String>>,
+    },
+    InstallHostVirtualMic(SessionId),
+    InstallLocalVirtualMic,
+    RefreshLocalAudioDevices,
     RememberSessionUiPrefs {
         host_ip: String,
         scale_mode: Option<ScaleMode>,
         capture_hotkeys: Option<bool>,
     },
-    LockAndDisconnectRemote,
+    LockAndDisconnectRemote(SessionId),
     /// [内部] 带会话代际号的条件断开（防 320ms 锁屏宽限计时器误杀新建立的会话）
-    CancelSessionIfMatch(u64),
+    CancelSessionIfMatch(SessionId),
+    DisconnectSession(SessionId),
+    DisconnectAllSessions,
+    CancelPendingConnect,
     InstallWindowsService,
     UninstallWindowsService,
     SetAutostart(bool),
@@ -481,8 +661,8 @@ pub enum EngineCommand {
     UninstallVirtualDisplayDriver,
     CheckForUpdates { manual: bool },
     InstallAvailableUpdate,
-    CancelOrDisconnect,
     DismissPasswordPrompt,
+    DismissHostBusy,
     TrustPeerAndReconnect {
         target_name: String,
         target_ip: String,
@@ -510,10 +690,8 @@ pub enum EngineCommand {
 pub struct EngineHandle {
     pub cmd_tx: mpsc::UnboundedSender<EngineCommand>,
     pub state: Arc<Mutex<EngineUiSnapshot>>,
-    pub frames: Arc<Mutex<FrameBufferState>>,
-    pub input_tx: Arc<RwLock<Option<InputSender>>>,
-    pub input_gate: Arc<InputGateState>,
-    pub clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>>,
+    pub session_handles: Arc<RwLock<HashMap<SessionId, Arc<SessionHandles>>>>,
+    focused_session: Arc<RwLock<Option<(SessionId, Arc<SessionHandles>)>>>,
     pub previews: Arc<PreviewHub>,
     shutdown_done: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -527,33 +705,55 @@ impl EngineHandle {
         lock_unpoisoned(&self.state).clone()
     }
 
-    /// 零锁、零克隆判定当前是否处于可写入键鼠输入的已连会话状态（专供 500–1000Hz `CursorMoved` 热路径）
-    #[inline]
-    pub fn can_send_input_fast(&self) -> bool {
-        self.input_gate.can_send_input()
+    pub fn handles_for(&self, session_id: SessionId) -> Option<Arc<SessionHandles>> {
+        read_unpoisoned(&self.session_handles)
+            .get(&session_id)
+            .cloned()
     }
 
-    /// 零锁判定当前是否已建立远控连接
-    #[inline]
-    pub fn is_connected_fast(&self) -> bool {
-        self.input_gate.is_connected()
+    /// 切换当前聚焦的远控会话（供 Windows 低级键盘钩子精准路由热键，同时避免多会话剪贴板相互回声）
+    pub fn set_focused_session(&self, session_id: Option<SessionId>) {
+        let next = session_id.and_then(|id| self.handles_for(id).map(|h| (id, h)));
+        *write_unpoisoned(&self.focused_session) = next;
     }
 
-    pub fn send_input(&self, ev: InputEvent) {
-        let guard = read_unpoisoned(&self.input_tx);
-        if let Some(tx) = guard.as_ref() {
-            tx.send(ev);
+    /// 零锁、零快照克隆判定指定会话是否可写入键鼠输入
+    #[inline]
+    pub fn can_send_input_for(&self, session_id: SessionId) -> bool {
+        read_unpoisoned(&self.session_handles)
+            .get(&session_id)
+            .is_some_and(|h| h.can_send_input())
+    }
+
+    pub fn send_input(&self, session_id: SessionId, ev: InputEvent) {
+        if let Some(h) = read_unpoisoned(&self.session_handles).get(&session_id) {
+            h.send_input(ev);
         }
     }
 
-    pub fn sync_clipboard_now(&self) {
-        let guard = lock_unpoisoned(&self.clipboard_sync);
-        if let Some(cb) = guard.as_ref() {
-            cb.trigger_immediate_sync();
+    /// 构造专供 Windows 低级键盘钩子热路径使用的无阻塞转发闭包（仅 `try_read` 绝不阻塞回调线程）
+    pub fn focused_input_callback(&self) -> Arc<dyn Fn(InputEvent) + Send + Sync> {
+        let slot = self.focused_session.clone();
+        Arc::new(move |ev| {
+            if let Ok(guard) = slot.try_read() {
+                if let Some((_, h)) = guard.as_ref() {
+                    if let Ok(tx_guard) = h.input_tx.try_read() {
+                        if let Some(tx) = tx_guard.as_ref() {
+                            tx.send(ev);
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    pub fn sync_clipboard_for(&self, session_id: SessionId) {
+        if let Some(h) = read_unpoisoned(&self.session_handles).get(&session_id) {
+            h.sync_clipboard_now();
         }
     }
 
-    /// 发送 `Shutdown` 并限时等待后台引擎完成会话/被控端优雅收尾（防止 `main()` 直接丢弃 Tokio Runtime 造成硬切）
+    /// 发送 `Shutdown` 并限时等待后台引擎完成全部会话/被控端优雅收尾
     pub fn shutdown_and_wait(&self, max_wait: Duration) {
         let _ = self.cmd_tx.send(EngineCommand::Shutdown);
         let (lock, cvar) = &*self.shutdown_done;
@@ -576,17 +776,21 @@ impl EngineHandle {
     #[cfg(test)]
     pub fn for_test(snap: EngineUiSnapshot) -> Self {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let gate = Arc::new(InputGateState::new());
-        if let SessionStatus::Connected(info) = &snap.session_status {
-            gate.set_connected(info.view_only);
+        let mut map = HashMap::new();
+        for info in &snap.sessions {
+            let h = Arc::new(SessionHandles::new());
+            h.input_gate.set_connected(info.view_only);
+            map.insert(info.session_id, h);
         }
+        let first_focus = snap
+            .sessions
+            .first()
+            .and_then(|s| map.get(&s.session_id).map(|h| (s.session_id, Arc::clone(h))));
         Self {
             cmd_tx,
             state: Arc::new(Mutex::new(snap)),
-            frames: Arc::new(Mutex::new(FrameBufferState::default())),
-            input_tx: Arc::new(RwLock::new(None)),
-            input_gate: gate,
-            clipboard_sync: Arc::new(Mutex::new(None)),
+            session_handles: Arc::new(RwLock::new(map)),
+            focused_session: Arc::new(RwLock::new(first_focus)),
             previews: Arc::new(PreviewHub::default()),
             shutdown_done: Arc::new((Mutex::new(true), Condvar::new())),
         }
@@ -600,11 +804,10 @@ pub fn spawn_engine(
 ) -> EngineHandle {
     let config = AppConfig::load();
     let state = Arc::new(Mutex::new(EngineUiSnapshot::new(config.clone())));
-    let frames = Arc::new(Mutex::new(FrameBufferState::default()));
-    let input_tx: Arc<RwLock<Option<InputSender>>> = Arc::new(RwLock::new(None));
-    let input_gate = Arc::new(InputGateState::new());
-    let clipboard_sync: Arc<Mutex<Option<Arc<crate::clipboard::ClipboardSyncHandle>>>> =
-        Arc::new(Mutex::new(None));
+    let session_handles: Arc<RwLock<HashMap<SessionId, Arc<SessionHandles>>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    let focused_session: Arc<RwLock<Option<(SessionId, Arc<SessionHandles>)>>> =
+        Arc::new(RwLock::new(None));
     let shutdown_done = Arc::new((Mutex::new(false), Condvar::new()));
     let previews = Arc::new(PreviewHub::default());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -612,10 +815,8 @@ pub fn spawn_engine(
     let handle = EngineHandle {
         cmd_tx: cmd_tx.clone(),
         state: state.clone(),
-        frames: frames.clone(),
-        input_tx: input_tx.clone(),
-        input_gate: input_gate.clone(),
-        clipboard_sync: clipboard_sync.clone(),
+        session_handles: session_handles.clone(),
+        focused_session: focused_session.clone(),
         previews: previews.clone(),
         shutdown_done: shutdown_done.clone(),
     };
@@ -625,10 +826,8 @@ pub fn spawn_engine(
         cmd_rx,
         cmd_tx,
         state,
-        frames,
-        input_tx,
-        input_gate,
-        clipboard_sync,
+        session_handles,
+        focused_session,
         previews,
         shutdown_done,
         wake_fn,

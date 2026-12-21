@@ -94,6 +94,7 @@ pub(super) fn render_display_popover(
                         .clicked()
                         {
                             engine.send(EngineCommand::SetStreamQuality {
+                                session_id: info.session_id,
                                 display_id,
                                 bitrate_mbps: Some(bitrate_mbps),
                                 max_fps: None,
@@ -113,6 +114,7 @@ pub(super) fn render_display_popover(
                         .clicked()
                         {
                             engine.send(EngineCommand::SetStreamQuality {
+                                session_id: info.session_id,
                                 display_id,
                                 bitrate_mbps: None,
                                 max_fps: Some(max_fps),
@@ -141,6 +143,7 @@ pub(super) fn render_display_popover(
                                     && !already
                                 {
                                     engine.send(EngineCommand::SetSecondaryDisplayResolution {
+                                        session_id: info.session_id,
                                         display_id: sec_id,
                                         width: mw,
                                         height: mh,
@@ -172,6 +175,7 @@ pub(super) fn render_display_popover(
                             let active = cur_w == pw && cur_h == ph;
                             if compact_pill_btn(ui, lbl, active, CYAN()).clicked() && !active {
                                 engine.send(EngineCommand::SetSecondaryDisplayResolution {
+                                    session_id: info.session_id,
                                     display_id: sec_id,
                                     width: pw,
                                     height: ph,
@@ -236,7 +240,7 @@ fn render_primary_display_section(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if is_modified && compact_pill_btn(ui, "恢复原设置", false, AMBER()).clicked() {
-                engine.send(EngineCommand::RestoreRemoteDisplay);
+                engine.send(EngineCommand::RestoreRemoteDisplay(info.session_id));
             }
             if let Some((mw, mh)) = local_monitor_px {
                 let label = format!("适配本机 {mw}×{mh}");
@@ -249,14 +253,16 @@ fn render_primary_display_section(
                             format!("当前显示器不支持 {mw}×{mh}，正在自动切换至虚拟屏..."),
                             NoticeSeverity::Info,
                         );
-                        engine.send(EngineCommand::VirtualDisplayCommand(
-                            VirtualDisplayAction::EnableExclusive {
+                        engine.send(EngineCommand::VirtualDisplayCommand {
+                            session_id: info.session_id,
+                            action: VirtualDisplayAction::EnableExclusive {
                                 width: Some(mw),
                                 height: Some(mh),
                             },
-                        ));
+                        });
                     } else {
                         engine.send(EngineCommand::SetRemoteDisplayConfig {
+                            session_id: info.session_id,
                             width: Some(mw),
                             height: Some(mh),
                             scale_percent: None,
@@ -325,6 +331,7 @@ fn render_primary_display_section(
                                 );
                             }
                             engine.send(EngineCommand::SetRemoteDisplayConfig {
+                                session_id: info.session_id,
                                 width: Some(m.width),
                                 height: Some(m.height),
                                 scale_percent: None,
@@ -361,6 +368,7 @@ fn render_primary_display_section(
                 let txt = format!("{sc}%");
                 if compact_pill_btn(ui, &txt, active, CYAN()).clicked() && !active {
                     engine.send(EngineCommand::SetRemoteDisplayConfig {
+                        session_id: info.session_id,
                         width: None,
                         height: None,
                         scale_percent: Some(sc),
@@ -387,6 +395,7 @@ fn render_primary_display_section(
     .changed()
     {
         engine.send(EngineCommand::SetRemoteDisplayConfig {
+            session_id: info.session_id,
             width: None,
             height: None,
             scale_percent: None,
@@ -407,6 +416,7 @@ fn render_primary_display_section(
         .changed()
         {
             engine.send(EngineCommand::SetRemoteDisplayConfig {
+                session_id: info.session_id,
                 width: None,
                 height: None,
                 scale_percent: None,
@@ -490,9 +500,10 @@ fn render_virtual_display_section(
                     "在远端一键安装虚拟屏驱动"
                 };
                 if compact_pill_btn(ui, label, !vdd.driver_installing, ACCENT_TEXT()).clicked() {
-                    engine.send(EngineCommand::VirtualDisplayCommand(
-                        VirtualDisplayAction::InstallDriver,
-                    ));
+                    engine.send(EngineCommand::VirtualDisplayCommand {
+                        session_id: info.session_id,
+                        action: VirtualDisplayAction::InstallDriver,
+                    });
                 }
             });
         }
@@ -520,16 +531,18 @@ fn render_virtual_display_section(
             );
             if r_excl.clicked() {
                 if is_exclusive {
-                    engine.send(EngineCommand::VirtualDisplayCommand(
-                        VirtualDisplayAction::DisableAll,
-                    ));
+                    engine.send(EngineCommand::VirtualDisplayCommand {
+                        session_id: info.session_id,
+                        action: VirtualDisplayAction::DisableAll,
+                    });
                 } else {
-                    engine.send(EngineCommand::VirtualDisplayCommand(
-                        VirtualDisplayAction::EnableExclusive {
+                    engine.send(EngineCommand::VirtualDisplayCommand {
+                        session_id: info.session_id,
+                        action: VirtualDisplayAction::EnableExclusive {
                             width: local_monitor_px.map(|(w, _)| w),
                             height: local_monitor_px.map(|(_, h)| h),
                         },
-                    ));
+                    });
                 }
             }
             widgets::tip(
@@ -541,12 +554,13 @@ fn render_virtual_display_section(
             ui.add_enabled_ui(can_add_ext, |ui| {
                 let r_add = compact_pill_btn(ui, "+ 虚拟副屏", false, CYAN());
                 if r_add.clicked() {
-                    engine.send(EngineCommand::VirtualDisplayCommand(
-                        VirtualDisplayAction::AddExtendedDisplayWithSize {
+                    engine.send(EngineCommand::VirtualDisplayCommand {
+                        session_id: info.session_id,
+                        action: VirtualDisplayAction::AddExtendedDisplayWithSize {
                             width: local_monitor_px.map(|(w, _)| w),
                             height: local_monitor_px.map(|(_, h)| h),
                         },
-                    ));
+                    });
                 }
                 widgets::tip(
                     r_add,
@@ -556,15 +570,17 @@ fn render_virtual_display_section(
             });
 
             if has_removable_ext && compact_pill_btn(ui, "移除副屏", false, TEXT_2()).clicked() {
-                engine.send(EngineCommand::VirtualDisplayCommand(
-                    VirtualDisplayAction::RemoveLastExtendedDisplay,
-                ));
+                engine.send(EngineCommand::VirtualDisplayCommand {
+                    session_id: info.session_id,
+                    action: VirtualDisplayAction::RemoveLastExtendedDisplay,
+                });
             }
 
             if has_session_vdd && compact_pill_btn(ui, "恢复原显示器", false, AMBER()).clicked() {
-                engine.send(EngineCommand::VirtualDisplayCommand(
-                    VirtualDisplayAction::DisableAll,
-                ));
+                engine.send(EngineCommand::VirtualDisplayCommand {
+                    session_id: info.session_id,
+                    action: VirtualDisplayAction::DisableAll,
+                });
             }
 
             if vdd.can_install_driver {
@@ -576,9 +592,10 @@ fn render_virtual_display_section(
                     };
                     let r_fix = compact_pill_btn(ui, label, vdd.driver_installing, ACCENT_TEXT());
                     if r_fix.clicked() {
-                        engine.send(EngineCommand::VirtualDisplayCommand(
-                            VirtualDisplayAction::InstallDriver,
-                        ));
+                        engine.send(EngineCommand::VirtualDisplayCommand {
+                            session_id: info.session_id,
+                            action: VirtualDisplayAction::InstallDriver,
+                        });
                     }
                     widgets::tip(
                         r_fix,
@@ -602,6 +619,7 @@ fn render_virtual_display_section(
             {
                 ui_state.auto_vdd_triggered = true;
                 engine.send(EngineCommand::SetAutoExclusiveVirtualDisplay {
+                    session_id: info.session_id,
                     enabled: auto_vdd,
                     width: local_monitor_px.map(|(w, _)| w),
                     height: local_monitor_px.map(|(_, h)| h),

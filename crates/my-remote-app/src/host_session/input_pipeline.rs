@@ -34,6 +34,8 @@ pub(super) struct InputPipelineContext {
     pub left_button_down: Arc<AtomicBool>,
     pub active_desktop_size: Arc<AtomicU64>,
     pub inputs: DisplayInputs,
+    /// 当会话处于「手机副屏（ExtendedDisplay）」模式时，主视频流对应的副屏虚拟坐标区域
+    pub primary_input_area: Option<monitors::InputArea>,
     pub cancel: CancellationToken,
     #[cfg(target_os = "linux")]
     pub linux_injector: LinuxX11Injector,
@@ -90,6 +92,7 @@ fn run_injector_os_thread(
         let left_c = ctx.left_button_down.clone();
         let size_c = ctx.active_desktop_size.clone();
         let inputs_c = ctx.inputs.clone();
+        let primary_area_c = ctx.primary_input_area.clone();
         let keymap = ctx.keymap;
         let mut rx_moved = cur_ev_rx;
         let mut retry_moved = pending_retry.take();
@@ -158,9 +161,16 @@ fn run_injector_os_thread(
                             pointer_ready = result.is_ok();
                             result
                         }
-                        InputEvent::MouseMoveAbs { .. } => {
+                        InputEvent::MouseMoveAbs { x, y } => {
                             pointer_display = None;
-                            let result = injector.inject(ev);
+                            let result = if let Some(area) = primary_area_c
+                                .as_ref()
+                                .and_then(|a| *super::lock_unpoisoned(a))
+                            {
+                                injector.move_on_display(area, x, y)
+                            } else {
+                                injector.inject(InputEvent::MouseMoveAbs { x, y })
+                            };
                             pointer_ready = result.is_ok();
                             result
                         }
@@ -270,9 +280,17 @@ fn run_injector_os_thread(
                 pointer_ready = result.is_ok();
                 result
             }
-            InputEvent::MouseMoveAbs { .. } => {
+            InputEvent::MouseMoveAbs { x, y } => {
                 pointer_display = None;
-                let result = injector.inject(ev);
+                let result = if let Some(area) = ctx
+                    .primary_input_area
+                    .as_ref()
+                    .and_then(|a| *super::lock_unpoisoned(a))
+                {
+                    injector.move_on_display(area, x, y)
+                } else {
+                    injector.inject(InputEvent::MouseMoveAbs { x, y })
+                };
                 pointer_ready = result.is_ok();
                 result
             }

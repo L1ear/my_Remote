@@ -2,7 +2,7 @@ use super::*;
 use crate::config::{AppConfig, SavedPeer, ScaleMode};
 use crate::engine::{
     ConnectStage, ConnectedSessionInfo, EngineHandle, EngineUiSnapshot, HostServiceStatus,
-    InputSender, MeshStatus, PeerCardModel, SessionStatus,
+    InputSender, MeshStatus, PeerCardModel, PendingConnectStatus, ViewerAudioUiState,
 };
 use crate::updater::UpdateStatus;
 use crate::service::WindowsServiceState;
@@ -120,6 +120,11 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
             minor_version: 45,
         },
         vdd_busy: false,
+        virtual_mic_ready: false,
+        virtual_mic_device_name: None,
+        virtual_mic_busy: false,
+        local_audio_outputs: Vec::new(),
+        local_audio_inputs: Vec::new(),
         mesh_status: MeshStatus::Running {
             virtual_ipv4: Some("10.126.126.1".to_string()),
             my_hostname: "MAYN-DESKTOP".to_string(),
@@ -166,7 +171,8 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
                 protos: vec![],
             },
         ],
-        session_status: SessionStatus::Idle,
+        sessions: Vec::new(),
+        pending_connect: None,
         toast: None,
         last_doctor_summary: None,
         update_status: UpdateStatus::Idle,
@@ -176,6 +182,7 @@ fn mock_populated_snapshot() -> EngineUiSnapshot {
 
 fn mock_connected_info() -> ConnectedSessionInfo {
     ConnectedSessionInfo {
+        session_id: 1,
         host_name: "STUDIO-4K".to_string(),
         host_ip: "10.126.126.2".to_string(),
         host_os: PlatformOs::Windows,
@@ -216,6 +223,9 @@ fn mock_connected_info() -> ConnectedSessionInfo {
             primary_is_hdr: false,
             last_notice: None,
         }),
+        audio_state: None,
+        local_audio: ViewerAudioUiState::default(),
+        supports_audio: true,
         auto_exclusive_virtual_display: false,
         supports_secondary_resolution: true,
         monitors: Vec::new(),
@@ -242,13 +252,14 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     let mut snap = mock_populated_snapshot();
     snap.config.assistance_server = "https://assist.example.test".into();
     snap.toast = Some(("已保存网络配置并同步守护服务 </script>".to_string(), false));
-    snap.session_status = SessionStatus::Connecting {
+    snap.pending_connect = Some(PendingConnectStatus::Connecting {
+        session_id: 1,
         target_name: "STUDIO-4K".to_string(),
         target_ip: "10.126.126.2".to_string(),
         stage: "正在触发按需 P2P 打洞并建立加密连接…".to_string(),
         stage_kind: ConnectStage::PunchingP2p,
         assisted: false,
-    };
+    });
 
     let payload = ipc::build_hub_payload(
         &snap,
@@ -265,8 +276,8 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert_eq!(payload.config.assistance_endpoint, "https://assist.example.test");
     assert!(matches!(payload.share, crate::assistance::ShareStatus::Idle));
     assert!(matches!(
-        payload.session,
-        ipc::SessionDto::Connecting { active_step: 1, .. }
+        payload.pending_connect,
+        Some(ipc::PendingConnectDto::Connecting { active_step: 1, .. })
     ));
 
     let html = webview_hub::render_initial_hub_html(&payload);
@@ -280,7 +291,11 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
     assert!(html.contains("c.file_transfer_available"));
     assert!(html.contains("id=\"rowAutostart\""));
     assert!(html.contains("id=\"scardVirtualDisplay\""));
+    assert!(html.contains("id=\"scardRemoteAudio\""));
     assert!(html.contains("id=\"modalCertChanged\""));
+    assert!(html.contains("id=\"modalHostBusy\""));
+    assert!(html.contains("id=\"phoneExtStartBtn\""));
+    assert!(html.contains("disconnect_local_incoming"));
     assert!(payload.autostart_enabled);
     assert!(payload.virtual_display.ready);
     assert_eq!(payload.virtual_display.badge_text, "已就绪 (v0.45)");
@@ -291,11 +306,11 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
 
     // 校验设备证书指纹变更弹窗 DTO 序列化契约
     let mut cert_snap = mock_populated_snapshot();
-    cert_snap.session_status = SessionStatus::CertChanged {
+    cert_snap.pending_connect = Some(PendingConnectStatus::CertChanged {
         target_name: "qws-MacBook-Air.local".to_string(),
         target_ip: "10.126.126.1".to_string(),
         view_only: true,
-    };
+    });
     let cert_payload = ipc::build_hub_payload(
         &cert_snap,
         state::ThemeMode::Dark,
@@ -305,15 +320,49 @@ fn hub_ipc_payload_and_initial_html_roundtrip_cleanly() {
         true,
     );
     assert!(matches!(
-        cert_payload.session,
-        ipc::SessionDto::CertChanged {
+        cert_payload.pending_connect,
+        Some(ipc::PendingConnectDto::CertChanged {
             ref target_name,
             ref target_ip,
             view_only: true,
-        } if target_name == "qws-MacBook-Air.local" && target_ip == "10.126.126.1"
+        }) if target_name == "qws-MacBook-Air.local" && target_ip == "10.126.126.1"
     ));
-    let cert_json = serde_json::to_string(&cert_payload.session).unwrap();
+    let cert_json = serde_json::to_string(&cert_payload.pending_connect).unwrap();
     assert!(cert_json.contains("\"kind\":\"cert_changed\""));
+
+    // 校验目标主机已被其他设备远控（抢占/断开）弹窗与多会话列表序列化契约
+    let mut busy_snap = mock_populated_snapshot();
+    busy_snap.sessions = vec![mock_connected_info()];
+    busy_snap.pending_connect = Some(PendingConnectStatus::HostBusy {
+        target_name: "MacBook-Pro".to_string(),
+        target_ip: "10.126.126.7".to_string(),
+        view_only: false,
+        occupied_by: "OTHER-LAPTOP".to_string(),
+        access_password: Some("123456".to_string()),
+    });
+    let busy_payload = ipc::build_hub_payload(
+        &busy_snap,
+        state::ThemeMode::Dark,
+        false,
+        theme::AccentPreset::Blue,
+        false,
+        true,
+    );
+    assert_eq!(busy_payload.sessions.len(), 1);
+    assert_eq!(busy_payload.sessions[0].session_id, 1);
+    assert_eq!(busy_payload.peers[0].connected_session_id, Some(1));
+    assert!(matches!(
+        busy_payload.pending_connect,
+        Some(ipc::PendingConnectDto::HostBusy {
+            ref occupied_by,
+            has_password: true,
+            ..
+        }) if occupied_by == "OTHER-LAPTOP"
+    ));
+    let busy_json = serde_json::to_string(&busy_payload.pending_connect).unwrap();
+    assert!(busy_json.contains("\"kind\":\"host_busy\""));
+    assert!(busy_json.contains("OTHER-LAPTOP"));
+    assert!(!busy_json.contains("123456"));
 }
 
 /// 将主工作台 Hub 在多种典型状态下的首帧 HTML 导出到 `UI_SNAPSHOT_DIR/hub_*.html`，
@@ -348,7 +397,7 @@ fn hub_html_preview_dump() {
     dump("devices_dark", &populated, false);
 
     let mut connected = mock_populated_snapshot();
-    connected.session_status = SessionStatus::Connected(mock_connected_info());
+    connected.sessions = vec![mock_connected_info()];
     connected.update_status = UpdateStatus::Downloading {
         version: "0.16.0".into(),
         downloaded: 18 * 1024 * 1024,
@@ -365,13 +414,14 @@ fn hub_html_preview_dump() {
     dump("empty_light", &empty, true);
 
     let mut connecting = mock_populated_snapshot();
-    connecting.session_status = SessionStatus::Connecting {
+    connecting.pending_connect = Some(PendingConnectStatus::Connecting {
+        session_id: 2,
         target_name: "STUDIO-4K".to_string(),
         target_ip: "10.126.126.2".to_string(),
         stage: "正在触发按需 P2P 打洞并建立加密连接…".to_string(),
         stage_kind: ConnectStage::PunchingP2p,
         assisted: false,
-    };
+    });
     dump("connecting_dark", &connecting, false);
 }
 
@@ -392,21 +442,31 @@ fn web_ipc_commands_deserialize_all_variants() {
         r#"{"cmd":"set_net_overlay_prefs","show":false,"style":"single"}"#,
         r#"{"cmd":"copy_text","text":"10.126.126.1"}"#,
         r#"{"cmd":"focus_session_window"}"#,
+        r#"{"cmd":"focus_session_window","session_id":1}"#,
         r#"{"cmd":"open_file_transfer"}"#,
+        r#"{"cmd":"open_file_transfer","session_id":1}"#,
         r#"{"cmd":"toggle_allow_incoming","enabled":true}"#,
         r#"{"cmd":"toggle_always_on_mesh","enabled":false}"#,
         r#"{"cmd":"run_quick_doctor"}"#,
         r#"{"cmd":"connect_peer","target_name":"PC","target_ip":"10.126.126.2","view_only":false,"access_password":null}"#,
+        r#"{"cmd":"connect_peer","target_name":"PC","target_ip":"10.126.126.2","view_only":false,"access_password":"123","force_takeover":true}"#,
+        r#"{"cmd":"disconnect_remote_controller","target_name":"PC","target_ip":"10.126.126.2","access_password":null}"#,
+        r#"{"cmd":"disconnect_local_incoming"}"#,
         r#"{"cmd":"start_assistance"}"#,
         r#"{"cmd":"start_mobile_pairing"}"#,
         r#"{"cmd":"approve_mobile"}"#,
         r#"{"cmd":"cancel_mobile"}"#,
         r#"{"cmd":"revoke_mobile","id":"phone-id"}"#,
+        r#"{"cmd":"start_lan_pairing"}"#,
+        r#"{"cmd":"start_lan_extended_display"}"#,
         r#"{"cmd":"connect_assistance","code":"01234567"}"#,
         r#"{"cmd":"allow_assistance"}"#,
         r#"{"cmd":"stop_assistance"}"#,
-        r#"{"cmd":"cancel_or_disconnect"}"#,
+        r#"{"cmd":"disconnect_session","session_id":1}"#,
+        r#"{"cmd":"disconnect_all_sessions"}"#,
+        r#"{"cmd":"cancel_pending_connect"}"#,
         r#"{"cmd":"dismiss_password_prompt"}"#,
+        r#"{"cmd":"dismiss_host_busy"}"#,
         r#"{"cmd":"dismiss_toast"}"#,
         r#"{"cmd":"remove_saved_peer","virtual_ipv4":"10.126.126.4"}"#,
         r#"{"cmd":"install_service","draft":null}"#,
@@ -414,6 +474,7 @@ fn web_ipc_commands_deserialize_all_variants() {
         r#"{"cmd":"set_autostart","enabled":true}"#,
         r#"{"cmd":"install_virtual_display_driver"}"#,
         r#"{"cmd":"uninstall_virtual_display_driver"}"#,
+        r#"{"cmd":"install_virtual_mic_driver"}"#,
         r#"{"cmd":"check_for_updates","draft":null}"#,
         r#"{"cmd":"install_available_update"}"#,
     ];
@@ -618,12 +679,19 @@ fn session_hud_focus_keeps_system_shortcut_capture_enabled() {
 fn input_tx_rwlock_allows_concurrent_hook_and_gui_reads() {
     let snap = mock_populated_snapshot();
     let engine = dummy_engine(snap);
+    let handles = std::sync::Arc::new(crate::engine::SessionHandles::new());
+    engine
+        .session_handles
+        .write()
+        .unwrap()
+        .insert(1, handles.clone());
+    engine.set_focused_session(Some(1));
     let (tx, _move_rx, mut reliable_rx) = InputSender::channel(8);
-    *engine.input_tx.write().unwrap() = Some(tx);
+    *handles.input_tx.write().unwrap() = Some(tx);
 
     // 模拟 GUI 线程持有读锁发鼠标移动时，低级键盘钩子线程仍可无阻塞获取读锁并发送 Ctrl+T
-    let gui_read = engine.input_tx.read().unwrap();
-    let hook_read = engine
+    let gui_read = handles.input_tx.read().unwrap();
+    let hook_read = handles
         .input_tx
         .try_read()
         .expect("hook try_read must not contend with GUI read lock");
@@ -887,7 +955,11 @@ fn display_tabs_handle_click_drag_and_close_in_windowed_and_fullscreen_modes() {
 
         #[cfg(windows)]
         {
-            state.display_tabs.as_mut().unwrap().select(2, &engine);
+            state
+                .display_tabs
+                .as_mut()
+                .unwrap()
+                .select(info.session_id, 2, &engine);
             for _ in 0..2 {
                 super::display_tab_drag::reset_targets(&ctx);
                 run(&mut state, vec![egui::Event::PointerMoved(egui::pos2(320.0, 3.0))]);
@@ -925,16 +997,16 @@ fn display_tabs_keep_the_remaining_stream_when_its_window_becomes_the_tab_owner(
     let mut tabs = display_tabs::DisplayTabs::default();
 
     for (closed, remaining) in [(1, 2), (2, 1)] {
-        tabs.select(closed, &engine);
-        tabs.detach(remaining, None, None, &engine);
+        tabs.select(info.session_id, closed, &engine);
+        tabs.detach(info.session_id, remaining, None, None, &engine);
         let request = tabs.detached[0].request;
-        tabs.promote(remaining, &engine);
+        tabs.promote(info.session_id, remaining, &engine);
 
         assert_eq!(tabs.selected_id(), remaining);
         assert!(!tabs.is_detached(remaining));
         assert_eq!(tabs.alternate_tab(remaining, &info), Some(closed));
         assert_eq!(tabs.selected, request);
-        tabs.select(closed, &engine);
+        tabs.select(info.session_id, closed, &engine);
         assert_eq!(tabs.selected_id(), closed);
         assert_eq!(tabs.alternate_tab(closed, &info), Some(remaining));
     }
@@ -945,19 +1017,19 @@ fn closing_a_detached_window_returns_the_tab_and_failed_placement_restores_the_s
     let info = mock_multi_monitor_info();
     let engine = dummy_engine(mock_populated_snapshot());
     let mut tabs = display_tabs::DisplayTabs::default();
-    tabs.detach(2, None, None, &engine);
+    tabs.detach(info.session_id, 2, None, None, &engine);
     assert_eq!(tabs.alternate_tab(1, &info), None);
-    tabs.close_detached(2, &engine);
+    tabs.close_detached(info.session_id, 2, &engine);
     assert_eq!(tabs.alternate_tab(1, &info), Some(2));
     assert_eq!(tabs.selected_id(), 1);
 
-    tabs.select(2, &engine);
+    tabs.select(info.session_id, 2, &engine);
     let selected = tabs.selected;
-    tabs.detach(2, None, Some(1), &engine);
+    tabs.detach(info.session_id, 2, None, Some(1), &engine);
     assert_eq!(tabs.selected_id(), 1);
     let detached_request = tabs.detached[0].request;
     assert_ne!(detached_request, selected);
-    tabs.placement_failed(2, &engine);
+    tabs.placement_failed(info.session_id, 2, &engine);
     assert_eq!(tabs.selected, detached_request);
     assert!(!tabs.is_detached(2));
 }
@@ -1490,7 +1562,7 @@ fn ui_snapshot_render() {
             s.display_tabs
                 .as_mut()
                 .unwrap()
-                .select(2, &dummy_engine(snap.clone()));
+                .select(info.session_id, 2, &dummy_engine(snap.clone()));
             s.hud.set_popover(state::HudPopover::Display, true);
             s.hud.show_net_overlay = true;
         },
@@ -2203,4 +2275,127 @@ fn smart_match_local_and_auto_exclusive_vdd_preferences_work_cleanly() {
         ui_state.session_toast.is_none(),
         "manually dismissed warning toast must stay dismissed across notice flapping"
     );
+}
+
+#[test]
+fn headless_session_audio_popover_smoke_test() {
+    let mut snap = mock_populated_snapshot();
+    snap.local_audio_outputs = vec![my_remote_proto::AudioDeviceInfo {
+        id: "spk-1".into(),
+        name: "Speakers (Realtek)".into(),
+        is_default: true,
+        is_virtual_cable: false,
+    }];
+    snap.local_audio_inputs = vec![my_remote_proto::AudioDeviceInfo {
+        id: "mic-1".into(),
+        name: "USB Microphone".into(),
+        is_default: true,
+        is_virtual_cable: false,
+    }];
+    let engine = dummy_engine(snap.clone());
+
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(list) => {
+                for s in list {
+                    collect_texts(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for vmic_ready in [false, true] {
+        let mut info = mock_connected_info();
+        info.audio_state = Some(my_remote_proto::RemoteAudioState {
+            speaker_supported: true,
+            speaker_streaming: true,
+            supports_mute_host_speaker: true,
+            host_speaker_muted: false,
+            mic_supported: true,
+            virtual_mic_ready: vmic_ready,
+            virtual_mic_installing: false,
+            can_install_virtual_mic: true,
+            virtual_mic_device_name: vmic_ready.then(|| "CABLE Input (VB-Audio)".into()),
+            mic_receiving: vmic_ready,
+            host_mic_targets: if vmic_ready {
+                vec![my_remote_proto::AudioDeviceInfo {
+                    id: "cable-in".into(),
+                    name: "CABLE Input (VB-Audio)".into(),
+                    is_default: false,
+                    is_virtual_cable: true,
+                }]
+            } else {
+                Vec::new()
+            },
+            selected_host_mic_target_id: vmic_ready.then(|| "cable-in".into()),
+            last_notice: None,
+        });
+        info.local_audio.mic_enabled = vmic_ready;
+        info.local_audio.speaker_level = 0.4;
+        info.local_audio.mic_level = if vmic_ready { 0.3 } else { 0.0 };
+
+        let ctx = egui::Context::default();
+        theme::configure_fonts(&ctx);
+        theme::configure_theme(&ctx);
+        let mut ui_state = state::UiLocalState::new_session(
+            &snap.config,
+            Some(&info.host_ip),
+            state::AppearanceState {
+                theme_mode: state::ThemeMode::Dark,
+                accent: theme::AccentPreset::Cyan,
+                system_dark: true,
+            },
+        );
+        ui_state.hud.expanded = true;
+        ui_state.hud.set_popover(state::HudPopover::Audio, true);
+
+        let mut last = None;
+        for t in [1.0, 2.0] {
+            last = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |c| {
+                    render_session_overlay(
+                        c,
+                        &info,
+                        &mut ui_state,
+                        &engine,
+                        false,
+                        Some((2560, 1440)),
+                        PhysicalSize::new(1280, 800),
+                    );
+                },
+            ));
+        }
+        let mut texts = Vec::new();
+        for s in &last.unwrap().shapes {
+            collect_texts(&s.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "远程音频控制"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "接收被控端系统声音"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "被控端本机静音（防外放打扰）"),
+            "{texts:?}"
+        );
+        if !vmic_ready {
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "在远端一键安装虚拟麦克风驱动 (VB-Cable)"),
+                "{texts:?}"
+            );
+        } else {
+            assert!(texts.iter().any(|t| t == "双向通话中"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "开启麦克风透传到远端"), "{texts:?}");
+            assert!(texts.iter().any(|t| t == "远端虚拟麦目标"), "{texts:?}");
+        }
+    }
 }

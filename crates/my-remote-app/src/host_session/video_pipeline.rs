@@ -117,6 +117,8 @@ pub(super) enum VideoOutput {
         auto_vdd_active: Arc<AtomicBool>,
         capture_warning: Arc<watch::Sender<Option<String>>>,
         default_desktop_frame_ready: Arc<AtomicBool>,
+        /// 当会话以 `SessionMode::ExtendedDisplay` 运行时，持续同步扩展虚拟副屏的桌面坐标区域供触控精准映射
+        primary_input_area: Option<monitors::InputArea>,
     },
     Secondary {
         display_id: u32,
@@ -597,6 +599,7 @@ pub(super) async fn video(
                 auto_vdd_active,
                 capture_warning,
                 default_desktop_frame_ready,
+                primary_input_area,
                 ..
             } = &output
             {
@@ -611,6 +614,13 @@ pub(super) async fn video(
                 if cur_warn != last_capture_warning {
                     last_capture_warning = cur_warn.clone();
                     capture_warning.send_replace(cur_warn);
+                }
+                if let Some(area) = primary_input_area {
+                    let current_area = capture.input_area();
+                    if current_area != last_area {
+                        *lock_unpoisoned(area) = current_area;
+                        last_area = current_area;
+                    }
                 }
             }
             if let VideoOutput::Secondary { area, .. } = &output {
@@ -1345,6 +1355,7 @@ mod tests {
                     auto_vdd_active: Arc::new(AtomicBool::new(false)),
                     capture_warning: Arc::new(warn_tx),
                     default_desktop_frame_ready: Arc::new(AtomicBool::new(true)),
+                    primary_input_area: None,
                 },
             ) => res,
             _ = shutdown_rx.changed() => Ok(()),
@@ -1682,6 +1693,7 @@ mod tests {
                     auto_vdd_active: Arc::new(AtomicBool::new(false)),
                     capture_warning: Arc::new(warn_tx),
                     default_desktop_frame_ready: Arc::new(AtomicBool::new(true)),
+                    primary_input_area: None,
                 },
             )
             .await;

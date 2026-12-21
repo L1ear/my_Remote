@@ -11,7 +11,7 @@ use my_remote_proto::{
     assistance::valid_code, read_framed_msg, read_framed_msg_limited, write_framed_msg,
     mobile::{Auth, Decision, Desktop, Invite, SavedDesktop},
     ClientHello, ColorMode, ControlMsg, FrameCodec, HostWelcome, InputEvent, KeymapProfile,
-    PlatformOs, VideoFramePacket, DESKTOP_PROTOCOL_VERSION,
+    PlatformOs, SessionMode, VideoFramePacket, DESKTOP_PROTOCOL_VERSION,
 };
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -88,13 +88,14 @@ pub(crate) trait Listener {
 
 pub(crate) async fn run(
     target: Target,
+    session_mode: SessionMode,
     commands: mpsc::Receiver<Vec<InputEvent>>,
     listener: &mut impl Listener,
 ) -> Result<()> {
     match target {
         Target::Direct { address, pair } => {
             let (client, token) = QuicViewerClient::from_pairing_code(&pair)?;
-            run_viewer(client, address.into(), token, commands, listener).await
+            run_viewer(client, address.into(), token, session_mode, commands, listener).await
         }
         Target::MobilePair { invite, phone } => {
             let credential = mobile::random_credential();
@@ -121,7 +122,14 @@ pub(crate) async fn run(
                     result?;
                     bail!("临时协助已结束")
                 }
-                result = run_viewer(client, relay_address, &token, commands, listener) => result,
+                result = run_viewer(
+                    client,
+                    relay_address,
+                    &token,
+                    SessionMode::Desktop,
+                    commands,
+                    listener,
+                ) => result,
             }
         }
     }
@@ -218,13 +226,14 @@ async fn run_mobile_session(
     if pairing {
         listener.save_binding(saved)?;
     }
-    run_viewer_connected(&connection.0, &saved.credential, commands, listener).await
+    run_viewer_connected(&connection.0, &saved.credential, SessionMode::Desktop, commands, listener).await
 }
 
 async fn run_viewer(
     client: QuicViewerClient,
     address: SocketAddr,
     token: &str,
+    session_mode: SessionMode,
     commands: mpsc::Receiver<Vec<InputEvent>>,
     listener: &mut impl Listener,
 ) -> Result<()> {
@@ -233,12 +242,13 @@ async fn run_viewer(
             .await
             .context("连接电脑超时")??,
     );
-    run_viewer_connected(&connection.0, token, commands, listener).await
+    run_viewer_connected(&connection.0, token, session_mode, commands, listener).await
 }
 
 async fn run_viewer_connected(
     conn: &QuicConnection,
     token: &str,
+    session_mode: SessionMode,
     mut commands: mpsc::Receiver<Vec<InputEvent>>,
     listener: &mut impl Listener,
 ) -> Result<()> {
@@ -253,6 +263,8 @@ async fn run_viewer_connected(
                 auth_token: token.into(),
                 preferred_color_mode: ColorMode::Yuv444,
                 preferred_keymap: KeymapProfile::Native,
+                force_takeover: false,
+                session_mode,
             },
         )
         .await?;
@@ -293,7 +305,10 @@ async fn run_viewer_connected(
 
 async fn drain_controls(stream: &mut RecvStream) -> Result<()> {
     loop {
-        read_framed_msg_limited::<_, ControlMsg>(stream, MAX_CONTROL_BYTES).await?;
+        let msg = read_framed_msg_limited::<_, ControlMsg>(stream, MAX_CONTROL_BYTES).await?;
+        if let ControlMsg::SessionKicked { reason, .. } = msg {
+            bail!("{reason}");
+        }
     }
 }
 
@@ -448,6 +463,7 @@ mod tests {
                     display_height: 2,
                     active_color_mode: ColorMode::Yuv444,
                     capabilities: my_remote_proto::HostCapabilities::default(),
+                    busy_by: None,
                 },
             )
             .await?;
@@ -467,7 +483,76 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         let (host_result, viewer_result) = timeout(Duration::from_secs(6), async {
-            tokio::join!(host, run(target, inbox, &mut listener))
+            tokio::join!(host, run(target, SessionMode::Desktop, inbox, &mut listener))
+        })
+        .await?;
+        host_result?;
+        assert!(viewer_result.is_err(), "Host closed the test connection");
+        assert_eq!(listener.displayed_frames, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn extended_display_handshake_sends_mode_and_receives_frames() -> Result<()> {
+        let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
+        let pair = format!("{}.ext-token", server.certificate_fingerprint());
+        let target = Target::parse(false, &server.local_addr().to_string(), &pair)?;
+        let (commands, inbox) = mpsc::channel(4);
+        let mut listener = TestListener {
+            connected: false,
+            displayed_frames: 0,
+            input: commands,
+        };
+        let expected_mode = SessionMode::ExtendedDisplay {
+            width: 2400,
+            height: 1080,
+            dpi_scale: 150,
+        };
+
+        let host = async {
+            let conn = server
+                .accept()
+                .await
+                .context("test listener closed")?
+                .await?;
+            let (mut tx, mut rx) = conn.accept_bi().await?;
+            let hello: ClientHello = read_framed_msg_limited(&mut rx, 4096).await?;
+            assert_eq!(hello.auth_token, "ext-token");
+            assert_eq!(hello.session_mode, expected_mode);
+            assert!(!hello.force_takeover);
+            write_framed_msg(
+                &mut tx,
+                &HostWelcome {
+                    accepted: true,
+                    reason: None,
+                    protocol_version: DESKTOP_PROTOCOL_VERSION,
+                    host_name: "Test desktop".into(),
+                    host_os: PlatformOs::Windows,
+                    display_width: 2,
+                    display_height: 2,
+                    active_color_mode: ColorMode::Yuv444,
+                    capabilities: my_remote_proto::HostCapabilities::default(),
+                    busy_by: None,
+                },
+            )
+            .await?;
+
+            let frame = [0x12, 0x34, 0x56, 255].repeat(4);
+            let (packet, _) = Tile444Encoder::new(32, 1)
+                .encode_batch_with_damage(1, 1, 2, 2, &frame, true, false, &[], None)?
+                .context("test frame missing")?;
+            let mut video = conn.open_uni().await?;
+            write_framed_msg(&mut video, &packet).await?;
+
+            let mut input = conn.accept_uni().await?;
+            for event in crate::input::pointer(1, 1, 1, 0) {
+                assert_eq!(read_framed_msg::<_, InputEvent>(&mut input).await?, event);
+            }
+            conn.close(0u32.into(), b"ext test finished");
+            Ok::<_, anyhow::Error>(())
+        };
+        let (host_result, viewer_result) = timeout(Duration::from_secs(6), async {
+            tokio::join!(host, run(target, expected_mode, inbox, &mut listener))
         })
         .await?;
         host_result?;

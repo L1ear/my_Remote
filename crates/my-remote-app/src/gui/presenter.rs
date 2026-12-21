@@ -278,6 +278,17 @@ pub(crate) fn sync_session_notices(ui_state: &mut UiLocalState, info: &Connected
     if let Some(next_priv) = ingest_notice(ui_state, prev_priv.as_ref(), cur_priv.as_ref()) {
         ui_state.last_seen_privacy_notice = next_priv;
     }
+
+    let cur_audio = info
+        .audio_state
+        .as_ref()
+        .and_then(|a| a.last_notice.as_ref())
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+    let prev_audio = ui_state.last_seen_audio_notice.clone();
+    if let Some(next_audio) = ingest_notice(ui_state, prev_audio.as_ref(), cur_audio.as_ref()) {
+        ui_state.last_seen_audio_notice = next_audio;
+    }
 }
 
 pub(crate) fn format_short_bytes(bytes: u64) -> String {
@@ -405,6 +416,7 @@ mod tests {
 
     fn sample_info() -> ConnectedSessionInfo {
         ConnectedSessionInfo {
+            session_id: 1,
             host_name: "HOST".into(),
             host_ip: "10.126.126.2".into(),
             host_os: PlatformOs::Windows,
@@ -446,6 +458,9 @@ mod tests {
                 primary_is_hdr: false,
                 last_notice: None,
             }),
+            audio_state: None,
+            local_audio: crate::engine::ViewerAudioUiState::default(),
+            supports_audio: true,
             auto_exclusive_virtual_display: false,
             supports_secondary_resolution: true,
             monitors: vec![],

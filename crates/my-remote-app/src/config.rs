@@ -102,6 +102,15 @@ pub struct SavedPeer {
     /// 私人网络设备持久 TLS 身份证书指纹（首次通过私人网络 CA 校验后自动钉扎，防止后续 IP 复用或中间人伪造）
     #[serde(default)]
     pub cert_fingerprint: Option<String>,
+    /// 记忆对该设备是否开启远端系统扬声器声音（默认开启）
+    #[serde(default)]
+    pub remote_speaker_enabled: Option<bool>,
+    /// 记忆对该设备是否开启「被控端本机静音」
+    #[serde(default)]
+    pub mute_host_speaker: Option<bool>,
+    /// 记忆对该设备的本地扬声器播放音量 (0..=100)
+    #[serde(default)]
+    pub remote_speaker_volume: Option<u8>,
 }
 
 fn default_true() -> bool {

@@ -178,7 +178,9 @@ body.p-mac .mac-pad-top{height:40px}
 .node-ip-row .ip-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .node-hd-badge{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
 .node-nat{font-size:11px;color:var(--text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.node-sub{font-size:11.5px;display:flex;align-items:center;gap:6px;line-height:1.35;padding:6px 8px;border-radius:8px;background:var(--fill2)}
+.node-sub{font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:6px;line-height:1.35;padding:6px 8px;border-radius:8px;background:var(--fill2)}
+.node-sub-l{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
+.node-sub-l span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .node hr{border:0;border-top:1px solid var(--sep);margin:1px 0}
 .trow{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;cursor:pointer;padding:1px 0;border-radius:6px}
 .trow:hover{color:var(--text-strong)}
@@ -508,7 +510,13 @@ body.t-dark .spot-pill{background:rgba(255,255,255,.11);box-shadow:inset 0 0 0 .
   margin-top:4px; background:rgba(255,255,255,.18); color:#fff;
   box-shadow:inset 0 0 0 .5px rgba(255,255,255,.28); -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px);
 }
+.spot-ph .btn.pri{
+  background:var(--accent); color:var(--on-accent);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 4px 14px rgba(0,0,0,.28);
+}
 .spot-ph .btn:hover:not(:disabled){background:rgba(255,255,255,.28)}
+.spot-ph .btn.pri:hover:not(:disabled){background:var(--accent);filter:brightness(1.1)}
+.spot-ph-acts{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:4px}
 /* 底部工具条（仿 UU 底部操作栏） */
 .spot-bar{display:flex;align-items:stretch;height:44px;background:var(--surface);border-top:1px solid var(--sep)}
 .spot-act{
@@ -605,7 +613,7 @@ body.t-dark .code-in:focus-within{background:var(--inset)}
 .code-in input::placeholder{letter-spacing:6px;font-weight:500;color:var(--text4)}
 .code-in input:disabled{cursor:not-allowed}
 
-.phone-wrap{width:100%;max-width:580px;display:flex;flex-direction:column;gap:12px}
+.phone-wrap{width:100%;max-width:860px;display:flex;flex-direction:column;gap:14px}
 .qr-frame{
   align-self:center; display:inline-block; padding:12px; border-radius:16px; background:#fff;
   box-shadow:0 0 0 1px rgba(0,0,0,.06),0 8px 24px rgba(0,0,0,.08); margin:6px 0 2px;
@@ -762,7 +770,7 @@ body.t-dark .dev-ic{background:#3A3A40}
       </button>
       <button class="nav" data-page="phone" id="navPhone" type="button">
         <span class="nav-ic" data-ic="phone"></span>
-        <span class="nt">手机远控</span>
+        <span class="nt">手机远控 / 副屏</span>
         <span class="bdg blue hidden" id="navPhoneBadge"></span>
       </button>
 
@@ -962,24 +970,72 @@ body.t-dark .dev-ic{background:#3A3A40}
       </div>
     </main>
 
-    <!-- ================= 页面：手机远控 ================= -->
+    <!-- ================= 页面：手机远控与无线扩展副屏 ================= -->
     <main class="view hidden" id="viewPhone">
       <div class="phone-wrap">
-        <div class="pcard feature">
-          <div class="pc-h">
-            <div class="big g-gray"><span data-ic="phone"></span></div>
-            <h2 id="phoneCardTitle">手机扫码远控</h2>
+        <div class="duo">
+          <div class="pcard feature">
+            <div class="pc-h">
+              <div class="big g-gray"><span data-ic="phone"></span></div>
+              <div><h2 id="phoneCardTitle">手机扫码远控</h2><div class="pc-k">Lucidesk Android 扫码即连 · 首次确认永久绑定</div></div>
+            </div>
+            <p id="phoneConnectHint" aria-live="polite"></p>
+            <div class="qr-frame hidden" id="phoneConnectQrFrame">
+              <canvas class="phone-qr" id="phoneConnectQr" role="img" aria-label="手机远控连接二维码"></canvas>
+            </div>
+            <div class="pc-acts">
+              <button class="btn pri" id="phonePairAction" type="button"><span data-ic="zap"></span>生成远控码</button>
+              <button class="btn pri hidden" id="phoneAllow" type="button"><span data-ic="check"></span>允许并绑定</button>
+              <button class="btn danger hidden" id="phoneStop" type="button">取消</button>
+            </div>
           </div>
-          <p id="phoneConnectHint" aria-live="polite"></p>
-          <div class="qr-frame hidden" id="phoneConnectQrFrame">
-            <canvas class="phone-qr" id="phoneConnectQr" role="img" aria-label="手机远控连接二维码"></canvas>
-          </div>
-          <div class="pc-acts">
-            <button class="btn pri" id="phonePairAction" type="button"><span data-ic="zap"></span>生成远控码</button>
-            <button class="btn pri hidden" id="phoneAllow" type="button"><span data-ic="check"></span>允许并绑定</button>
-            <button class="btn danger hidden" id="phoneStop" type="button">取消</button>
+
+          <div class="pcard">
+            <div class="pc-h">
+              <div class="big g-teal"><span data-ic="monitor"></span></div>
+              <div style="min-width:0;flex:1">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <h2 id="phoneExtTitle">手机作为扩展副屏</h2>
+                  <span class="badge hidden" id="phoneExtVddBadge"></span>
+                </div>
+                <div class="pc-k">将手机变成电脑的无线副屏（不干扰主屏）</div>
+              </div>
+            </div>
+            <p id="phoneExtHint" aria-live="polite">通过局域网创建一块独立扩展虚拟屏并投送到 Lucidesk Android，支持拖放窗口与触控开关切换，断开自动清理不残留幽灵屏。</p>
+            <div class="qr-frame hidden" id="phoneExtQrFrame">
+              <canvas class="phone-qr" id="phoneExtQr" role="img" aria-label="手机扩展副屏二维码"></canvas>
+            </div>
+            <div class="pc-acts">
+              <button class="btn pri" id="phoneExtStartBtn" type="button"><span data-ic="monitor"></span>开启手机扩展副屏</button>
+              <button class="btn sec hidden" id="phoneExtInstallVddBtn" type="button"><span data-ic="arrowDown"></span>一键安装虚拟屏驱动</button>
+              <button class="btn danger hidden" id="phoneExtStopBtn" type="button">结束副屏</button>
+            </div>
           </div>
         </div>
+
+        <details class="list phone-details hidden" id="phoneExtManual">
+          <summary class="row clickable">
+            <div class="grow">
+              <div class="t">副屏手动输入</div>
+              <div class="s">无法扫码时，可在手机端选择「扩展副屏」手动填入局域网地址与配对码</div>
+            </div>
+            <span class="phone-chev" data-ic="chevDown"></span>
+          </summary>
+          <div class="row">
+            <div class="grow">
+              <div class="t">局域网地址</div>
+              <code class="selectable code phone-val" id="phoneExtAddress"></code>
+            </div>
+            <button class="btn sec xs" id="copyPhoneExtAddress" type="button">复制地址</button>
+          </div>
+          <div class="row">
+            <div class="grow">
+              <div class="t">扩展副屏配对码</div>
+              <code class="selectable code phone-val" id="phoneExtCode"></code>
+            </div>
+            <button class="btn sec xs" id="copyPhoneExtCode" type="button">复制副屏配对码</button>
+          </div>
+        </details>
 
         <section class="list hidden" id="phoneDevices" aria-label="已绑定手机">
           <div class="row"><div class="t">已绑定手机</div></div>
@@ -990,7 +1046,7 @@ body.t-dark .dev-ic{background:#3A3A40}
           <summary class="row clickable">
             <div class="grow">
               <div class="t">下载 Android App</div>
-              <div class="s">尚未安装 Lucidesk Android？展开扫码获取安装包</div>
+              <div class="s">尚未安装 Lucidesk Android？展开扫码获取安装包（支持扫码远控与扩展副屏）</div>
             </div>
             <span class="phone-chev" data-ic="chevDown"></span>
           </summary>
@@ -1164,7 +1220,7 @@ body.t-dark .dev-ic{background:#3A3A40}
           <div class="g-title">虚拟显示器驱动（Windows）</div>
           <div class="list">
             <div class="row">
-              <div class="grow"><div class="t">Parsec WHQL 虚拟屏驱动</div><div class="s">支持独占虚拟主屏、动态虚拟副屏与关屏/无头 60fps 防黑屏</div></div>
+              <div class="grow"><div class="t">Parsec WHQL 虚拟屏驱动</div><div class="s">支持独占虚拟主屏、动态虚拟副屏、手机扩展副屏与关屏/无头 60fps 防黑屏</div></div>
               <span class="badge" id="vddStateBadge"></span>
             </div>
             <div class="row clickable" id="rowAutoVdd" role="switch" aria-checked="true">
@@ -1174,6 +1230,27 @@ body.t-dark .dev-ic{background:#3A3A40}
             <div class="row">
               <div class="grow"><div class="s">驱动操作需要管理员权限</div></div>
               <div id="vddActions" style="display:flex;gap:8px"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="scardRemoteAudio" style="display:flex;flex-direction:column">
+          <div class="g-title">远程音频与虚拟麦克风</div>
+          <div class="list">
+            <div class="row">
+              <div class="grow"><div class="t">双向远程音频（扬声器 &amp; 麦克风）</div><div class="s">远控窗口顶部悬浮条可一键调节声音、开启「被控端本机静音」及透传本机麦克风</div></div>
+              <span class="badge t-green"><span class="dot"></span>48kHz QOA</span>
+            </div>
+            <div class="row">
+              <div class="grow">
+                <div class="t">本机被控虚拟麦克风驱动</div>
+                <div class="s" id="vmicSubText">用于承接主控端透传过来的麦克风声音，供微信、会议与游戏语音采集</div>
+              </div>
+              <span class="badge" id="vmicStateBadge"></span>
+            </div>
+            <div class="row hidden" id="vmicActionRow">
+              <div class="grow"><div class="s" id="vmicActionHint">安装免费 VB-Cable 虚拟声卡驱动需要管理员权限</div></div>
+              <div id="vmicActions" style="display:flex;gap:8px"></div>
             </div>
           </div>
         </div>
@@ -1362,6 +1439,24 @@ body.t-dark .dev-ic{background:#3A3A40}
   </div>
 </div>
 
+<!-- ================= Sheet：目标设备正被其他设备远控（抢占 / 独立断开） ================= -->
+<div class="scrim hidden" id="modalHostBusy">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="busyTitle" style="width:420px">
+    <div class="lock-em"><span data-ic="alert"></span></div>
+    <div style="display:flex;align-items:center;justify-content:center;gap:6px;margin-top:14px">
+      <h3 id="busyTitle" style="margin:0">设备正被其他设备远控</h3>
+      <span class="badge t-amber hidden" id="busyViewOnlyBadge">只读</span>
+    </div>
+    <div class="sub mono" id="busyTargetMeta" style="margin-top:4px"></div>
+    <div class="cert-note" id="busyNoteText"></div>
+    <div class="sheet-acts">
+      <button class="btn sec" id="btnCancelBusyModal" type="button">取消</button>
+      <button class="btn danger" id="btnDisconnectOtherModal" type="button">仅断开对方</button>
+      <button class="btn pri" id="btnTakeoverModal" type="button">断开并接管</button>
+    </div>
+  </div>
+</div>
+
 <!-- ================= Toast ================= -->
 <div class="toast-wrap hidden" id="toastWrap">
   <div class="toast" id="toastCard" role="status">
@@ -1413,6 +1508,8 @@ body.t-dark .dev-ic{background:#3A3A40}
     win:'<path d="M3 5.5 10.5 4.5v7H3zM12 4.3 21 3v8.5h-9zM3 12.5h7.5v7L3 18.5zM12 12.5h9V21l-9-1.3z" fill="currentColor" stroke="none"/>',
     apple:'<path d="M16.4 12.6c0-2.5 2-3.6 2.1-3.7-1.2-1.7-3-1.9-3.6-2-1.5-.2-3 .9-3.8.9-.8 0-2-.9-3.3-.8-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8s2 .8 3.3.8c1.4 0 2.2-1.2 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9 0 0-2.8-1.1-2.8-4.3zM14 5.1c.7-.9 1.2-2.1 1.1-3.3-1 0-2.3.7-3 1.6-.7.8-1.3 2-1.1 3.2 1.1.1 2.3-.6 3-1.5z" fill="currentColor" stroke="none"/>',
     folder:'<path d="M3.5 7.5A2 2 0 0 1 5.5 5.5h4l2 2.5h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+    volume:'<path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/>',
+    mic:'<rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0M12 17.5v4M8.5 21.5h7"/>',
     chevDown:'<path d="m6 9 6 6 6-6"/>',
     linux:'<path d="M12 2.5c-2.3 0-3.6 1.9-3.6 4.4 0 1.6-.6 2.6-1.6 4.2-1.1 1.8-2.3 3.9-2.3 6 0 .8.3 1.3.9 1.6 1.2.6 2 1.6 3.4 2 .9.3 1.7-.2 2-.7h2.4c.3.5 1.1 1 2 .7 1.4-.4 2.2-1.4 3.4-2 .6-.3.9-.8.9-1.6 0-2.1-1.2-4.2-2.3-6-1-1.6-1.6-2.6-1.6-4.2 0-2.5-1.3-4.4-3.6-4.4z" fill="currentColor" stroke="none"/>',
   };
@@ -1448,7 +1545,7 @@ body.t-dark .dev-ic{background:#3A3A40}
   const PAGE_TITLES = {
     devices: "我的设备",
     assist: "远程协助",
-    phone: "手机远控",
+    phone: "手机远控与扩展副屏",
     network: "私人网络",
     security: "访问与安全",
     display: "画面与传输",
@@ -1519,20 +1616,26 @@ body.t-dark .dev-ic{background:#3A3A40}
       return;
     }
     if (e.key === "Escape") {
-      if (ui.snap && ui.snap.session.kind === "connecting") {
+      const pend = ui.snap && ui.snap.pending_connect;
+      if (pend && pend.kind === "connecting") {
         e.preventDefault();
-        sendIpc({ cmd: "cancel_or_disconnect" });
+        sendIpc({ cmd: "cancel_pending_connect" });
         return;
       }
-      if (ui.snap && ui.snap.session.kind === "need_password") {
+      if (pend && pend.kind === "need_password") {
         e.preventDefault();
         $("pwModalInput").value = "";
         sendIpc({ cmd: "dismiss_password_prompt" });
         return;
       }
-      if (ui.snap && ui.snap.session.kind === "cert_changed") {
+      if (pend && pend.kind === "cert_changed") {
         e.preventDefault();
         sendIpc({ cmd: "dismiss_cert_changed" });
+        return;
+      }
+      if (pend && pend.kind === "host_busy") {
+        e.preventDefault();
+        sendIpc({ cmd: "dismiss_host_busy" });
         return;
       }
       if (document.activeElement === $("sbSearchInput")) {
@@ -1844,6 +1947,11 @@ body.t-dark .dev-ic{background:#3A3A40}
     if (cmd === "install") sendIpc({ cmd: "install_virtual_display_driver" });
     else if (cmd === "uninstall") sendIpc({ cmd: "uninstall_virtual_display_driver" });
   });
+  $("vmicActions").addEventListener("click", e => {
+    const b = e.target.closest("button[data-vmic-cmd]");
+    if (!b || b.disabled) return;
+    if (b.getAttribute("data-vmic-cmd") === "install") sendIpc({ cmd: "install_virtual_mic_driver" });
+  });
 
   $("btnResetDraft").addEventListener("click", () => {
     if (ui.snap) { initDraftFromConfig(ui.snap.config); renderNavBadges(ui.snap); }
@@ -1896,6 +2004,11 @@ body.t-dark .dev-ic{background:#3A3A40}
     if (ui.snap?.service.active) switchPage("service");
   });
   $("btnNodeService").addEventListener("click", () => sendIpc({ cmd: "install_service", draft: null }));
+  $("nodeSubStatus").addEventListener("click", e => {
+    if (e.target.closest("#btnDisconnectIncoming")) {
+      sendIpc({ cmd: "disconnect_local_incoming" });
+    }
+  });
 
   // Search sync (sidebar search box)
   function syncSearchClearUi() {
@@ -1966,18 +2079,20 @@ body.t-dark .dev-ic{background:#3A3A40}
   $("btnInstallUpdateNow").addEventListener("click", () => sendIpc({ cmd: "install_available_update" }));
 
   // Modals & Toast
-  $("btnCancelConnect").addEventListener("click", () => sendIpc({ cmd: "cancel_or_disconnect" }));
+  $("btnCancelConnect").addEventListener("click", () => sendIpc({ cmd: "cancel_pending_connect" }));
   $("btnCancelPwModal").addEventListener("click", () => { $("pwModalInput").value = ""; sendIpc({ cmd: "dismiss_password_prompt" }); });
   function submitPasswordModal() {
-    if (!ui.snap || ui.snap.session.kind !== "need_password") return;
+    const pend = ui.snap && ui.snap.pending_connect;
+    if (!pend || pend.kind !== "need_password") return;
     const pw = $("pwModalInput").value.trim();
     if (!pw) return;
     sendIpc({
       cmd: "connect_peer",
-      target_name: ui.snap.session.target_name,
-      target_ip: ui.snap.session.target_ip,
-      view_only: ui.snap.session.view_only,
+      target_name: pend.target_name,
+      target_ip: pend.target_ip,
+      view_only: pend.view_only,
       access_password: pw,
+      force_takeover: !!pend.force_takeover,
     });
   }
   $("pwModalInput").addEventListener("input", () => { $("btnSubmitPwModal").disabled = !$("pwModalInput").value.trim(); });
@@ -1985,12 +2100,36 @@ body.t-dark .dev-ic{background:#3A3A40}
   $("btnSubmitPwModal").addEventListener("click", submitPasswordModal);
   $("btnCancelCertModal").addEventListener("click", () => sendIpc({ cmd: "dismiss_cert_changed" }));
   $("btnTrustCertModal").addEventListener("click", () => {
-    if (!ui.snap || ui.snap.session.kind !== "cert_changed") return;
+    const pend = ui.snap && ui.snap.pending_connect;
+    if (!pend || pend.kind !== "cert_changed") return;
     sendIpc({
       cmd: "trust_peer_and_reconnect",
-      target_name: ui.snap.session.target_name,
-      target_ip: ui.snap.session.target_ip,
-      view_only: !!ui.snap.session.view_only,
+      target_name: pend.target_name,
+      target_ip: pend.target_ip,
+      view_only: !!pend.view_only,
+    });
+  });
+  $("btnCancelBusyModal").addEventListener("click", () => sendIpc({ cmd: "dismiss_host_busy" }));
+  $("btnDisconnectOtherModal").addEventListener("click", () => {
+    const pend = ui.snap && ui.snap.pending_connect;
+    if (!pend || pend.kind !== "host_busy") return;
+    sendIpc({
+      cmd: "disconnect_remote_controller",
+      target_name: pend.target_name,
+      target_ip: pend.target_ip,
+      access_password: null,
+    });
+  });
+  $("btnTakeoverModal").addEventListener("click", () => {
+    const pend = ui.snap && ui.snap.pending_connect;
+    if (!pend || pend.kind !== "host_busy") return;
+    sendIpc({
+      cmd: "connect_peer",
+      target_name: pend.target_name,
+      target_ip: pend.target_ip,
+      view_only: !!pend.view_only,
+      access_password: null,
+      force_takeover: true,
     });
   });
   $("btnDismissToast").addEventListener("click", () => sendIpc({ cmd: "dismiss_toast" }));
@@ -2055,9 +2194,14 @@ body.t-dark .dev-ic{background:#3A3A40}
   }
 
   let displayedConnectionQr = null;
+  let displayedExtQr = null;
   let displayedPhones = "";
   function renderPhoneConnect(snap) {
     const mobile = snap.mobile || {};
+    const share = snap.share || { state: "idle" };
+    const shareIdle = share.state === "idle";
+    const extWait = share.state === "ext_display_waiting";
+    const extActive = share.state === "ext_display_active";
     const allowed = snap.local_node.allow_incoming;
     const qr = mobile.pairing;
     const request = mobile.request;
@@ -2089,6 +2233,61 @@ body.t-dark .dev-ic{background:#3A3A40}
     $("phoneAllow").classList.toggle("hidden", !request);
     $("phoneStop").classList.toggle("hidden", !(qr || request || active));
     $("phoneStop").textContent = active ? "结束远控" : request ? "拒绝" : "取消";
+
+    // 右侧：手机作为无线扩展副屏卡片
+    const extQr = extWait ? share.qr : null;
+    const extCanvas = $("phoneExtQr");
+    if (extQr && displayedExtQr !== extQr.modules) drawQr(extCanvas, extQr);
+    if (!extQr && displayedExtQr) extCanvas.getContext("2d").clearRect(0, 0, extCanvas.width, extCanvas.height);
+    displayedExtQr = extQr?.modules || null;
+    $("phoneExtQrFrame").classList.toggle("hidden", !extQr);
+
+    $("phoneExtManual").classList.toggle("hidden", !extWait);
+    if (!extWait) $("phoneExtManual").open = false;
+    $("phoneExtAddress").textContent = extWait ? (share.address || "") : "";
+    $("phoneExtCode").textContent = extWait ? (share.code || "") : "";
+
+    const vdd = snap.virtual_display || { supported: false, ready: false, busy: false, badge_text: "", badge_tone: "muted" };
+    const extBadge = $("phoneExtVddBadge");
+    if (extActive) {
+      extBadge.className = "badge t-green";
+      extBadge.innerHTML = `<span class="dot pulse"></span>副屏运行中`;
+    } else if (extWait) {
+      extBadge.className = "badge t-cyan";
+      extBadge.innerHTML = `<span class="dot pulse"></span>等待扫码`;
+    } else if (vdd.supported) {
+      extBadge.className = `badge t-${vdd.badge_tone}`;
+      extBadge.innerHTML = `<span class="dot"></span>虚拟屏 ${esc(vdd.badge_text)}`;
+    } else {
+      extBadge.className = "badge hidden";
+    }
+
+    if (extWait) {
+      $("phoneExtTitle").textContent = "等待手机扫码接入副屏";
+      $("phoneExtHint").textContent = "打开 Lucidesk Android 点击「扫码连接」扫描下方二维码，将自动按手机屏幕比例挂载独立扩展副屏，不改动电脑主屏分辨率。";
+    } else if (extActive) {
+      $("phoneExtTitle").textContent = "扩展副屏运行中 · " + (share.client_name || "Android");
+      $("phoneExtHint").textContent = `当前扩展副屏分辨率 ${share.resolution || "自动适配"}。你可以在系统「显示设置」中拖动排列副屏位置，断开后自动移除虚拟屏。`;
+    } else {
+      $("phoneExtTitle").textContent = "手机作为扩展副屏";
+      $("phoneExtHint").textContent = vdd.supported && !vdd.ready
+        ? "Windows 上将手机作为独立扩展副屏需要先一键安装 Parsec WHQL 虚拟屏驱动（仅安装一次，断开自动卸载不残留）。"
+        : snap.platform === "linux"
+          ? "Linux 暂不支持自动创建独立扩展虚拟副屏。"
+          : "在电脑旁将 Android 手机变身无线扩展副屏：自动按手机横屏比例创建独立扩展桌面，主屏零打扰，支持手机端一键开关触控。";
+    }
+
+    const needVddInstall = vdd.supported && !vdd.ready;
+    const extStartBtn = $("phoneExtStartBtn");
+    extStartBtn.classList.toggle("hidden", !shareIdle || needVddInstall || snap.platform === "linux");
+    extStartBtn.disabled = !allowed;
+    const extInstallBtn = $("phoneExtInstallVddBtn");
+    extInstallBtn.classList.toggle("hidden", !shareIdle || !needVddInstall);
+    extInstallBtn.disabled = !!vdd.busy;
+    extInstallBtn.innerHTML = `${iconSvg("arrowDown", 14)}${vdd.busy ? "正在安装虚拟屏驱动..." : "一键安装虚拟屏驱动"}`;
+    const extStopBtn = $("phoneExtStopBtn");
+    extStopBtn.classList.toggle("hidden", !extWait && !extActive);
+    extStopBtn.textContent = extActive ? "结束副屏" : "取消等待";
 
     const phones = mobile.phones || [];
     $("phoneDevices").classList.toggle("hidden", phones.length === 0);
@@ -2123,21 +2322,35 @@ body.t-dark .dev-ic{background:#3A3A40}
   $("phonePairAction").addEventListener("click", () => sendIpc({ cmd: "start_mobile_pairing" }));
   $("phoneAllow").addEventListener("click", () => sendIpc({ cmd: "approve_mobile" }));
   $("phoneStop").addEventListener("click", () => sendIpc({ cmd: "cancel_mobile" }));
+  $("phoneExtStartBtn").addEventListener("click", () => sendIpc({ cmd: "start_lan_extended_display" }));
+  $("phoneExtInstallVddBtn").addEventListener("click", () => sendIpc({ cmd: "install_virtual_display_driver" }));
+  $("phoneExtStopBtn").addEventListener("click", () => sendIpc({ cmd: "stop_assistance" }));
+  $("copyPhoneExtAddress").addEventListener("click", () => {
+    const value = $("phoneExtAddress").textContent;
+    if (value) copyWithFeedback("phone_ext_address", $("copyPhoneExtAddress"), value);
+  });
+  $("copyPhoneExtCode").addEventListener("click", () => {
+    const value = $("phoneExtCode").textContent;
+    if (value) copyWithFeedback("phone_ext_code", $("copyPhoneExtCode"), value);
+  });
 
   // Delegated clicks
   $("bannersArea").addEventListener("click", e => {
     const actEl = e.target.closest("[data-banner-act]");
     if (!actEl || !ui.snap) return;
     const act = actEl.getAttribute("data-banner-act");
+    const sidRaw = actEl.getAttribute("data-sid");
+    const sid = sidRaw ? Number(sidRaw) : null;
     if (act === "dismiss-doc") { ui.dismissedDoctor = ui.snap.doctor_summary; renderBanners(ui.snap); }
     else if (act === "phone-open") switchPage("phone");
     else if (act === "phone-stop") sendIpc({ cmd: "cancel_mobile" });
     else if (act === "dismiss-upd") { ui.dismissedUpdateVer = ui.snap.update.available_version; renderBanners(ui.snap); }
     else if (act === "install-upd") sendIpc({ cmd: "install_available_update" });
     else if (act === "goto-net") switchPage("network");
-    else if (act === "focus-session") sendIpc({ cmd: "focus_session_window" });
-    else if (act === "file-transfer") sendIpc({ cmd: "open_file_transfer" });
-    else if (act === "disconnect-session") sendIpc({ cmd: "cancel_or_disconnect" });
+    else if (act === "focus-session") sendIpc({ cmd: "focus_session_window", session_id: sid });
+    else if (act === "file-transfer") sendIpc({ cmd: "open_file_transfer", session_id: sid });
+    else if (act === "disconnect-session" && sid != null) sendIpc({ cmd: "disconnect_session", session_id: sid });
+    else if (act === "disconnect-all-sessions") sendIpc({ cmd: "disconnect_all_sessions" });
     else if (act === "mac-perm-screen") sendIpc({ cmd: "request_macos_permission", kind: "screen_recording" });
     else if (act === "mac-perm-ax") sendIpc({ cmd: "request_macos_permission", kind: "accessibility" });
     else if (act === "mac-perm-reset-ax") sendIpc({ cmd: "request_macos_permission", kind: "reset_accessibility" });
@@ -2172,8 +2385,8 @@ body.t-dark .dev-ic{background:#3A3A40}
   }
 
   function spotSelfSession(ip) {
-    const s = ui.snap && ui.snap.session;
-    return !!(s && s.kind === "connected" && s.host_ip === ip);
+    const list = ui.snap && Array.isArray(ui.snap.sessions) ? ui.snap.sessions : [];
+    return list.find(s => s.host_ip === ip) || null;
   }
 
   function requestSpotPreview(ip, force) {
@@ -2257,15 +2470,25 @@ body.t-dark .dev-ic{background:#3A3A40}
     const busyOverlay = !phKey && e && e.state === "busy";
     const phDef = phKey ? SPOT_PH[phKey] : (busyOverlay ? SPOT_PH.busy : null);
     if (phDef) {
-      const desc = phKey === "error" || phKey === "unavailable" ? ((e && e.message) || phDef.d) : phDef.d;
+      const isBusyState = phKey === "busy" || busyOverlay;
+      const ctrlName = isBusyState && e && e.active_controller ? e.active_controller : "";
+      const desc = isBusyState
+        ? (ctrlName ? `当前正被「${ctrlName}」远控中，可一键断开对方或立即接管` : phDef.d)
+        : (phKey === "error" || phKey === "unavailable" ? ((e && e.message) || phDef.d) : phDef.d);
       const sig = `${phKey || "busy"}|${desc}|${pending}`;
       if (ph.dataset.sig !== sig) {
         ph.dataset.sig = sig;
+        const actsHtml = isBusyState
+          ? `<div class="spot-ph-acts">` +
+              `<button class="btn pri sm pill" type="button" data-spot-act="takeover">${iconSvg("zap", 13)}断开并接管</button>` +
+              `<button class="btn sm pill" type="button" data-spot-act="kick-other">${iconSvg("power", 13)}仅断开对方</button>` +
+            `</div>`
+          : (phDef.act ? `<button class="btn sm pill" type="button" data-spot-act="${phDef.act}" ${phDef.act === "refresh" && pending ? "disabled" : ""}>${phDef.act === "refresh" ? iconSvg("refresh", 13) : ""}${esc(phDef.actLabel)}</button>` : "");
         ph.innerHTML =
           `<div class="ph-ic${phDef.spin ? " spin" : ""}">${iconSvg(phDef.ic, 20)}</div>` +
           `<div class="ph-t">${esc(phDef.t)}</div>` +
           (desc ? `<div class="ph-d">${esc(desc)}</div>` : "") +
-          (phDef.act ? `<button class="btn sm pill" type="button" data-spot-act="${phDef.act}" ${phDef.act === "refresh" && pending ? "disabled" : ""}>${phDef.act === "refresh" ? iconSvg("refresh", 13) : ""}${esc(phDef.actLabel)}</button>` : "");
+          actsHtml;
       }
       ph.classList.remove("hidden");
     } else {
@@ -2389,13 +2612,16 @@ body.t-dark .dev-ic{background:#3A3A40}
   $("spotlight").addEventListener("click", e => {
     const p = spot.online.find(x => x.virtual_ipv4 === spot.ip);
     if (!p) return;
+    const selfSess = spotSelfSession(p.virtual_ipv4);
     const el = e.target.closest("[data-spot-act]");
     if (el) {
       if (el.disabled) return;
       const act = el.getAttribute("data-spot-act");
       if (act === "connect") sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: false, access_password: null });
+      else if (act === "takeover") sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: false, access_password: null, force_takeover: true });
+      else if (act === "kick-other") sendIpc({ cmd: "disconnect_remote_controller", target_name: p.hostname, target_ip: p.virtual_ipv4, access_password: null });
       else if (act === "view") sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: true, access_password: null });
-      else if (act === "focus") sendIpc({ cmd: "focus_session_window" });
+      else if (act === "focus") sendIpc({ cmd: "focus_session_window", session_id: selfSess ? selfSess.session_id : null });
       else if (act === "refresh") requestSpotPreview(p.virtual_ipv4, true);
       else if (act === "copy") copyWithFeedback("spot_" + p.virtual_ipv4, el.querySelector(".sb-lbl") || el, p.virtual_ipv4);
       else if (act === "privacy") {
@@ -2407,7 +2633,7 @@ body.t-dark .dev-ic{background:#3A3A40}
     }
     // 点击预览画面直接进入桌面（占位态下不误触）
     if (e.target.closest("#spotCanvas") && !$("spotlight").classList.contains("ph-on")) {
-      if (spotSelfSession(p.virtual_ipv4)) sendIpc({ cmd: "focus_session_window" });
+      if (selfSess) sendIpc({ cmd: "focus_session_window", session_id: selfSess.session_id });
       else sendIpc({ cmd: "connect_peer", target_name: p.hostname, target_ip: p.virtual_ipv4, view_only: false, access_password: null });
     }
   });
@@ -2427,6 +2653,10 @@ body.t-dark .dev-ic{background:#3A3A40}
     const ip = el.getAttribute("data-ip") || "";
     const nm = el.getAttribute("data-nm") || ip;
     if (act === "connect") sendIpc({ cmd: "connect_peer", target_name: nm, target_ip: ip, view_only: false, access_password: null });
+    else if (act === "focus") {
+      const sid = Number(el.getAttribute("data-sid")) || null;
+      sendIpc({ cmd: "focus_session_window", session_id: sid });
+    }
     else if (act === "view") sendIpc({ cmd: "connect_peer", target_name: nm, target_ip: ip, view_only: true, access_password: null });
     else if (act === "copy") copyWithFeedback("peer_" + ip, el, ip);
     else if (act === "remove") sendIpc({ cmd: "remove_saved_peer", virtual_ipv4: ip });
@@ -2492,13 +2722,13 @@ body.t-dark .dev-ic{background:#3A3A40}
     else devB.classList.add("hidden");
 
     const shareState = snap.share?.state || "idle";
-    const lanWaiting = shareState === "lan_waiting";
-    const assistActive = shareState !== "idle" && !lanWaiting;
+    const phoneActive = shareState === "lan_waiting" || shareState === "ext_display_waiting" || shareState === "ext_display_active";
+    const assistActive = shareState !== "idle" && !phoneActive;
     const assistB = $("navAssistBadge");
     assistB.classList.toggle("hidden", !assistActive);
     if (assistActive) assistB.textContent = shareState === "request" ? "!" : "●";
     const phoneB = $("navPhoneBadge");
-    const phoneBusy = lanWaiting || snap.mobile?.pairing || snap.mobile?.request || snap.mobile?.active;
+    const phoneBusy = phoneActive || snap.mobile?.pairing || snap.mobile?.request || snap.mobile?.active;
     phoneB.classList.toggle("hidden", !phoneBusy);
     if (phoneBusy) phoneB.textContent = snap.mobile?.request ? "!" : "●";
 
@@ -2541,11 +2771,13 @@ body.t-dark .dev-ic{background:#3A3A40}
     if (ln.under_control_by) {
       sub.className = "node-sub";
       sub.style.color = "var(--accent-text)";
-      sub.innerHTML = `${iconSvg("monitor", 12)}<span>正被 ${esc(ln.under_control_by)} 控制</span>`;
+      sub.innerHTML =
+        `<span class="node-sub-l">${iconSvg("monitor", 12)}<span title="正被 ${esc(ln.under_control_by)} 控制">正被 ${esc(ln.under_control_by)} 控制</span></span>` +
+        `<button class="btn danger xs" type="button" id="btnDisconnectIncoming" title="立即断开当前连入本机的远控设备" style="height:22px;padding:0 7px;font-size:11px;flex:none">断开</button>`;
     } else if (ln.host_error) {
       sub.className = "node-sub";
       sub.style.color = "var(--red-text)";
-      sub.innerHTML = `${iconSvg("alert", 12)}<span>被控异常: ${esc(ln.host_error)}</span>`;
+      sub.innerHTML = `<span class="node-sub-l">${iconSvg("alert", 12)}<span>被控异常: ${esc(ln.host_error)}</span></span>`;
     } else {
       sub.className = "node-sub hidden";
     }
@@ -2581,7 +2813,13 @@ body.t-dark .dev-ic{background:#3A3A40}
     $("assistStatus").classList.toggle("hidden", idle);
     $("assistCopy").classList.toggle("hidden", share.state !== "waiting");
     $("assistAllow").classList.toggle("hidden", share.state !== "request");
-    const stopLbl = share.state === "active" ? "结束共享" : share.state === "request" ? "拒绝" : "取消";
+    const stopLbl = share.state === "active"
+      ? "结束共享"
+      : share.state === "ext_display_active"
+        ? "结束副屏"
+        : share.state === "request"
+          ? "拒绝"
+          : "取消";
     $("assistStop").textContent = stopLbl;
 
     // Dedicated Assist Page card
@@ -2604,7 +2842,9 @@ body.t-dark .dev-ic{background:#3A3A40}
     switch (share.state) {
       case "opening": title = "正在生成连接码…"; break;
       case "waiting": title = "远控码 " + share.code.slice(0, 4) + " " + share.code.slice(4); detail = "5 分钟内有效，仅限单次协助使用。"; break;
-      case "lan_waiting": title = "等待手机配对"; detail = "在「手机远控」页查看二维码或桌面配对码。"; break;
+      case "lan_waiting": title = "等待手机配对"; detail = "在「手机远控 / 副屏」页查看二维码或桌面配对码。"; break;
+      case "ext_display_waiting": title = "等待手机扫码接入扩展副屏"; detail = "在「手机远控 / 副屏」页扫码即可将手机作为电脑的无线扩展副屏。"; break;
+      case "ext_display_active": title = "手机扩展副屏运行中 · " + (share.client_name || "Android"); detail = `分辨率 ${share.resolution || "自动适配"} · 可在系统显示设置中排列副屏位置，随时结束。`; break;
       case "request": title = (share.name || "对方设备") + " 请求控制本机"; detail = "确认对方是与你联系的人。同意后会共享屏幕和键鼠控制。"; break;
       case "connecting": title = "正在建立加密协助会话…"; break;
       case "active": title = "正在被控"; detail = "会话全程端到端加密，可随时结束。"; break;
@@ -2630,21 +2870,25 @@ body.t-dark .dev-ic{background:#3A3A40}
         '</div></div><button type="button" class="btn sec sm" data-banner-act="' + action + '">' +
         label + '</button></div>');
     }
-    if (snap.session.kind === "connected") {
-      const c = snap.session;
+    const sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
+    sessions.forEach((c, idx) => {
+      const audioPill = c.mic_active
+        ? `<span class="badge t-green">${iconSvg("mic", 11)}双向通话</span>`
+        : (c.audio_active ? `<span class="badge t-cyan">${iconSvg("volume", 11)}音频</span>` : "");
       parts.push(
         `<div class="banner b-green">` +
           `<span class="b-ic">${iconSvg("monitor", 16)}</span>` +
-          `<div class="b-body"><div class="b-title"><span>正在远控 ${esc(c.host_name)}</span><span class="tag-pill mono">${esc(c.host_ip)}</span>${c.view_only ? `<span class="badge t-amber">只读</span>` : ""}</div>` +
+          `<div class="b-body"><div class="b-title"><span>正在远控 ${esc(c.host_name)}</span><span class="tag-pill mono">${esc(c.host_ip)}</span>${c.view_only ? `<span class="badge t-amber">只读</span>` : ""}${audioPill}</div>` +
           `<div class="b-desc mono">${c.width}×${c.height} · ${c.rtt_ms.toFixed(1)} ms · ${Math.round(c.fps)} FPS</div></div>` +
           `<div class="b-acts">` +
-            (c.file_transfer_available ? `<button class="btn sec sm" type="button" data-banner-act="file-transfer">${iconSvg("folder", 13)}文件传输</button>` : "") +
-            `<button class="btn sec sm" type="button" data-banner-act="focus-session">定位窗口</button>` +
-            `<button class="btn danger sm" type="button" data-banner-act="disconnect-session">断开</button>` +
+            (c.file_transfer_available ? `<button class="btn sec sm" type="button" data-banner-act="file-transfer" data-sid="${c.session_id}">${iconSvg("folder", 13)}文件传输</button>` : "") +
+            `<button class="btn sec sm" type="button" data-banner-act="focus-session" data-sid="${c.session_id}">定位窗口</button>` +
+            `<button class="btn danger sm" type="button" data-banner-act="disconnect-session" data-sid="${c.session_id}">断开</button>` +
+            (sessions.length > 1 && idx === 0 ? `<button class="btn sec sm" type="button" data-banner-act="disconnect-all-sessions">全部断开 (${sessions.length})</button>` : "") +
           `</div>` +
         `</div>`
       );
-    }
+    });
 
     if (snap.platform === "mac" && snap.local_node.allow_incoming && snap.macos_permissions) {
       const mp = snap.macos_permissions;
@@ -2771,18 +3015,24 @@ body.t-dark .dev-ic{background:#3A3A40}
       const sig = JSON.stringify(online);
       if (sig !== ui.lastOnlineSig) {
         ui.lastOnlineSig = sig;
-        $("onlineGrid").innerHTML = online.map(p =>
-          `<div class="dcard" ${peerAttrs(p)} title="单击切换壁纸预览 · 双击直接连接 ${esc(p.hostname)}">` +
-            `<div class="dc-av os-${p.os_kind}">${iconSvg(p.os_kind, 18)}<span class="st"></span></div>` +
-            `<div class="dc-id">` +
-              `<div class="dc-nm" title="${esc(p.hostname)}">${esc(p.hostname)}</div>` +
-              `<div class="dc-sub">` +
-                `<span class="link-pill tone-${esc(p.link_tone)}">${signalBarsHtml(p.signal_bars)}<span>${esc(p.link_label)}</span></span>` +
+        $("onlineGrid").innerHTML = online.map(p => {
+          const connected = p.connected_session_id != null;
+          const goAct = connected ? `data-peer-act="focus" data-sid="${p.connected_session_id}"` : `data-peer-act="connect"`;
+          const goTitle = connected ? `切换到 ${esc(p.hostname)} 远控窗口` : `连接 ${esc(p.hostname)}（支持多设备同时远控）`;
+          return (
+            `<div class="dcard" ${peerAttrs(p)} title="单击切换壁纸预览 · 双击直接连接 ${esc(p.hostname)}">` +
+              `<div class="dc-av os-${p.os_kind}">${iconSvg(p.os_kind, 18)}<span class="st"></span></div>` +
+              `<div class="dc-id">` +
+                `<div class="dc-nm" title="${esc(p.hostname)}">${esc(p.hostname)}</div>` +
+                `<div class="dc-sub">` +
+                  (connected ? `<span class="link-pill tone-green">已连接</span>` : "") +
+                  `<span class="link-pill tone-${esc(p.link_tone)}">${signalBarsHtml(p.signal_bars)}<span>${esc(p.link_label)}</span></span>` +
+                `</div>` +
               `</div>` +
-            `</div>` +
-            `<button class="dc-go" type="button" data-peer-act="connect" ${peerAttrs(p)} title="直接连接 ${esc(p.hostname)}">${iconSvg("arrowRight", 15)}</button>` +
-          `</div>`
-        ).join("");
+              `<button class="dc-go" type="button" ${goAct} ${peerAttrs(p)} title="${goTitle}">${iconSvg(connected ? "max" : "arrowRight", 15)}</button>` +
+            `</div>`
+          );
+        }).join("");
       }
       updateSpotlightPeers(online);
     } else {
@@ -2832,6 +3082,30 @@ body.t-dark .dev-ic{background:#3A3A40}
         : `<button class="btn pri sm" type="button" data-vdd-cmd="install"${dis}>${vdd.busy ? "正在安装..." : "一键安装驱动"}</button>`;
     }
 
+    const vmic = snap.virtual_mic || { ready: false, busy: false, device_name: null, badge_text: "未检测", badge_tone: "muted" };
+    $("vmicStateBadge").className = `badge t-${vmic.badge_tone}`;
+    $("vmicStateBadge").innerHTML = `<span class="dot"></span>${esc(vmic.badge_text)}`;
+    if (vmic.ready && vmic.device_name) {
+      $("vmicSubText").textContent = `已检测到虚拟音频设备：${vmic.device_name}（主控端开启麦克风后自动透传至该设备）`;
+    } else if (snap.platform === "mac") {
+      $("vmicSubText").textContent = "macOS 需安装 BlackHole 2ch（brew install blackhole-2ch）即可作为远端虚拟麦克风收声";
+    } else if (snap.platform === "linux") {
+      $("vmicSubText").textContent = "Linux 在远控开启麦克风时通过 PulseAudio / PipeWire 自动创建虚拟麦克风，无需额外驱动";
+    } else {
+      $("vmicSubText").textContent = "安装免费的 VB-Cable 虚拟声卡驱动后，主控端麦克风可实时透传给本机微信、会议与游戏语音";
+    }
+    const isWin = snap.platform === "win";
+    $("vmicActionRow").classList.toggle("hidden", !isWin);
+    if (isWin) {
+      const dis = vmic.busy ? " disabled" : "";
+      $("vmicActionHint").textContent = vmic.ready
+        ? "VB-Cable 已就绪，如需重装可点击右侧按钮"
+        : "一键下载并静默安装官方 VB-Cable 驱动（需管理员权限）";
+      $("vmicActions").innerHTML = vmic.ready
+        ? `<button class="btn sec sm" type="button" data-vmic-cmd="install"${dis}>${vmic.busy ? "正在处理..." : "重新安装 / 修复"}</button>`
+        : `<button class="btn pri sm" type="button" data-vmic-cmd="install"${dis}>${vmic.busy ? "正在安装..." : "一键安装 VB-Cable 驱动"}</button>`;
+    }
+
     $("cfgPathText").textContent = snap.config.config_path;
     $("cfgUpdateRepo").placeholder = snap.config.default_repo_hint;
     $("netSvcQuickRow").classList.toggle("hidden", snap.service.active || !snap.config.has_credentials);
@@ -2879,9 +3153,9 @@ body.t-dark .dev-ic{background:#3A3A40}
   }
 
   function renderModalsAndToast(snap) {
-    const sess = snap.session;
+    const sess = snap.pending_connect;
     const mConn = $("modalConnecting");
-    if (sess.kind === "connecting") {
+    if (sess && sess.kind === "connecting") {
       mConn.classList.remove("hidden");
       $("connTitle").textContent = `正在连接 ${sess.target_name}`;
       $("connIp").textContent = sess.target_ip;
@@ -2898,10 +3172,10 @@ body.t-dark .dev-ic{background:#3A3A40}
     }
 
     const mPw = $("modalPassword");
-    if (sess.kind === "need_password") {
+    if (sess && sess.kind === "need_password") {
       mPw.classList.remove("hidden");
       $("pwViewOnlyBadge").classList.toggle("hidden", !sess.view_only);
-      $("pwTargetMeta").textContent = `${sess.target_name} · ${sess.target_ip}`;
+      $("pwTargetMeta").textContent = `${sess.target_name} · ${sess.target_ip}` + (sess.force_takeover ? " · 断开并接管" : "");
       $("pwModalField").classList.toggle("invalid", !!sess.error);
       if (sess.error) {
         $("pwModalErr").classList.remove("hidden");
@@ -2917,7 +3191,7 @@ body.t-dark .dev-ic{background:#3A3A40}
         $("pwModalErr").classList.add("hidden");
         ui.lastPwErr = null;
       }
-      const key = `${sess.target_ip}:${sess.view_only}`;
+      const key = `${sess.target_ip}:${sess.view_only}:${!!sess.force_takeover}`;
       if (ui.lastPwTargetKey !== key) {
         ui.lastPwTargetKey = key;
         ui.showModalPw = false;
@@ -2934,12 +3208,23 @@ body.t-dark .dev-ic{background:#3A3A40}
     }
 
     const mCert = $("modalCertChanged");
-    if (sess.kind === "cert_changed") {
+    if (sess && sess.kind === "cert_changed") {
       mCert.classList.remove("hidden");
       $("certViewOnlyBadge").classList.toggle("hidden", !sess.view_only);
       $("certTargetMeta").textContent = `${sess.target_name} · ${sess.target_ip}`;
     } else {
       mCert.classList.add("hidden");
+    }
+
+    const mBusy = $("modalHostBusy");
+    if (sess && sess.kind === "host_busy") {
+      mBusy.classList.remove("hidden");
+      $("busyViewOnlyBadge").classList.toggle("hidden", !sess.view_only);
+      $("busyTargetMeta").textContent = `${sess.target_name} · ${sess.target_ip}`;
+      $("busyNoteText").textContent =
+        `该主机当前正被「${sess.occupied_by || "另一台设备"}」远程控制。你可以选择「仅断开对方」释放被控端，或「断开并接管」立即断开对方并进入桌面。`;
+    } else {
+      mBusy.classList.add("hidden");
     }
 
     const tw = $("toastWrap");

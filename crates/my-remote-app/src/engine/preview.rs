@@ -11,8 +11,9 @@ use base64::Engine as _;
 use my_remote_net::quic_transport::QuicViewerClient;
 use my_remote_proto::preview::MAX_PREVIEW_RESPONSE_BYTES;
 use my_remote_proto::{
-    decode_frame_payload, read_frame_payload_limited, write_framed_msg, DesktopPreviewRequest,
-    DesktopPreviewResponse, DesktopPreviewStatus, PlatformOs, DESKTOP_PREVIEW_PROTOCOL,
+    decode_frame_payload, read_frame_payload_limited, read_framed_msg_limited, write_framed_msg,
+    DesktopPreviewRequest, DesktopPreviewResponse, DesktopPreviewStatus, HostControlRequest,
+    HostControlResponse, PlatformOs, DESKTOP_PREVIEW_PROTOCOL, HOST_CONTROL_PROTOCOL,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -42,6 +43,8 @@ pub struct DesktopPreviewUpdate {
     pub image_height: u32,
     pub captured_unix_ms: u64,
     pub latency_ms: u64,
+    /// 若目标设备正在被远控 (`state == "busy"`)，返回当前正在控制它的主控端名称
+    pub active_controller: Option<String>,
 }
 
 impl DesktopPreviewUpdate {
@@ -59,6 +62,7 @@ impl DesktopPreviewUpdate {
             image_height: 0,
             captured_unix_ms: 0,
             latency_ms: 0,
+            active_controller: None,
         }
     }
 }
@@ -188,11 +192,17 @@ pub(super) fn to_update(
     };
     let (state, default_msg) = match resp.status {
         DesktopPreviewStatus::Ok => ("ok", None),
-        DesktopPreviewStatus::NeedPassword => ("password", Some("对方已启用访问密码，连接验证后即可查看")),
-        DesktopPreviewStatus::Unauthorized => ("unauthorized", Some("私人网络凭证不一致，无法预览")),
-        DesktopPreviewStatus::Disabled => ("disabled", Some("对方已关闭壁纸预览")),
-        DesktopPreviewStatus::InSession => ("busy", Some("该设备正在被远程控制")),
-        DesktopPreviewStatus::Unavailable => ("unavailable", Some("暂未获取到对方的系统桌面壁纸")),
+        DesktopPreviewStatus::NeedPassword => ("password", Some("对方已启用访问密码，连接验证后即可查看".to_string())),
+        DesktopPreviewStatus::Unauthorized => ("unauthorized", Some("私人网络凭证不一致，无法预览".to_string())),
+        DesktopPreviewStatus::Disabled => ("disabled", Some("对方已关闭壁纸预览".to_string())),
+        DesktopPreviewStatus::InSession => (
+            "busy",
+            Some(match resp.active_controller.as_deref() {
+                Some(name) if !name.is_empty() => format!("正被「{name}」远程控制中"),
+                _ => "该设备正在被远程控制".to_string(),
+            }),
+        ),
+        DesktopPreviewStatus::Unavailable => ("unavailable", Some("暂未获取到对方的系统桌面壁纸".to_string())),
     };
     let image = (state == "ok" && !resp.jpeg.is_empty()).then(|| {
         format!(
@@ -203,7 +213,7 @@ pub(super) fn to_update(
     DesktopPreviewUpdate {
         target_ip: target_ip.to_string(),
         state: if state == "ok" && image.is_none() { "unavailable" } else { state },
-        message: resp.message.or_else(|| default_msg.map(str::to_string)),
+        message: resp.message.or(default_msg),
         image,
         host_name: resp.host_name,
         host_os: os_key(resp.host_os),
@@ -213,7 +223,42 @@ pub(super) fn to_update(
         image_height: resp.image_height,
         captured_unix_ms: resp.captured_unix_ms,
         latency_ms,
+        active_controller: resp.active_controller,
     }
+}
+
+/// 发送独立管理指令：断开占用目标主机的其他主控端（不建立新的远控会话）
+pub(super) async fn send_host_disconnect(
+    target_addr: SocketAddr,
+    network_token: &str,
+    auth_token: String,
+    expected_fingerprint: Option<&str>,
+) -> anyhow::Result<HostControlResponse> {
+    let client = QuicViewerClient::new_mesh_verified(network_token, expected_fingerprint)
+        .context("初始化加密管理通道失败")?;
+    let conn = timeout(CONNECT_TIMEOUT, client.connect(target_addr))
+        .await
+        .map_err(|_| anyhow!("连接目标主机超时"))??;
+    let outcome = async {
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        let req = HostControlRequest::disconnect_active(local_hostname(), auth_token);
+        write_framed_msg(&mut tx, &req).await?;
+        let _ = tx.finish();
+        let resp: HostControlResponse = timeout(
+            RESPONSE_TIMEOUT,
+            read_framed_msg_limited(&mut rx, 4096),
+        )
+        .await
+        .map_err(|_| anyhow!("等待主机响应超时"))??;
+        anyhow::ensure!(
+            resp.control_protocol == HOST_CONTROL_PROTOCOL,
+            "目标主机版本较旧，不支持远程断开其他设备"
+        );
+        Ok(resp)
+    }
+    .await;
+    conn.close(0u32.into(), b"host control done");
+    outcome
 }
 
 /// 一次性拉取并发布结果（由 `EngineRuntime` 在受监管的后台任务中调用）
@@ -253,6 +298,7 @@ mod tests {
             image_width: 1078,
             image_height: 700,
             captured_unix_ms: 42,
+            active_controller: None,
             jpeg,
         }
     }

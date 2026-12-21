@@ -2,17 +2,25 @@ use anyhow::{anyhow, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod audio;
 pub mod file_transfer;
 pub mod mobile;
 pub mod preview;
 
+pub use audio::{
+    AudioCodec, AudioDeviceInfo, AudioDirection, AudioFramePacket, RemoteAudioConfig,
+    RemoteAudioState, AUDIO_FRAME_MS, AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE,
+    MAX_AUDIO_PACKET_BYTES,
+};
 pub use preview::{
-    DesktopPreviewRequest, DesktopPreviewResponse, DesktopPreviewStatus, DESKTOP_PREVIEW_PROTOCOL,
+    DesktopPreviewRequest, DesktopPreviewResponse, DesktopPreviewStatus, HostControlAction,
+    HostControlRequest, HostControlResponse, HostControlStatus, DESKTOP_PREVIEW_PROTOCOL,
+    HOST_CONTROL_PROTOCOL,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
-/// 桌面远控统一协议版本（v16：显式双向子流头 `BiStreamHeader` + `HostCapabilities` 能力集，清理 v10–v15 历史兼容分支）
-pub const DESKTOP_PROTOCOL_VERSION: u16 = 16;
+/// 桌面远控统一协议版本（v17：会话抢占/远程断开、手机扩展副屏模式、双向低延迟音频/麦克风与多设备并发会话）
+pub const DESKTOP_PROTOCOL_VERSION: u16 = 17;
 /// Two bidirectional streams are reserved for session control and clipboard traffic.
 pub const MAX_ADDITIONAL_DISPLAYS: usize = 14;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024; // 32 MiB 防异常包保护
@@ -208,6 +216,20 @@ impl DisplayInputArea {
     }
 }
 
+/// 远控会话工作模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SessionMode {
+    /// 标准远程桌面控制（主屏 + 可选多副屏）
+    #[default]
+    Desktop,
+    /// 无线扩展副屏模式（如手机作为电脑副屏：保留主机主屏不变，动态创建/共享扩展副屏）
+    ExtendedDisplay {
+        width: u32,
+        height: u32,
+        dpi_scale: u16,
+    },
+}
+
 /// 握手请求
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -217,9 +239,13 @@ pub struct ClientHello {
     pub auth_token: String,
     pub preferred_color_mode: ColorMode,
     pub preferred_keymap: KeymapProfile,
+    /// 当目标主机正被其他设备控制时，是否经用户确认强制断开对方并接管控制权
+    pub force_takeover: bool,
+    /// 会话模式：标准远控桌面 或 无线扩展副屏
+    pub session_mode: SessionMode,
 }
 
-/// v16 被控端在握手 `HostWelcome` 中显式宣告的会话能力集（替代分散的协议版本号比较）
+/// v17 被控端在握手 `HostWelcome` 中显式宣告的会话能力集
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostCapabilities {
     pub multi_monitor: bool,
@@ -228,9 +254,13 @@ pub struct HostCapabilities {
     pub virtual_display: bool,
     pub secondary_resolution: bool,
     pub clipboard_bulk: bool,
+    pub remote_audio: bool,
+    pub remote_mic: bool,
+    pub session_takeover: bool,
+    pub extended_display_session: bool,
 }
 
-/// v16 双向子流显式类型头（在每条非控制双向流的首帧发送，彻底消除按顺序猜测的 Stream 3 与魔数选择器）
+/// v17 双向子流显式类型头（在每条非控制双向流的首帧发送，彻底消除按顺序猜测的 Stream 3 与魔数选择器）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BiStreamHeader {
     /// 低优先级剪贴板大文件/图片双向流
@@ -239,6 +269,8 @@ pub enum BiStreamHeader {
     SecondaryDisplay { display_id: u32 },
     /// 按需打开的双向文件传输 RPC/数据流
     FileTransfer,
+    /// 高优先级双向远程音频流（被控端扬声器回传 + 主控端麦克风透传）
+    Audio,
 }
 
 /// 通知提示严重级别（供主控端 HUD / 状态提示做结构化着色，无需解析中文提示子串）
@@ -263,6 +295,8 @@ pub struct HostWelcome {
     pub display_height: u32,
     pub active_color_mode: ColorMode,
     pub capabilities: HostCapabilities,
+    /// 若因「已有其他主控端连接」被拒，返回当前占用的主控端设备名称，供弹窗提示一键接管
+    pub busy_by: Option<String>,
 }
 
 /// 远端主显示器支持的单个分辨率模式（去重后的宽高与最高刷新率）
@@ -507,6 +541,19 @@ pub enum ControlMsg {
         width: u32,
         height: u32,
     },
+    /// 被控端通知当前主控端：会话已被另一设备接管或被控端手动断开
+    SessionKicked {
+        by_client: String,
+        reason: String,
+    },
+    /// 主控端查询被控端音频与虚拟麦克风状态
+    QueryAudioState,
+    /// 被控端下发当前音频与虚拟麦克风实时状态
+    AudioState(RemoteAudioState),
+    /// 主控端实时修改远程扬声器、被控端静音与远程麦克风设置
+    SetAudioConfig(RemoteAudioConfig),
+    /// 主控端请求在被控端安装虚拟麦克风驱动（如 Windows VB-Cable）
+    InstallVirtualMicDriver,
 }
 
 /// 文件剪贴板清单条目（相对路径统一使用 `/` 分隔，严禁 `..`、盘符或绝对路径）
@@ -739,7 +786,7 @@ mod display_tests {
     }
 
     #[test]
-    fn v16_protocol_messages_and_bi_stream_headers_roundtrip() -> Result<()> {
+    fn v17_protocol_messages_and_bi_stream_headers_roundtrip() -> Result<()> {
         let caps = HostCapabilities {
             multi_monitor: true,
             stream_quality: true,
@@ -747,6 +794,10 @@ mod display_tests {
             virtual_display: true,
             secondary_resolution: true,
             clipboard_bulk: true,
+            remote_audio: true,
+            remote_mic: true,
+            session_takeover: true,
+            extended_display_session: true,
         };
         let welcome = HostWelcome {
             accepted: true,
@@ -758,21 +809,37 @@ mod display_tests {
             display_height: 1440,
             active_color_mode: ColorMode::BuildToLossless444,
             capabilities: caps,
+            busy_by: Some("Other-PC".into()),
         };
         let w_bytes = bincode::serialize(&welcome)?;
         let w_dec: HostWelcome = bincode::deserialize(&w_bytes)?;
         assert_eq!(w_dec.protocol_version, DESKTOP_PROTOCOL_VERSION);
         assert_eq!(w_dec.capabilities, caps);
+        assert_eq!(w_dec.busy_by.as_deref(), Some("Other-PC"));
 
         for hdr in [
             BiStreamHeader::ClipboardBulk,
             BiStreamHeader::SecondaryDisplay { display_id: 2 },
             BiStreamHeader::FileTransfer,
+            BiStreamHeader::Audio,
         ] {
             let encoded = bincode::serialize(&hdr)?;
             let decoded: BiStreamHeader = bincode::deserialize(&encoded)?;
             assert_eq!(decoded, hdr);
         }
+
+        let audio_pkt = AudioFramePacket {
+            seq: 42,
+            timestamp_us: 123456,
+            direction: AudioDirection::HostSpeaker,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            channels: 2,
+            sample_count: AUDIO_FRAME_SAMPLES as u32,
+            codec: AudioCodec::Qoa,
+            data: vec![1, 2, 3, 4],
+        };
+        let audio_dec: AudioFramePacket = bincode::deserialize(&bincode::serialize(&audio_pkt)?)?;
+        assert_eq!(audio_dec, audio_pkt);
 
         for sev in [
             NoticeSeverity::Info,

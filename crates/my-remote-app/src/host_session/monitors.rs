@@ -1,5 +1,6 @@
 //! 被控端副屏目录管理、分辨率热切换与子流多路分发（副屏视频流 + 文件传输流）。
 
+use super::audio_pipeline::HostAudioController;
 use super::video_pipeline::{video, VideoOutput, VideoSettings};
 use super::{lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 use crate::clipboard::ClipboardSyncHandle;
@@ -197,8 +198,7 @@ impl Drop for OpenDisplay {
     }
 }
 
-/// 统一 v16 双向子流路由器：读取首帧显式 `BiStreamHeader`，将剪贴板大文件流、副屏视频流与文件传输流彻底解耦，
-/// 消除按打开顺序赌注的 Stream 3 死锁与魔数选择器。
+/// 统一 v17 双向子流路由器：读取首帧显式 `BiStreamHeader`，将剪贴板大文件流、副屏视频流、文件传输流与双向音频流彻底解耦。
 pub(super) async fn serve_substreams(
     conn: &QuicConnection,
     trusted_session: bool,
@@ -207,6 +207,7 @@ pub(super) async fn serve_substreams(
     settings: VideoSettings,
     clipboard_sync: Option<Arc<ClipboardSyncHandle>>,
     files: Option<file_transfer::Server>,
+    audio: Option<Arc<HostAudioController>>,
 ) -> Result<()> {
     let cancel = settings.cancel.clone();
     let clipboard_bound = Arc::new(AtomicBool::new(false));
@@ -222,6 +223,7 @@ pub(super) async fn serve_substreams(
                 let clipboard_sync = clipboard_sync.clone();
                 let clipboard_bound = clipboard_bound.clone();
                 let files = files.clone();
+                let audio = audio.clone();
                 let cancel_sub = cancel.clone();
                 streams.spawn(async move {
                     let result = async {
@@ -250,6 +252,12 @@ pub(super) async fn serve_substreams(
                             }
                             BiStreamHeader::FileTransfer => {
                                 files.context("当前会话未启用文件传输")?.serve(send, recv).await
+                            }
+                            BiStreamHeader::Audio => {
+                                audio
+                                    .context("当前会话未启用远程音频通道")?
+                                    .serve_audio_stream(send, recv)
+                                    .await
                             }
                         }
                     }
@@ -395,7 +403,7 @@ mod tests {
                 let _file_scope = stop.drop_guard();
                 tokio::select! {
                     res = primary => res,
-                    res = serve_substreams(&conn, true, catalog, host_inputs, settings, None, Some(files)) => res,
+                    res = serve_substreams(&conn, true, catalog, host_inputs, settings, None, Some(files), None) => res,
                     _ = conn.closed() => Ok(()),
                 }
             });

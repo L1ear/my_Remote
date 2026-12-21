@@ -11,6 +11,7 @@
 //! - `more_popover.rs`：释放卡键 / CAD / 只读 / 悬浮窗偏好面板；
 //! - `toast.rs`：基于结构化 `NoticeSeverity` 的会话提示气泡与剪贴板传输进度胶囊。
 
+mod audio_popover;
 mod capsule;
 mod display_popover;
 mod more_popover;
@@ -134,6 +135,15 @@ pub fn render_remote_hud(
                     hud_rect,
                     info,
                     local_monitor_px,
+                    ui_state,
+                    engine,
+                ),
+                HudPopover::Audio => audio_popover::render_audio_popover(
+                    ctx,
+                    pop_id,
+                    work_screen,
+                    hud_rect,
+                    info,
                     ui_state,
                     engine,
                 ),

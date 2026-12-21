@@ -133,6 +133,7 @@ pub(crate) fn window_native_hwnd(window: &Window) -> isize {
     imp::window_native_hwnd(window)
 }
 
+#[allow(dead_code)]
 pub(crate) fn foreground_native_hwnd() -> isize {
     imp::foreground_native_hwnd()
 }

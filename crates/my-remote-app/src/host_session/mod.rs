@@ -9,13 +9,17 @@
 //! - `video_pipeline.rs`：硬件 H.264 + 4:4:4 共享字典无损 Build-to-Lossless 混合视频管线；
 //! - `monitors.rs`：多副屏热枚举、分辨率切换与子通道复用（含文件传输路由）。
 
+mod audio_pipeline;
 mod control_router;
 mod handshake;
 mod input_pipeline;
 mod monitors;
 mod preview;
 mod session;
+mod slot;
 mod video_pipeline;
+
+pub use slot::{HostServerControl, HostSessionSlot};
 
 use anyhow::{Context, Result};
 use my_remote_net::quic_transport::QuicHostServer;
@@ -24,7 +28,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -115,7 +119,14 @@ pub async fn host(bind: SocketAddr) -> Result<()> {
         let _ = tx.send(true);
     });
 
-    serve_with_server(server, HostAuthPolicy::PairingCode(token), rx, None).await
+    serve_with_server(
+        server,
+        HostAuthPolicy::PairingCode(token),
+        rx,
+        None,
+        Arc::new(HostSessionSlot::new()),
+    )
+    .await
 }
 
 fn mesh_host_identity_key_path() -> std::path::PathBuf {
@@ -135,6 +146,24 @@ pub async fn run_host_server(
     shutdown: watch::Receiver<bool>,
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
 ) -> Result<()> {
+    let slot = Arc::new(HostSessionSlot::new());
+    run_host_server_with_slot(bind, auth, shutdown, on_event, slot).await
+}
+
+/// 创建被控端会话槽与外部控制句柄（支持本机一键断开当前远控连接）
+pub fn create_host_control() -> (Arc<HostSessionSlot>, HostServerControl) {
+    let slot = Arc::new(HostSessionSlot::new());
+    let ctrl = HostServerControl::new(Arc::clone(&slot));
+    (slot, ctrl)
+}
+
+pub async fn run_host_server_with_slot(
+    bind: SocketAddr,
+    auth: HostAuthPolicy,
+    shutdown: watch::Receiver<bool>,
+    on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
+    slot: Arc<HostSessionSlot>,
+) -> Result<()> {
     let server = match &auth {
         HostAuthPolicy::MeshTrusted { network_token, .. } => {
             let key_path = mesh_host_identity_key_path();
@@ -144,7 +173,7 @@ pub async fn run_host_server(
         _ => QuicHostServer::bind(bind)
             .with_context(|| format!("监听桌面服务 {} 失败", bind))?,
     };
-    serve_with_server(server, auth, shutdown, on_event).await
+    serve_with_server(server, auth, shutdown, on_event, slot).await
 }
 
 pub(crate) async fn serve_mobile(
@@ -166,7 +195,7 @@ pub(crate) async fn serve_mobile(
         connection,
         hello,
         &auth,
-        Arc::new(Semaphore::new(1)),
+        Arc::new(HostSessionSlot::new()),
         shutdown,
         None,
         &announced,
@@ -187,7 +216,41 @@ pub(crate) async fn serve_assistance(
         &conn,
         hello,
         &auth,
-        Arc::new(Semaphore::new(1)),
+        Arc::new(HostSessionSlot::new()),
+        shutdown,
+        Some(on_event),
+        &announced,
+    )
+    .await
+}
+
+/// 手机无线扩展副屏专用接收入口：不改动电脑物理主屏，动态挂载虚拟副屏供手机显示与触控
+pub(crate) async fn serve_assistance_extended_display(
+    server: &QuicHostServer,
+    token: String,
+    invitation_lifetime: Duration,
+    shutdown: watch::Receiver<bool>,
+    on_event: Arc<dyn Fn(HostStatusEvent) + Send + Sync>,
+) -> Result<()> {
+    let auth = HostAuthPolicy::Assistance(token);
+    let (conn, (tx, rx, mut hello)) =
+        handshake::accept_assistance_client(server, &auth, invitation_lifetime).await?;
+    if !matches!(
+        hello.session_mode,
+        my_remote_proto::SessionMode::ExtendedDisplay { .. }
+    ) {
+        hello.session_mode = my_remote_proto::SessionMode::ExtendedDisplay {
+            width: 1920,
+            height: 1080,
+            dpi_scale: 100,
+        };
+    }
+    let announced = AtomicBool::new(false);
+    session::session_with_hello(
+        &conn,
+        (tx, rx, hello),
+        &auth,
+        Arc::new(HostSessionSlot::new()),
         shutdown,
         Some(on_event),
         &announced,
@@ -200,13 +263,13 @@ async fn serve_with_server(
     auth: HostAuthPolicy,
     mut shutdown: watch::Receiver<bool>,
     on_event: Option<Arc<dyn Fn(HostStatusEvent) + Send + Sync>>,
+    slot: Arc<HostSessionSlot>,
 ) -> Result<()> {
     let local_addr = server.local_addr();
     if let Some(cb) = &on_event {
         cb(HostStatusEvent::Listening(local_addr));
     }
 
-    let slot = Arc::new(Semaphore::new(1));
     let mut sessions = JoinSet::new();
 
     loop {
@@ -341,6 +404,8 @@ mod tests {
                     auth_token: token.into(),
                     preferred_color_mode: ColorMode::Yuv444,
                     preferred_keymap: KeymapProfile::Native,
+                    force_takeover: false,
+                    session_mode: SessionMode::Desktop,
                 },
             )
             .await?;
@@ -373,6 +438,7 @@ mod tests {
             HostAuthPolicy::PairingCode("expected-secret".to_string()),
             shutdown_rx,
             Some(on_event),
+            Arc::new(HostSessionSlot::new()),
         ));
 
         let client = my_remote_net::quic_transport::QuicViewerClient::new_pinned(&fp)?;
@@ -387,6 +453,8 @@ mod tests {
                 auth_token: "wrong-secret".to_string(),
                 preferred_color_mode: ColorMode::BuildToLossless444,
                 preferred_keymap: KeymapProfile::Native,
+                force_takeover: false,
+                session_mode: SessionMode::Desktop,
             },
         )
         .await?;
@@ -420,6 +488,7 @@ mod tests {
             HostAuthPolicy::PairingCode("expected-secret".to_string()),
             shutdown_rx,
             Some(on_event),
+            Arc::new(HostSessionSlot::new()),
         ));
 
         let client = my_remote_net::quic_transport::QuicViewerClient::new_pinned(&fp)?;
@@ -519,7 +588,7 @@ mod tests {
             session::run_session(
                 &conn,
                 &policy,
-                Arc::new(Semaphore::new(1)),
+                Arc::new(HostSessionSlot::new()),
                 stop_rx,
                 None,
                 &announced,
@@ -537,6 +606,8 @@ mod tests {
                 auth_token: test_token,
                 preferred_color_mode: ColorMode::Yuv444,
                 preferred_keymap: KeymapProfile::Native,
+                force_takeover: false,
+                session_mode: SessionMode::Desktop,
             },
         )
         .await?;
@@ -608,6 +679,130 @@ mod tests {
         let _ = timeout(Duration::from_secs(3), host).await??;
         observed.context("未观察到远端 F24 按下")?;
         assert!(!is_down(), "断线后 F24 仍被按住");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_session_slot_takeover_kicks_active_and_hands_over_cleanly() -> Result<()> {
+        let slot = Arc::new(HostSessionSlot::new());
+        let addr_a: SocketAddr = "127.0.0.1:41001".parse()?;
+        let addr_b: SocketAddr = "127.0.0.1:41002".parse()?;
+
+        let (guard_a, kick_rx_a) = slot
+            .acquire("PC-A".to_string(), addr_a, false)
+            .await
+            .expect("first acquire should succeed");
+        assert_eq!(slot.active_client_name().as_deref(), Some("PC-A"));
+
+        // 不带 force_takeover 必须立即返回被 PC-A 占用
+        let busy = slot
+            .acquire("PC-B".to_string(), addr_b, false)
+            .await
+            .err()
+            .expect("non-force acquire must report busy");
+        assert_eq!(busy.occupied_by, "PC-A");
+
+        // 模拟 PC-A 收到 KickNotice 后优雅释放槽位
+        let a_task = tokio::spawn(async move {
+            let notice = timeout(Duration::from_secs(2), kick_rx_a)
+                .await
+                .expect("kick wait timed out")
+                .expect("kick channel closed");
+            assert_eq!(notice.by_client, "PC-B");
+            assert!(notice.reason.contains("PC-B"));
+            guard_a.release().await;
+        });
+
+        let (guard_b, _kick_rx_b) = slot
+            .acquire("PC-B".to_string(), addr_b, true)
+            .await
+            .expect("force takeover should succeed after old guard releases");
+        a_task.await?;
+        assert_eq!(slot.active_client_name().as_deref(), Some("PC-B"));
+        guard_b.release().await;
+        assert_eq!(slot.active_client_name(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_control_disconnect_kicks_active_controller_over_loopback_quic() -> Result<()> {
+        let server = QuicHostServer::bind("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr();
+        let fp = server.certificate_fingerprint().to_string();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let slot = Arc::new(HostSessionSlot::new());
+        let (guard_a, kick_rx_a) = slot
+            .acquire("PC-OCCUPY".to_string(), "127.0.0.1:41010".parse()?, false)
+            .await
+            .expect("occupy slot");
+
+        let a_task = tokio::spawn(async move {
+            let notice = timeout(Duration::from_secs(3), kick_rx_a)
+                .await
+                .expect("kick notice timeout")
+                .expect("kick rx dropped");
+            assert_eq!(notice.by_client, "PC-MANAGER");
+            guard_a.release().await;
+        });
+
+        let host = tokio::spawn(serve_with_server(
+            server,
+            HostAuthPolicy::PairingCode("valid-token".to_string()),
+            shutdown_rx,
+            None,
+            Arc::clone(&slot),
+        ));
+
+        let client = my_remote_net::quic_transport::QuicViewerClient::new_pinned(&fp)?;
+
+        // 1. 错误 token 必须被拒绝且不踢出当前控制端
+        let conn1 = client.connect(addr).await?;
+        let (mut tx1, mut rx1) = conn1.open_bi().await?;
+        write_framed_msg(
+            &mut tx1,
+            &HostControlRequest::disconnect_active("PC-INTRUDER".into(), "bad-token".into()),
+        )
+        .await?;
+        let resp1: HostControlResponse =
+            timeout(Duration::from_secs(3), read_framed_msg_limited(&mut rx1, 4096)).await??;
+        assert_eq!(resp1.control_protocol, HOST_CONTROL_PROTOCOL);
+        assert_eq!(resp1.status, HostControlStatus::Unauthorized);
+        assert_eq!(slot.active_client_name().as_deref(), Some("PC-OCCUPY"));
+        conn1.close(0u32.into(), b"done");
+
+        // 2. 合法 token 必须断开 PC-OCCUPY 并返回其名称
+        let conn2 = client.connect(addr).await?;
+        let (mut tx2, mut rx2) = conn2.open_bi().await?;
+        write_framed_msg(
+            &mut tx2,
+            &HostControlRequest::disconnect_active("PC-MANAGER".into(), "valid-token".into()),
+        )
+        .await?;
+        let resp2: HostControlResponse =
+            timeout(Duration::from_secs(3), read_framed_msg_limited(&mut rx2, 4096)).await??;
+        assert_eq!(resp2.control_protocol, HOST_CONTROL_PROTOCOL);
+        assert_eq!(resp2.status, HostControlStatus::Ok);
+        assert_eq!(resp2.disconnected_client.as_deref(), Some("PC-OCCUPY"));
+        conn2.close(0u32.into(), b"done");
+        a_task.await?;
+        assert_eq!(slot.active_client_name(), None);
+
+        // 3. 再次调用应返回 NoActiveSession
+        let conn3 = client.connect(addr).await?;
+        let (mut tx3, mut rx3) = conn3.open_bi().await?;
+        write_framed_msg(
+            &mut tx3,
+            &HostControlRequest::disconnect_active("PC-MANAGER".into(), "valid-token".into()),
+        )
+        .await?;
+        let resp3: HostControlResponse =
+            timeout(Duration::from_secs(3), read_framed_msg_limited(&mut rx3, 4096)).await??;
+        assert_eq!(resp3.status, HostControlStatus::NoActiveSession);
+        conn3.close(0u32.into(), b"done");
+
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(4), host).await??;
         Ok(())
     }
 }

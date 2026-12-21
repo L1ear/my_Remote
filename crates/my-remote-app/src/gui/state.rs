@@ -236,6 +236,7 @@ pub enum WindowCmd {
 pub enum HudPopover {
     Stats,
     Display,
+    Audio,
     Privacy,
     More,
 }
@@ -245,6 +246,7 @@ impl HudPopover {
         match self {
             Self::Stats => egui::Id::new("remote_hud_stats_popover"),
             Self::Display => egui::Id::new("remote_hud_display_popover"),
+            Self::Audio => egui::Id::new("remote_hud_audio_popover"),
             Self::Privacy => egui::Id::new("remote_hud_privacy_popover"),
             Self::More => egui::Id::new("remote_hud_more_popover"),
         }
@@ -486,10 +488,11 @@ pub struct UiLocalState {
     pub session_toast: Option<SessionToast>,
     /// 等待按序展示的后续会话提示气泡队列（彻底修复同帧到达的显示/虚拟屏通知互相吞没）
     pub pending_toasts: VecDeque<(String, NoticeSeverity)>,
-    /// 已同步到悬浮提示气泡的最新远端显示/虚拟屏/隐私通知（各自独立去重）
+    /// 已同步到悬浮提示气泡的最新远端显示/虚拟屏/隐私/音频通知（各自独立去重）
     pub last_seen_display_notice: Option<String>,
     pub last_seen_vdd_notice: Option<String>,
     pub last_seen_privacy_notice: Option<String>,
+    pub last_seen_audio_notice: Option<String>,
     /// 最近一次弹出的告警类提示及其时间（抑制 `Some -> None -> Some` 短时抖动重复弹窗）
     pub last_warning_toast_shown: Option<(String, Instant)>,
     /// 本次会话内被用户手动关闭的告警提示集合（避免点 `×` 后因状态抖动再次弹回）
@@ -555,6 +558,7 @@ impl UiLocalState {
             last_seen_display_notice: None,
             last_seen_vdd_notice: None,
             last_seen_privacy_notice: None,
+            last_seen_audio_notice: None,
             last_warning_toast_shown: None,
             dismissed_warning_toasts: HashSet::new(),
             cached_local_monitor_px: None,

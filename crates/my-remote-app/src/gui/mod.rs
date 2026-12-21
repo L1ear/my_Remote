@@ -28,8 +28,9 @@ mod widgets;
 use crate::config::ScaleMode;
 use crate::engine::{
     lock_unpoisoned, spawn_engine, ConnectedSessionInfo, EngineCommand, EngineHandle,
-    EngineUiSnapshot, FrameBufferState, GuiWake, SessionStatus,
+    EngineUiSnapshot, FrameBufferState, GuiWake, PendingConnectStatus, SessionId,
 };
+use std::collections::{HashMap, HashSet};
 use crate::tray::{acquire_single_instance_or_wake, SystemTrayHandle, TrayAction};
 use crate::viewer::renderer;
 use crate::win_kbd_hook::{HookLocalAction, WinKeyboardHook};
@@ -158,6 +159,7 @@ fn clamp_window_origin(
 
 /// 独立原生 `wgpu + egui` 远控桌面会话窗口实例
 struct ActiveSessionWindow {
+    session_id: SessionId,
     window: Arc<Window>,
     detached_display_id: Option<u32>,
     frames: Option<Arc<Mutex<FrameBufferState>>>,
@@ -308,6 +310,7 @@ impl ActiveSessionWindow {
         display_id: Option<u32>,
         placement: Option<TabPlacement>,
         frames: Option<Arc<Mutex<FrameBufferState>>>,
+        cascade_index: usize,
     ) -> Result<Self> {
         let desktop_size = frames.as_ref().map_or_else(
             || {
@@ -393,9 +396,18 @@ impl ActiveSessionWindow {
                     .max(min_h)
                     .min(area.height),
             );
+            let cascade_offset = if display_id.is_none() {
+                ((cascade_index % 5) as i32) * 32
+            } else {
+                0
+            };
             let center = PhysicalPosition::new(
-                origin.x + (area.width.saturating_sub(size.width) / 2) as i32,
-                origin.y + (area.height.saturating_sub(size.height) / 2) as i32,
+                origin.x
+                    + (area.width.saturating_sub(size.width) / 2) as i32
+                    + cascade_offset,
+                origin.y
+                    + (area.height.saturating_sub(size.height) / 2) as i32
+                    + cascade_offset,
             );
             let wanted = if let Some(origin) = placement.and_then(|p| p.origin_at_scale(sf)) {
                 origin
@@ -459,6 +471,7 @@ impl ActiveSessionWindow {
         window.request_redraw();
 
         Ok(Self {
+            session_id: info.session_id,
             window,
             detached_display_id: display_id,
             frames,
@@ -606,12 +619,12 @@ struct HybridGuiController {
     hub_focused: bool,
     hub_maximized: bool,
     appearance: AppearanceState,
-    file_window: Option<file_transfer::FileTransferWindow>,
+    file_windows: HashMap<SessionId, file_transfer::FileTransferWindow>,
     wake: Arc<dyn Fn(GuiWake) + Send + Sync>,
-    sessions: SessionWindowSet,
-    focused_session: Option<WindowId>,
+    sessions: HashMap<SessionId, SessionWindowSet>,
+    focused_session: Option<(SessionId, WindowId)>,
     #[cfg(windows)]
-    remote_drag_origin: Option<WindowId>,
+    remote_drag_origin: Option<(SessionId, WindowId)>,
     engine: EngineHandle,
     rt: tokio::runtime::Handle,
     tray_handle: Option<SystemTrayHandle>,
@@ -625,6 +638,27 @@ struct HybridGuiController {
 }
 
 impl HybridGuiController {
+    fn has_any_session_windows(&self) -> bool {
+        self.sessions.values().any(|s| !s.is_empty())
+    }
+
+    fn all_windows(&self) -> impl Iterator<Item = &ActiveSessionWindow> {
+        self.sessions.values().flat_map(|s| s.iter())
+    }
+
+    fn all_windows_mut(&mut self) -> impl Iterator<Item = &mut ActiveSessionWindow> {
+        self.sessions.values_mut().flat_map(|s| s.iter_mut())
+    }
+
+    fn find_window(&self, id: WindowId) -> Option<(SessionId, &ActiveSessionWindow)> {
+        for (&sid, set) in &self.sessions {
+            if let Some(win) = set.find_by_window_id(id) {
+                return Some((sid, win));
+            }
+        }
+        None
+    }
+
     fn sync_hub_state(&mut self, snap: &EngineUiSnapshot, force: bool) {
         if !self.hub_visible && !force {
             return;
@@ -657,15 +691,16 @@ impl HybridGuiController {
         theme::sync_global_appearance(kind, self.appearance.accent);
         sync_window_theme(&self.hub_window, self.appearance.theme_mode, light);
         self.webview_hub.set_background_light(light);
-        if let Some(transfer) = &self.file_window {
+        for transfer in self.file_windows.values() {
             transfer.apply_theme(self.appearance);
         }
-        for sess in self.sessions.iter_mut() {
-            sess.ui_state.theme_mode = self.appearance.theme_mode;
-            sess.ui_state.accent = self.appearance.accent;
-            sess.ui_state.system_dark = self.appearance.system_dark;
-            sync_window_theme(&sess.window, self.appearance.theme_mode, light);
-            theme::apply_appearance(&sess.egui_ctx, kind, self.appearance.accent);
+        let appearance = self.appearance;
+        for sess in self.all_windows_mut() {
+            sess.ui_state.theme_mode = appearance.theme_mode;
+            sess.ui_state.accent = appearance.accent;
+            sess.ui_state.system_dark = appearance.system_dark;
+            sync_window_theme(&sess.window, appearance.theme_mode, light);
+            theme::apply_appearance(&sess.egui_ctx, kind, appearance.accent);
             sess.window.request_redraw();
         }
     }
@@ -683,9 +718,31 @@ impl HybridGuiController {
         self.sync_hub_state(&snap, true);
     }
 
-    fn focused_window(&mut self) -> Option<&mut ActiveSessionWindow> {
-        let id = self.focused_session?;
-        self.sessions.find_by_window_id_mut(id)
+    fn focused_window(&mut self) -> Option<(SessionId, &mut ActiveSessionWindow)> {
+        let (sid, wid) = self.focused_session?;
+        self.sessions
+            .get_mut(&sid)?
+            .find_by_window_id_mut(wid)
+            .map(|w| (sid, w))
+    }
+
+    fn focus_session_window(&mut self, session_id: SessionId) {
+        let target = self
+            .sessions
+            .get(&session_id)
+            .and_then(|set| set.primary())
+            .map(|sess| {
+                sess.window.set_minimized(false);
+                sess.window.set_visible(true);
+                sess.window.focus_window();
+                sess.window.id()
+            });
+        if let Some(wid) = target {
+            if self.engine.handles_for(session_id).is_some() {
+                let view_only = !self.engine.can_send_input_for(session_id);
+                self.sync_session_focus_and_hook(session_id, wid, view_only, false);
+            }
+        }
     }
 
     fn ensure_kbd_hook_started(&mut self, force_reinstall: bool) {
@@ -724,6 +781,7 @@ impl HybridGuiController {
 
     fn sync_session_focus_and_hook(
         &mut self,
+        session_id: SessionId,
         window_id: WindowId,
         view_only: bool,
         request_close_session: bool,
@@ -731,7 +789,12 @@ impl HybridGuiController {
         if !request_close_session {
             self.ensure_kbd_hook_started(false);
         }
-        if self.sessions.find_by_window_id(window_id).is_none() {
+        if self
+            .sessions
+            .get(&session_id)
+            .and_then(|s| s.find_by_window_id(window_id))
+            .is_none()
+        {
             return;
         }
 
@@ -741,7 +804,11 @@ impl HybridGuiController {
             .kbd_hook
             .as_ref()
             .map_or(0, |hook| hook.telemetry().intercepted_count);
-        let os_focused = if let Some(sess) = self.sessions.find_by_window_id_mut(window_id) {
+        let os_focused = if let Some(sess) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|s| s.find_by_window_id_mut(window_id))
+        {
             sess.ui_state.win_hook_installed = hook_installed;
             sess.ui_state.win_hook_intercepted = hook_intercepted;
             sess.ui_state.win_hook_error = self.last_hook_error.clone();
@@ -753,21 +820,33 @@ impl HybridGuiController {
 
         let mut newly_focused = false;
         if os_focused {
-            if self.focused_session != Some(window_id) {
+            if self.focused_session != Some((session_id, window_id)) {
                 newly_focused = true;
-                self.focused_session = Some(window_id);
-                for sess in self.sessions.iter_mut() {
+                if let Some((prev_sid, _)) = self.focused_session {
+                    self.engine.send_input(prev_sid, InputEvent::ReleaseAll);
+                }
+                self.focused_session = Some((session_id, window_id));
+                self.engine.set_focused_session(Some(session_id));
+                for sess in self.all_windows_mut() {
                     sess.ui_state.focused = sess.window.id() == window_id;
                 }
-                self.engine.send_input(InputEvent::ReleaseAll);
-                self.engine.sync_clipboard_now();
-            } else if let Some(sess) = self.sessions.find_by_window_id_mut(window_id) {
+                self.engine.send_input(session_id, InputEvent::ReleaseAll);
+                self.engine.sync_clipboard_for(session_id);
+            } else if let Some(sess) = self
+                .sessions
+                .get_mut(&session_id)
+                .and_then(|s| s.find_by_window_id_mut(window_id))
+            {
                 sess.ui_state.focused = true;
             }
         }
 
-        if self.focused_session == Some(window_id) {
-            if let Some(sess) = self.sessions.find_by_window_id(window_id) {
+        if self.focused_session == Some((session_id, window_id)) {
+            if let Some(sess) = self
+                .sessions
+                .get(&session_id)
+                .and_then(|s| s.find_by_window_id(window_id))
+            {
                 let can_pan = renderer::can_pan_viewport(
                     remote_viewport_size(&sess.window),
                     sess.desktop_size(),
@@ -793,23 +872,25 @@ impl HybridGuiController {
     }
 
     fn sync_focused_session_hook(&mut self) {
-        if !self.engine.is_connected_fast() {
-            return;
-        }
-        let Some(window_id) = self.focused_session.or_else(|| {
-            self.sessions
-                .iter()
+        let Some((session_id, window_id)) = self.focused_session.or_else(|| {
+            self.all_windows()
                 .find(|s| platform::is_window_foreground(&s.window) || s.window.has_focus())
-                .map(|s| s.window.id())
+                .map(|s| (s.session_id, s.window.id()))
         }) else {
             return;
         };
-        let view_only = !self.engine.can_send_input_fast();
-        self.sync_session_focus_and_hook(window_id, view_only, false);
+        if self.engine.handles_for(session_id).is_none() {
+            return;
+        }
+        let view_only = !self.engine.can_send_input_for(session_id);
+        self.sync_session_focus_and_hook(session_id, window_id, view_only, false);
     }
 
     fn release_session_focus(&mut self) {
-        self.focused_session = None;
+        if let Some((sid, _)) = self.focused_session.take() {
+            self.engine.send_input(sid, InputEvent::ReleaseAll);
+        }
+        self.engine.set_focused_session(None);
         #[cfg(windows)]
         {
             self.remote_drag_origin = None;
@@ -818,30 +899,59 @@ impl HybridGuiController {
             hook.set_active(false);
             hook.set_target_hwnd(0);
         }
-        self.engine.send_input(InputEvent::ReleaseAll);
     }
 
-    fn drop_session_windows(&mut self, notify_engine_disconnect: bool) {
-        if !self.sessions.is_empty() {
+    fn unload_hook_if_no_sessions(&mut self) {
+        if !self.has_any_session_windows() {
+            self.kbd_hook = None;
+            self.last_seen_hook_callbacks = 0;
+            self.last_hook_reinstall = None;
+            self.last_hook_error = None;
+        }
+    }
+
+    fn drop_one_session(&mut self, session_id: SessionId, notify_engine_disconnect: bool) {
+        if self
+            .focused_session
+            .is_some_and(|(sid, _)| sid == session_id)
+        {
             self.release_session_focus();
-            // 直接释放会话窗口（先销毁 wgpu::Surface，再由 NSWindow::close / DestroyWindow 干净关闭）：
-            // 绝不在销毁前调用 set_fullscreen(false) 触发 macOS 退出全屏缩小动画中途关窗导致的窗口缩小/黑屏残留异常！
+        }
+        #[cfg(windows)]
+        if self
+            .remote_drag_origin
+            .is_some_and(|(sid, _)| sid == session_id)
+        {
+            self.remote_drag_origin = None;
+        }
+        self.file_windows.remove(&session_id);
+        if let Some(mut set) = self.sessions.remove(&session_id) {
+            set.clear();
+        }
+        self.unload_hook_if_no_sessions();
+        if notify_engine_disconnect {
+            self.engine.send(EngineCommand::DisconnectSession(session_id));
+        }
+    }
+
+    fn drop_all_sessions(&mut self, notify_engine_disconnect: bool) {
+        if self.has_any_session_windows() {
+            self.release_session_focus();
+            for set in self.sessions.values_mut() {
+                set.clear();
+            }
             self.sessions.clear();
         }
-        // 无远控会话时卸载全局低级键盘钩子，避免托盘长期闲置期间触发 Windows LowLevelHooksTimeout 被静默摘除
-        self.kbd_hook = None;
-        self.last_seen_hook_callbacks = 0;
-        self.last_hook_reinstall = None;
-        self.last_hook_error = None;
+        self.file_windows.clear();
+        self.unload_hook_if_no_sessions();
         if notify_engine_disconnect {
-            self.engine.send(EngineCommand::CancelOrDisconnect);
+            self.engine.send(EngineCommand::DisconnectAllSessions);
         }
     }
 
     fn shutdown_all(&mut self) {
         crate::privacy::mark_app_exiting();
-        self.file_window = None;
-        self.drop_session_windows(false);
+        self.drop_all_sessions(false);
         self.engine.shutdown_and_wait(Duration::from_millis(2500));
         self.should_exit = true;
     }
@@ -850,18 +960,21 @@ impl HybridGuiController {
         self.engine.send(EngineCommand::StopAssistance);
         let snap = self.engine.snapshot();
         if self.tray_handle.is_some() && snap.config.close_to_tray {
-            // 关闭主工作台到系统托盘：仅取消尚未建立的握手/密码/证书确认弹窗，绝不断开已建立的独立远控桌面窗口！
-            match snap.session_status {
-                SessionStatus::Connecting { .. } => {
-                    self.engine.send(EngineCommand::CancelOrDisconnect);
+            // 关闭主工作台到系统托盘：仅取消尚未建立的握手/密码/证书/抢占弹窗，绝不断开已建立的独立远控桌面窗口！
+            match snap.pending_connect {
+                Some(PendingConnectStatus::Connecting { .. }) => {
+                    self.engine.send(EngineCommand::CancelPendingConnect);
                 }
-                SessionStatus::NeedPassword { .. } => {
+                Some(PendingConnectStatus::NeedPassword { .. }) => {
                     self.engine.send(EngineCommand::DismissPasswordPrompt);
                 }
-                SessionStatus::CertChanged { .. } => {
+                Some(PendingConnectStatus::CertChanged { .. }) => {
                     self.engine.send(EngineCommand::DismissCertChanged);
                 }
-                SessionStatus::Idle | SessionStatus::Connected(_) => {}
+                Some(PendingConnectStatus::HostBusy { .. }) => {
+                    self.engine.send(EngineCommand::DismissHostBusy);
+                }
+                None => {}
             }
             self.hub_window.set_visible(false);
             self.webview_hub.set_visible(false);
@@ -873,20 +986,24 @@ impl HybridGuiController {
     }
 
     fn close_session_window(&mut self, window_id: WindowId, hide_tab: bool) {
-        if self.sessions.find_by_window_id(window_id).is_none() {
-            return;
-        }
-        if self.sessions.len() == 1 {
-            self.drop_session_windows(true);
-            return;
-        }
-        if self.focused_session == Some(window_id) {
-            self.release_session_focus();
-        }
-        let Some((mut closed, was_primary)) = self.sessions.remove_window(window_id) else {
+        let Some((session_id, _)) = self.find_window(window_id) else {
             return;
         };
-        let Some(main) = self.sessions.primary_mut() else {
+        let len = self.sessions.get(&session_id).map_or(0, |s| s.len());
+        if len <= 1 {
+            self.drop_one_session(session_id, true);
+            return;
+        }
+        if self.focused_session == Some((session_id, window_id)) {
+            self.release_session_focus();
+        }
+        let Some(set) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        let Some((mut closed, was_primary)) = set.remove_window(window_id) else {
+            return;
+        };
+        let Some(main) = set.primary_mut() else {
             return;
         };
         if !was_primary {
@@ -896,7 +1013,7 @@ impl HybridGuiController {
                     if let Some(monitor) = closed.window.current_monitor() {
                         tabs.last_monitor.insert(id, monitor);
                     }
-                    tabs.close_detached(id, &self.engine);
+                    tabs.close_detached(session_id, id, &self.engine);
                     if hide_tab {
                         tabs.hide(id);
                     }
@@ -905,7 +1022,7 @@ impl HybridGuiController {
         } else if let Some(mut tabs) = closed.ui_state.display_tabs.take() {
             let closed_id = tabs.selected_id();
             if let Some(id) = main.detached_display_id.take() {
-                tabs.promote(id, &self.engine);
+                tabs.promote(session_id, id, &self.engine);
                 #[cfg(windows)]
                 if let Some(monitor) = closed.window.current_monitor() {
                     tabs.last_monitor.insert(closed_id, monitor);
@@ -925,147 +1042,182 @@ impl HybridGuiController {
         target: &EventLoopWindowTarget<GuiWake>,
         snap: &EngineUiSnapshot,
     ) {
-        let file_client = match &snap.session_status {
-            SessionStatus::Connected(info) if !info.view_only => info.file_transfer.as_ref(),
-            _ => None,
-        };
-        if self.file_window.as_ref().is_some_and(|window| {
-            file_client.is_none_or(|client| !window.client.same_session(client))
-        }) {
-            self.file_window = None;
+        let live_ids: HashSet<SessionId> = snap.sessions.iter().map(|s| s.session_id).collect();
+        let stale_ids: Vec<SessionId> = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|id| !live_ids.contains(id))
+            .collect();
+        let had_stale = !stale_ids.is_empty();
+        for sid in stale_ids {
+            self.drop_one_session(sid, false);
         }
-        let SessionStatus::Connected(info) = &snap.session_status else {
-            if !self.sessions.is_empty() {
-                self.drop_session_windows(false);
-                if !self.hub_visible && snap.toast.is_some() {
-                    self.show_hub_window();
-                }
+        self.file_windows.retain(|sid, window| {
+            snap.session(*sid)
+                .filter(|info| !info.view_only)
+                .and_then(|info| info.file_transfer.as_ref())
+                .is_some_and(|client| window.client.same_session(client))
+        });
+
+        if snap.sessions.is_empty() {
+            if had_stale && !self.hub_visible && snap.toast.is_some() {
+                self.show_hub_window();
             }
             return;
-        };
+        }
 
-        if let Some(main) = self.sessions.primary_mut() {
-            if let Some(tabs) = main.ui_state.display_tabs.as_mut() {
-                let removed: Vec<_> = tabs
-                    .detached
-                    .iter()
-                    .filter_map(|display| {
-                        let request = display.request?;
-                        let exists = info.monitors.iter().any(|m| m.id == request.id);
-                        let failed = request.stream(info).is_some_and(|s| s.frames.is_err());
-                        (!exists || failed).then_some(request.id)
-                    })
-                    .collect();
-                for id in removed {
-                    tabs.close_detached(id, &self.engine);
-                }
-                let selected = tabs.selected_id();
-                if selected != PRIMARY_DISPLAY && !info.monitors.iter().any(|m| m.id == selected) {
-                    let fallback = tabs.alternate_tab(selected, info).unwrap_or(PRIMARY_DISPLAY);
-                    if tabs.is_detached(fallback) {
-                        tabs.close_detached(fallback, &self.engine);
-                    }
-                    tabs.select(fallback, &self.engine);
-                }
-            }
-        }
-        let detached: Vec<_> = self
-            .sessions
-            .primary()
-            .and_then(|main| main.ui_state.display_tabs.as_ref())
-            .into_iter()
-            .flat_map(|tabs| &tabs.detached)
-            .filter_map(|display| {
-                let frames = match display.request {
-                    Some(request) => request
-                        .stream(info)
-                        .and_then(|stream| stream.frames.as_ref().ok().cloned()),
-                    None => Some(self.engine.frames.clone()),
-                };
-                (cfg!(windows) || frames.is_some()).then_some((
-                    display.id,
-                    display.placement,
-                    frames,
-                ))
-            })
-            .collect();
-        self.sessions.retain_detached_mut(|sess| {
-            let Some(id) = sess.detached_display_id else {
-                return false;
-            };
-            let Some((_, _, frames)) = detached.iter().find(|(display_id, _, _)| id == *display_id)
-            else {
-                return false;
-            };
-            sess.show_tab((id != PRIMARY_DISPLAY).then_some(id), frames.clone());
-            true
-        });
-        if self
-            .focused_session
-            .is_some_and(|id| self.sessions.find_by_window_id(id).is_none())
-        {
-            self.release_session_focus();
-        }
-        if self.sessions.primary().is_none() {
-            match ActiveSessionWindow::create(
-                target,
-                &self.rt,
-                &self.hub_window,
-                snap,
-                info,
-                self.appearance,
-                None,
-                None,
-                Some(self.engine.frames.clone()),
-            ) {
-                Ok(sess) => {
-                    let new_id = sess.window.id();
-                    self.engine.sync_clipboard_now();
-                    self.sessions.set_primary(sess);
-                    self.sync_session_focus_and_hook(new_id, info.view_only, false);
-                }
-                Err(err) => {
-                    tracing::error!("创建独立远控渲染窗口失败: {err:#}");
-                    self.engine.send(EngineCommand::CancelOrDisconnect);
-                    return;
-                }
-            }
-        }
-        for (id, placement, frames) in detached {
-            if self.sessions.find_detached_by_display(id).is_some() {
+        for (cascade_idx, info) in snap.sessions.iter().enumerate() {
+            let sid = info.session_id;
+            let Some(handles) = self.engine.handles_for(sid) else {
                 continue;
-            }
-            let Some(anchor_win) = self.sessions.primary().map(|p| p.window.clone()) else {
-                break;
             };
-            #[cfg(windows)]
-            let placement = placement.or_else(|| self.menu_display_placement(target, id));
-            match ActiveSessionWindow::create(
-                target,
-                &self.rt,
-                &anchor_win,
-                snap,
-                info,
-                self.appearance,
-                Some(id),
-                placement,
-                frames,
-            ) {
-                Ok(sess) => {
-                    let new_id = sess.window.id();
-                    self.sessions.push_detached(sess);
-                    self.sync_session_focus_and_hook(new_id, info.view_only, false);
-                }
-                Err(err) => {
-                    tracing::error!("无法创建屏幕 {id} 的窗口: {err:#}");
-                    if let Some(tabs) = self
-                        .sessions
-                        .primary_mut()
-                        .and_then(|p| p.ui_state.display_tabs.as_mut())
+            let set = self.sessions.entry(sid).or_default();
+            if let Some(main) = set.primary_mut() {
+                if let Some(tabs) = main.ui_state.display_tabs.as_mut() {
+                    let removed: Vec<_> = tabs
+                        .detached
+                        .iter()
+                        .filter_map(|display| {
+                            let request = display.request?;
+                            let exists = info.monitors.iter().any(|m| m.id == request.id);
+                            let failed = request.stream(info).is_some_and(|s| s.frames.is_err());
+                            (!exists || failed).then_some(request.id)
+                        })
+                        .collect();
+                    for id in removed {
+                        tabs.close_detached(sid, id, &self.engine);
+                    }
+                    let selected = tabs.selected_id();
+                    if selected != PRIMARY_DISPLAY && !info.monitors.iter().any(|m| m.id == selected)
                     {
-                        tabs.placement_failed(id, &self.engine);
+                        let fallback = tabs.alternate_tab(selected, info).unwrap_or(PRIMARY_DISPLAY);
+                        if tabs.is_detached(fallback) {
+                            tabs.close_detached(sid, fallback, &self.engine);
+                        }
+                        tabs.select(sid, fallback, &self.engine);
                     }
                 }
+            }
+            let detached: Vec<_> = set
+                .primary()
+                .and_then(|main| main.ui_state.display_tabs.as_ref())
+                .into_iter()
+                .flat_map(|tabs| &tabs.detached)
+                .filter_map(|display| {
+                    let frames = match display.request {
+                        Some(request) => request
+                            .stream(info)
+                            .and_then(|stream| stream.frames.as_ref().ok().cloned()),
+                        None => Some(handles.frames.clone()),
+                    };
+                    (cfg!(windows) || frames.is_some()).then_some((
+                        display.id,
+                        display.placement,
+                        frames,
+                    ))
+                })
+                .collect();
+            set.retain_detached_mut(|sess| {
+                let Some(id) = sess.detached_display_id else {
+                    return false;
+                };
+                let Some((_, _, frames)) =
+                    detached.iter().find(|(display_id, _, _)| id == *display_id)
+                else {
+                    return false;
+                };
+                sess.show_tab((id != PRIMARY_DISPLAY).then_some(id), frames.clone());
+                true
+            });
+
+            if set.primary().is_none() {
+                match ActiveSessionWindow::create(
+                    target,
+                    &self.rt,
+                    &self.hub_window,
+                    snap,
+                    info,
+                    self.appearance,
+                    None,
+                    None,
+                    Some(handles.frames.clone()),
+                    cascade_idx,
+                ) {
+                    Ok(sess) => {
+                        let new_id = sess.window.id();
+                        self.engine.sync_clipboard_for(sid);
+                        set.set_primary(sess);
+                        self.sync_session_focus_and_hook(sid, new_id, info.view_only, false);
+                    }
+                    Err(err) => {
+                        tracing::error!("创建独立远控渲染窗口失败 (session={sid}): {err:#}");
+                        self.engine.send(EngineCommand::DisconnectSession(sid));
+                        continue;
+                    }
+                }
+            }
+
+            for (id, placement, frames) in detached {
+                let already = self
+                    .sessions
+                    .get(&sid)
+                    .is_some_and(|s| s.find_detached_by_display(id).is_some());
+                if already {
+                    continue;
+                }
+                let Some(anchor_win) = self
+                    .sessions
+                    .get(&sid)
+                    .and_then(|s| s.primary())
+                    .map(|p| p.window.clone())
+                else {
+                    break;
+                };
+                #[cfg(windows)]
+                let placement = placement.or_else(|| self.menu_display_placement(target, sid, id));
+                match ActiveSessionWindow::create(
+                    target,
+                    &self.rt,
+                    &anchor_win,
+                    snap,
+                    info,
+                    self.appearance,
+                    Some(id),
+                    placement,
+                    frames,
+                    0,
+                ) {
+                    Ok(sess) => {
+                        let new_id = sess.window.id();
+                        if let Some(s) = self.sessions.get_mut(&sid) {
+                            s.push_detached(sess);
+                        }
+                        self.sync_session_focus_and_hook(sid, new_id, info.view_only, false);
+                    }
+                    Err(err) => {
+                        tracing::error!("无法创建屏幕 {id} 的窗口: {err:#}");
+                        if let Some(tabs) = self
+                            .sessions
+                            .get_mut(&sid)
+                            .and_then(|s| s.primary_mut())
+                            .and_then(|p| p.ui_state.display_tabs.as_mut())
+                        {
+                            tabs.placement_failed(sid, id, &self.engine);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((sid, wid)) = self.focused_session {
+            let exists = self
+                .sessions
+                .get(&sid)
+                .and_then(|s| s.find_by_window_id(wid))
+                .is_some();
+            if !exists {
+                self.release_session_focus();
             }
         }
     }
@@ -1074,12 +1226,13 @@ impl HybridGuiController {
     fn menu_display_placement(
         &self,
         target: &EventLoopWindowTarget<GuiWake>,
+        session_id: SessionId,
         id: u32,
     ) -> Option<TabPlacement> {
-        let main = self.sessions.primary()?;
+        let set = self.sessions.get(&session_id)?;
+        let main = set.primary()?;
         let requested = main.ui_state.display_tabs.as_ref()?.last_monitor.get(&id);
-        let occupied: Vec<_> = self
-            .sessions
+        let occupied: Vec<_> = set
             .iter()
             .filter_map(|session| session.window.current_monitor())
             .collect();
@@ -1107,9 +1260,12 @@ impl HybridGuiController {
         })
     }
 
-    fn apply_display_tab_action(&mut self, action: DisplayTabAction) {
+    fn apply_display_tab_action(&mut self, session_id: SessionId, action: DisplayTabAction) {
         let snap = self.engine.snapshot();
-        let SessionStatus::Connected(info) = &snap.session_status else {
+        let Some(info) = snap.session(session_id) else {
+            return;
+        };
+        let Some(handles) = self.engine.handles_for(session_id) else {
             return;
         };
         let id = match action {
@@ -1122,7 +1278,11 @@ impl HybridGuiController {
         if info.assisted || (id != PRIMARY_DISPLAY && !info.monitors.iter().any(|m| m.id == id)) {
             return;
         }
-        if let Some(sess) = self.sessions.find_detached_by_display(id) {
+        if let Some(sess) = self
+            .sessions
+            .get(&session_id)
+            .and_then(|s| s.find_detached_by_display(id))
+        {
             let win_id = sess.window.id();
             if matches!(action, DisplayTabAction::Close(_)) {
                 self.close_session_window(win_id, true);
@@ -1132,8 +1292,15 @@ impl HybridGuiController {
             }
             return;
         }
-        let has_other_window = self.sessions.has_multiple();
-        let Some(main) = self.sessions.primary_mut() else {
+        let has_other_window = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.has_multiple());
+        let Some(main) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|s| s.primary_mut())
+        else {
             return;
         };
         let Some(tabs) = main.ui_state.display_tabs.as_mut() else {
@@ -1141,7 +1308,7 @@ impl HybridGuiController {
         };
         if tabs.is_detached(id) {
             if matches!(action, DisplayTabAction::Close(_)) {
-                tabs.close_detached(id, &self.engine);
+                tabs.close_detached(session_id, id, &self.engine);
                 tabs.hide(id);
                 main.window.request_redraw();
             }
@@ -1176,7 +1343,7 @@ impl HybridGuiController {
             } else {
                 None
             };
-            tabs.detach(id, placement, fallback, &self.engine);
+            tabs.detach(session_id, id, placement, fallback, &self.engine);
             (self.wake)(GuiWake::StateChanged);
         }
         match action {
@@ -1188,7 +1355,7 @@ impl HybridGuiController {
                 if previous == id && !failed {
                     return;
                 }
-                tabs.select(id, &self.engine);
+                tabs.select(session_id, id, &self.engine);
             }
             DisplayTabAction::Detach { .. } => {}
             #[cfg(windows)]
@@ -1196,7 +1363,7 @@ impl HybridGuiController {
             DisplayTabAction::Close(_) => {
                 if id == previous {
                     if let Some(fallback) = tabs.alternate_tab(id, info) {
-                        tabs.select(fallback, &self.engine);
+                        tabs.select(session_id, fallback, &self.engine);
                     } else if has_other_window {
                         let window_id = main.window.id();
                         self.close_session_window(window_id, true);
@@ -1213,11 +1380,8 @@ impl HybridGuiController {
             if let Some(hook) = &self.kbd_hook {
                 hook.set_active(false);
             }
-            self.engine.send_input(InputEvent::ReleaseAll);
-            main.show_tab(
-                selected,
-                selected.is_none().then(|| self.engine.frames.clone()),
-            );
+            self.engine.send_input(session_id, InputEvent::ReleaseAll);
+            main.show_tab(selected, selected.is_none().then(|| handles.frames.clone()));
         }
         if detach && id == PRIMARY_DISPLAY {
             main.primary_layer = renderer::DesktopLayer::default();
@@ -1230,17 +1394,21 @@ impl HybridGuiController {
         main.window.request_redraw();
     }
 
-    fn open_file_transfer(&mut self, target: &EventLoopWindowTarget<GuiWake>) {
+    fn open_file_transfer(
+        &mut self,
+        target: &EventLoopWindowTarget<GuiWake>,
+        session_id: SessionId,
+    ) {
         let snap = self.engine.snapshot();
-        let SessionStatus::Connected(info) = snap.session_status else {
+        let Some(info) = snap.session(session_id).cloned() else {
             return;
         };
         let Some(client) = info.file_transfer.filter(|_| !info.view_only) else {
             return;
         };
         if let Some(transfer) = self
-            .file_window
-            .as_ref()
+            .file_windows
+            .get(&session_id)
             .filter(|transfer| transfer.client.same_session(&client))
         {
             transfer.show();
@@ -1253,7 +1421,9 @@ impl HybridGuiController {
             self.appearance,
             self.wake.clone(),
         ) {
-            Ok(window) => self.file_window = Some(window),
+            Ok(window) => {
+                self.file_windows.insert(session_id, window);
+            }
             Err(error) => {
                 lock_unpoisoned(&self.engine.state).toast =
                     Some((format!("无法打开文件传输窗口: {error:#}"), true));
@@ -1263,7 +1433,7 @@ impl HybridGuiController {
     }
 
     fn process_web_ipc(&mut self, target: &EventLoopWindowTarget<GuiWake>) {
-        if let Some(transfer) = &mut self.file_window {
+        for transfer in self.file_windows.values_mut() {
             transfer.process_commands(&self.rt);
         }
         let cmds = self.webview_hub.drain_commands();
@@ -1342,7 +1512,7 @@ impl HybridGuiController {
                             p.net_overlay_compact_card = st == "card";
                         }
                     });
-                    for sess in self.sessions.iter_mut() {
+                    for sess in self.all_windows_mut() {
                         sess.ui_state.hud.show_net_overlay = prefs.show_net_overlay;
                         sess.ui_state.hud.net_overlay_compact_card = prefs.net_overlay_compact_card;
                         sess.window.request_redraw();
@@ -1353,20 +1523,29 @@ impl HybridGuiController {
                 WebIpcCommand::CopyText { text } => {
                     let _ = crate::clipboard::copy_text_to_local_clipboard(&text);
                 }
-                WebIpcCommand::FocusSessionWindow => {
-                    if let Some(sess) = self.sessions.primary() {
-                        let id = sess.window.id();
-                        sess.window.set_minimized(false);
-                        sess.window.set_visible(true);
-                        sess.window.focus_window();
-                        if self.engine.is_connected_fast() {
-                            let view_only = !self.engine.can_send_input_fast();
-                            self.sync_session_focus_and_hook(id, view_only, false);
-                        }
+                WebIpcCommand::FocusSessionWindow { session_id } => {
+                    let target_sid = session_id.or_else(|| {
+                        self.engine
+                            .snapshot()
+                            .sessions
+                            .first()
+                            .map(|s| s.session_id)
+                    });
+                    if let Some(sid) = target_sid {
+                        self.focus_session_window(sid);
                     }
                 }
-                WebIpcCommand::OpenFileTransfer => {
-                    self.open_file_transfer(target);
+                WebIpcCommand::OpenFileTransfer { session_id } => {
+                    let target_sid = session_id.or_else(|| {
+                        self.engine
+                            .snapshot()
+                            .sessions
+                            .first()
+                            .map(|s| s.session_id)
+                    });
+                    if let Some(sid) = target_sid {
+                        self.open_file_transfer(target, sid);
+                    }
                 }
                 WebIpcCommand::FileTransfer { .. } => {}
                 WebIpcCommand::ToggleAllowIncoming { enabled } => {
@@ -1387,13 +1566,29 @@ impl HybridGuiController {
                     target_ip,
                     view_only,
                     access_password,
+                    force_takeover,
                 } => {
                     self.engine.send(EngineCommand::ConnectPeer {
                         target_name,
                         target_ip,
                         view_only,
                         access_password,
+                        force_takeover,
                     });
+                }
+                WebIpcCommand::DisconnectRemoteController {
+                    target_name,
+                    target_ip,
+                    access_password,
+                } => {
+                    self.engine.send(EngineCommand::DisconnectRemoteController {
+                        target_name,
+                        target_ip,
+                        access_password,
+                    });
+                }
+                WebIpcCommand::DisconnectLocalIncoming => {
+                    self.engine.send(EngineCommand::DisconnectLocalIncoming);
                 }
                 WebIpcCommand::StartAssistance => {
                     self.engine.send(EngineCommand::StartAssistance);
@@ -1413,6 +1608,9 @@ impl HybridGuiController {
                 WebIpcCommand::RevokeMobile { id } => {
                     self.engine.send(EngineCommand::RevokeMobile { id });
                 }
+                WebIpcCommand::StartLanExtendedDisplay => {
+                    self.engine.send(EngineCommand::StartLanExtendedDisplay);
+                }
                 WebIpcCommand::AllowAssistance => {
                     self.engine.send(EngineCommand::AllowAssistance);
                 }
@@ -1422,11 +1620,20 @@ impl HybridGuiController {
                 WebIpcCommand::ConnectAssistance { code } => {
                     self.engine.send(EngineCommand::ConnectAssistance(code));
                 }
-                WebIpcCommand::CancelOrDisconnect => {
-                    self.drop_session_windows(true);
+                WebIpcCommand::DisconnectSession { session_id } => {
+                    self.drop_one_session(session_id, true);
+                }
+                WebIpcCommand::DisconnectAllSessions => {
+                    self.drop_all_sessions(true);
+                }
+                WebIpcCommand::CancelPendingConnect => {
+                    self.engine.send(EngineCommand::CancelPendingConnect);
                 }
                 WebIpcCommand::DismissPasswordPrompt => {
                     self.engine.send(EngineCommand::DismissPasswordPrompt);
+                }
+                WebIpcCommand::DismissHostBusy => {
+                    self.engine.send(EngineCommand::DismissHostBusy);
                 }
                 WebIpcCommand::TrustPeerAndReconnect {
                     target_name,
@@ -1450,7 +1657,6 @@ impl HybridGuiController {
                         .send(EngineCommand::RemoveSavedPeer(virtual_ipv4));
                 }
                 WebIpcCommand::RequestDesktopPreview { target_ip } => {
-                    // 主窗口隐藏到托盘时不再响应前端定时刷新，避免后台持续唤醒对端采集
                     if self.hub_visible {
                         self.engine
                             .send(EngineCommand::RequestDesktopPreview { target_ip });
@@ -1482,6 +1688,9 @@ impl HybridGuiController {
                     self.engine
                         .send(EngineCommand::UninstallVirtualDisplayDriver);
                 }
+                WebIpcCommand::InstallVirtualMicDriver => {
+                    self.engine.send(EngineCommand::InstallLocalVirtualMic);
+                }
                 WebIpcCommand::CheckForUpdates { draft } => {
                     if let Some(draft) = draft {
                         self.engine.send(EngineCommand::ApplyConfigDraft {
@@ -1509,19 +1718,25 @@ impl HybridGuiController {
 
     #[cfg(windows)]
     fn finish_remote_drag(&mut self) {
-        if self.remote_drag_origin.take().is_some() {
-            self.engine.send_input(InputEvent::MouseButton {
-                button: MouseButton::Left,
-                pressed: false,
-            });
+        if let Some((sid, _)) = self.remote_drag_origin.take() {
+            self.engine.send_input(
+                sid,
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                },
+            );
         }
     }
 
     #[cfg(windows)]
     fn reconcile_remote_drag_capture(&mut self) {
-        if let Some(origin) = self.remote_drag_origin {
-            let captured = self.sessions.iter().any(|session| {
-                session.window.id() == origin && remote_drag::has_mouse_capture(&session.window)
+        if let Some((sid, origin)) = self.remote_drag_origin {
+            let captured = self.sessions.get(&sid).is_some_and(|set| {
+                set.iter().any(|session| {
+                    session.window.id() == origin
+                        && remote_drag::has_mouse_capture(&session.window)
+                })
             });
             if !captured || !platform::is_primary_mouse_down() {
                 self.finish_remote_drag();
@@ -1530,57 +1745,74 @@ impl HybridGuiController {
     }
 
     #[cfg(windows)]
-    fn route_remote_drag_motion(&mut self, window_id: WindowId, position: PhysicalPosition<f64>) {
-        let Some(origin) = self.sessions.find_by_window_id(window_id) else {
+    fn route_remote_drag_motion(
+        &mut self,
+        session_id: SessionId,
+        window_id: WindowId,
+        position: PhysicalPosition<f64>,
+    ) {
+        let Some(set) = self.sessions.get(&session_id) else {
             self.finish_remote_drag();
             return;
         };
-        if origin.ui_state.pan_mode || !self.engine.can_send_input_fast() {
+        let Some(origin) = set.find_by_window_id(window_id) else {
+            self.finish_remote_drag();
+            return;
+        };
+        if origin.ui_state.pan_mode || !self.engine.can_send_input_for(session_id) {
             self.finish_remote_drag();
             return;
         }
         let hit = remote_drag::target_window(&origin.window, position);
 
-        for session in self.sessions.iter_mut() {
-            let pointer = hit
-                .filter(|(hwnd, _)| *hwnd == platform::window_native_hwnd(&session.window))
-                .filter(|_| !session.ui_state.pan_mode && session.can_send_input())
-                .and_then(|(_, screen)| {
-                    let client = remote_drag::client_position(
-                        screen,
-                        session.window.inner_position().ok()?,
-                    );
-                    let (x, y) = map_window_cursor_to_remote(
-                        client,
-                        &session.window,
-                        session.desktop_size(),
-                        session.ui_state.scale_mode,
-                        session.ui_state.pan_origin,
-                    )?;
-                    Some((client, session.move_event(x, y)))
-                });
+        if let Some(set_mut) = self.sessions.get_mut(&session_id) {
+            for session in set_mut.iter_mut() {
+                let pointer = hit
+                    .filter(|(hwnd, _)| *hwnd == platform::window_native_hwnd(&session.window))
+                    .filter(|_| !session.ui_state.pan_mode && session.can_send_input())
+                    .and_then(|(_, screen)| {
+                        let client = remote_drag::client_position(
+                            screen,
+                            session.window.inner_position().ok()?,
+                        );
+                        let (x, y) = map_window_cursor_to_remote(
+                            client,
+                            &session.window,
+                            session.desktop_size(),
+                            session.ui_state.scale_mode,
+                            session.ui_state.pan_origin,
+                        )?;
+                        Some((client, session.move_event(x, y)))
+                    });
 
-            let pointer_px = pointer.as_ref().map(|(client, _)| *client);
-            if session.ui_state.pointer_px != pointer_px {
-                session.ui_state.pointer_px = pointer_px;
-                if session.ui_state.custom_cursor_tex.is_some() {
-                    session.window.request_redraw();
+                let pointer_px = pointer.as_ref().map(|(client, _)| *client);
+                if session.ui_state.pointer_px != pointer_px {
+                    session.ui_state.pointer_px = pointer_px;
+                    if session.ui_state.custom_cursor_tex.is_some() {
+                        session.window.request_redraw();
+                    }
                 }
-            }
-            if let Some((_, movement)) = pointer {
-                self.engine.send_input(movement);
+                if let Some((_, movement)) = pointer {
+                    self.engine.send_input(session_id, movement);
+                }
             }
         }
     }
 
     fn handle_session_window_event(&mut self, window_id: WindowId, event: WindowEvent) {
+        let Some((session_id, _)) = self.find_window(window_id) else {
+            return;
+        };
         #[cfg(windows)]
-        let multiple_viewers = self.sessions.has_multiple();
+        let multiple_viewers = self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.has_multiple());
         #[cfg(windows)]
-        if self.remote_drag_origin == Some(window_id) {
+        if self.remote_drag_origin == Some((session_id, window_id)) {
             match &event {
                 WindowEvent::CursorMoved { position, .. } => {
-                    self.route_remote_drag_motion(window_id, *position);
+                    self.route_remote_drag_motion(session_id, window_id, *position);
                     return;
                 }
                 WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
@@ -1591,7 +1823,11 @@ impl HybridGuiController {
         }
 
         #[cfg(windows)]
-        if let Some(sess) = self.sessions.find_by_window_id_mut(window_id) {
+        if let Some(sess) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|s| s.find_by_window_id_mut(window_id))
+        {
             let was_dragging = sess.tab_drag.active();
             let (consumed, action) = sess.tab_drag.handle(
                 &sess.window,
@@ -1610,26 +1846,32 @@ impl HybridGuiController {
                     if let Some(hook) = &self.kbd_hook {
                         hook.set_active(false);
                     }
-                    self.engine.send_input(InputEvent::ReleaseAll);
+                    self.engine.send_input(session_id, InputEvent::ReleaseAll);
                 } else if was_dragging && !dragging {
                     self.sync_focused_session_hook();
                 }
                 if let Some(action) = action {
-                    self.apply_display_tab_action(action);
+                    self.apply_display_tab_action(session_id, action);
                 }
                 return;
             }
         }
 
         let mut request_close_session = false;
-        let mut request_disconnect_all = false;
-        let mut request_lock_and_disconnect_all = false;
+        let mut request_disconnect_this = false;
+        let mut request_lock_and_disconnect_this = false;
         let mut tab_action = None;
         let mut need_sync_hook = false;
         let mut need_reinstall_hook = false;
         let mut need_promote_hook = false;
 
-        if let Some(sess) = self.sessions.find_by_window_id_mut(window_id) {
+        let handles_opt = self.engine.handles_for(session_id);
+
+        if let Some(sess) = self
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|s| s.find_by_window_id_mut(window_id))
+        {
             let desktop_size = sess.desktop_size();
             if display_tabs::is_menu_open(&sess.egui_ctx)
                 && matches!(&event, WindowEvent::KeyboardInput { event, .. }
@@ -1673,15 +1915,19 @@ impl HybridGuiController {
                 WindowEvent::Focused(focused) => {
                     sess.ui_state.focused = focused;
                     if focused {
-                        if self.focused_session != Some(window_id) {
-                            self.engine.send_input(InputEvent::ReleaseAll);
+                        if self.focused_session != Some((session_id, window_id)) {
+                            if let Some((prev_sid, _)) = self.focused_session {
+                                self.engine.send_input(prev_sid, InputEvent::ReleaseAll);
+                            }
+                            self.engine.send_input(session_id, InputEvent::ReleaseAll);
                         }
-                        self.focused_session = Some(window_id);
+                        self.focused_session = Some((session_id, window_id));
+                        self.engine.set_focused_session(Some(session_id));
                         need_sync_hook = true;
                         need_promote_hook = true;
-                        if self.engine.is_connected_fast() {
-                            let view_only = !self.engine.can_send_input_fast();
-                            self.engine.sync_clipboard_now();
+                        if handles_opt.is_some() {
+                            let view_only = !self.engine.can_send_input_for(session_id);
+                            self.engine.sync_clipboard_for(session_id);
                             if let Some(hook) = &self.kbd_hook {
                                 hook.set_target_hwnd(platform::window_native_hwnd(&sess.window));
                                 hook.set_can_pan(renderer::can_pan_viewport(
@@ -1698,13 +1944,14 @@ impl HybridGuiController {
                     } else {
                         sess.ui_state.middle_dragging = false;
                         sess.ui_state.hud.dragging = false;
-                        if self.focused_session == Some(window_id) {
+                        if self.focused_session == Some((session_id, window_id)) {
                             self.focused_session = None;
+                            self.engine.set_focused_session(None);
                             if let Some(hook) = &self.kbd_hook {
                                 hook.set_active(false);
                                 hook.set_target_hwnd(0);
                             }
-                            self.engine.send_input(InputEvent::ReleaseAll);
+                            self.engine.send_input(session_id, InputEvent::ReleaseAll);
                         }
                     }
                 }
@@ -1720,7 +1967,7 @@ impl HybridGuiController {
                             sess.ui_state.effective_light(),
                         );
                     }
-                    if self.engine.is_connected_fast() {
+                    if handles_opt.is_some() {
                         renderer::clamp_pan_origin(
                             &mut sess.ui_state.pan_origin,
                             desktop_size,
@@ -1744,15 +1991,19 @@ impl HybridGuiController {
                         self.shutdown_all();
                         return;
                     }
-                    let SessionStatus::Connected(info) = &snap.session_status else {
-                        self.drop_session_windows(false);
+                    let Some(info) = snap.session(session_id) else {
+                        self.drop_one_session(session_id, false);
+                        return;
+                    };
+                    let Some(handles) = &handles_opt else {
+                        self.drop_one_session(session_id, false);
                         return;
                     };
                     if let Some(tabs) = sess.ui_state.display_tabs.as_ref() {
                         let selected = tabs.selected;
                         let id = selected.map(|request| request.id);
                         let frames = match selected {
-                            None => Some(self.engine.frames.clone()),
+                            None => Some(handles.frames.clone()),
                             Some(request) => request
                                 .stream(info)
                                 .and_then(|stream| stream.frames.as_ref().ok().cloned()),
@@ -1760,12 +2011,12 @@ impl HybridGuiController {
                         let was_ready = sess.can_send_input();
                         sess.show_tab(id, frames);
                         if was_ready && !sess.can_send_input() {
-                            self.engine.send_input(InputEvent::ReleaseAll);
+                            self.engine.send_input(session_id, InputEvent::ReleaseAll);
                         }
                     }
                     sess.renderer
                         .set_top_inset_px(session_top_inset_px(&sess.window, true));
-                    sess.upload_pending_video(&self.engine.frames);
+                    sess.upload_pending_video(&handles.frames);
                     let desktop_size = sess.desktop_size();
                     let mut display_info;
                     let info = if sess.ui_state.remote_monitor_id.is_some()
@@ -1796,7 +2047,6 @@ impl HybridGuiController {
                         info
                     };
 
-                    // 更新远控窗口系统标题（每秒最多一次）
                     if sess.last_title_update.elapsed() >= Duration::from_secs(1) {
                         sess.last_title_update = Instant::now();
                         let mode_str = sess.ui_state.scale_mode.short_label();
@@ -1825,8 +2075,10 @@ impl HybridGuiController {
                         info,
                         local_monitor_px,
                     ) {
-                        self.engine
-                            .send(EngineCommand::VirtualDisplayCommand(vdd_action));
+                        self.engine.send(EngineCommand::VirtualDisplayCommand {
+                            session_id,
+                            action: vdd_action,
+                        });
                     }
 
                     let prev_scale_mode = sess.ui_state.scale_mode;
@@ -1973,23 +2225,23 @@ impl HybridGuiController {
                                 sess.toggle_fullscreen();
                                 fullscreen_changed = true;
                                 need_promote_hook = true;
-                                self.engine.send_input(InputEvent::ReleaseAll);
+                                self.engine.send_input(session_id, InputEvent::ReleaseAll);
                             }
                             SessionAction::Disconnect => {
-                                request_disconnect_all = true;
+                                request_disconnect_this = true;
                             }
                             SessionAction::LockAndDisconnect => {
-                                request_lock_and_disconnect_all = true;
+                                request_lock_and_disconnect_this = true;
                             }
                             SessionAction::OpenFileTransfer => {
-                                (self.wake)(GuiWake::OpenFileTransfer);
+                                (self.wake)(GuiWake::OpenFileTransfer(session_id));
                             }
                         }
                     }
 
                     if !request_close_session
-                        && !request_disconnect_all
-                        && !request_lock_and_disconnect_all
+                        && !request_disconnect_this
+                        && !request_lock_and_disconnect_this
                         && !fullscreen_changed
                     {
                         let ppp = full_output.pixels_per_point;
@@ -2010,10 +2262,10 @@ impl HybridGuiController {
                     is_synthetic: false,
                     ..
                 } => 'kbd: {
-                    if !self.engine.is_connected_fast() {
+                    if handles_opt.is_none() {
                         break 'kbd;
                     }
-                    let view_only = !self.engine.can_send_input_fast();
+                    let view_only = !self.engine.can_send_input_for(session_id);
                     let os_foreground =
                         platform::is_window_foreground(&sess.window) || sess.window.has_focus();
                     if !sess.ui_state.focused && os_foreground {
@@ -2043,38 +2295,11 @@ impl HybridGuiController {
                             .unwrap_or_default();
                         if self.kbd_hook.is_none()
                             || !t.alive
-                            || (self.focused_session == Some(window_id)
+                            || (self.focused_session == Some((session_id, window_id))
                                 && t.callback_count == self.last_seen_hook_callbacks)
                         {
-                            tracing::warn!(
-                                "检测到按键穿透至 winit（key={:?}, hook_present={}, alive={}, cb={}, intercepted={}, rehooks={}, last_vk=0x{:x}, last_dec={}, elevated={}, fg=0x{:x}, target=0x{:x}），触发钩子重建",
-                                event.physical_key,
-                                self.kbd_hook.is_some(),
-                                t.alive,
-                                t.callback_count,
-                                t.intercepted_count,
-                                t.rehook_count,
-                                t.last_vk,
-                                t.last_decision,
-                                crate::engine::is_process_elevated(),
-                                platform::foreground_native_hwnd(),
-                                platform::window_native_hwnd(&sess.window),
-                            );
                             need_reinstall_hook = true;
                         } else {
-                            if sess.ui_state.win_hook_leaked <= 5 {
-                                tracing::warn!(
-                                    "检测到按键穿透至 winit 但钩子仍在回调（key={:?}, cb={}, intercepted={}, rehooks={}, last_vk=0x{:x}, last_dec={}, fg=0x{:x}, target=0x{:x}），原位重挂至链首",
-                                    event.physical_key,
-                                    t.callback_count,
-                                    t.intercepted_count,
-                                    t.rehook_count,
-                                    t.last_vk,
-                                    t.last_decision,
-                                    platform::foreground_native_hwnd(),
-                                    platform::window_native_hwnd(&sess.window),
-                                );
-                            }
                             self.last_seen_hook_callbacks = t.callback_count;
                         }
                     }
@@ -2083,7 +2308,7 @@ impl HybridGuiController {
                     if ctrl_alt && event.physical_key == PhysicalKey::Code(KeyCode::Pause) {
                         if pressed && !event.repeat {
                             sess.ui_state.capture_hotkeys = !sess.ui_state.capture_hotkeys;
-                            self.engine.send_input(InputEvent::ReleaseAll);
+                            self.engine.send_input(session_id, InputEvent::ReleaseAll);
                             sess.window.request_redraw();
                             need_sync_hook = true;
                             if sess.ui_state.capture_hotkeys {
@@ -2097,7 +2322,7 @@ impl HybridGuiController {
                     {
                         if pressed && !event.repeat {
                             sess.toggle_fullscreen();
-                            self.engine.send_input(InputEvent::ReleaseAll);
+                            self.engine.send_input(session_id, InputEvent::ReleaseAll);
                             need_sync_hook = true;
                             need_promote_hook = true;
                         }
@@ -2142,7 +2367,7 @@ impl HybridGuiController {
                     {
                         if pressed && !event.repeat {
                             sess.ui_state.pan_mode = !sess.ui_state.pan_mode;
-                            self.engine.send_input(InputEvent::ReleaseAll);
+                            self.engine.send_input(session_id, InputEvent::ReleaseAll);
                             sess.window.request_redraw();
                             need_sync_hook = true;
                         }
@@ -2181,7 +2406,8 @@ impl HybridGuiController {
                     }
                     if sess.can_send_input() && !view_only {
                         if let Some(key) = mapped_key {
-                            self.engine.send_input(InputEvent::Key { key, pressed });
+                            self.engine
+                                .send_input(session_id, InputEvent::Key { key, pressed });
                         }
                     }
                 }
@@ -2197,7 +2423,7 @@ impl HybridGuiController {
                     let prev = sess.ui_state.pointer_px;
                     sess.ui_state.pointer_px = Some(cur);
 
-                    if !self.engine.is_connected_fast() {
+                    if handles_opt.is_none() {
                         return;
                     }
                     if sess.ui_state.hud.is_dragging() {
@@ -2232,7 +2458,7 @@ impl HybridGuiController {
 
                     if sess.ui_state.focused
                         && sess.can_send_input()
-                        && self.engine.can_send_input_fast()
+                        && self.engine.can_send_input_for(session_id)
                         && !sess.ui_state.pan_mode
                         && !sess.egui_ctx.is_pointer_over_area()
                         && !sess.egui_ctx.wants_pointer_input()
@@ -2244,7 +2470,7 @@ impl HybridGuiController {
                             sess.ui_state.scale_mode,
                             sess.ui_state.pan_origin,
                         ) {
-                            self.engine.send_input(sess.move_event(x, y));
+                            self.engine.send_input(session_id, sess.move_event(x, y));
                         }
                     }
                 }
@@ -2254,11 +2480,10 @@ impl HybridGuiController {
                         && button == winit::event::MouseButton::Left
                         && self.remote_drag_origin.is_some()
                     {
-                        // Release after egui sees the event, even over an overlay or outside a viewer.
                         self.finish_remote_drag();
                         return;
                     }
-                    if !self.engine.is_connected_fast() {
+                    if handles_opt.is_none() {
                         break 'mouse;
                     }
                     let pressed = state == ElementState::Pressed;
@@ -2291,7 +2516,7 @@ impl HybridGuiController {
 
                     if !sess.ui_state.focused
                         || !sess.can_send_input()
-                        || !self.engine.can_send_input_fast()
+                        || !self.engine.can_send_input_for(session_id)
                         || sess.ui_state.pan_mode
                     {
                         break 'mouse;
@@ -2309,7 +2534,7 @@ impl HybridGuiController {
                         ) else {
                             break 'mouse;
                         };
-                        self.engine.send_input(sess.move_event(x, y));
+                        self.engine.send_input(session_id, sess.move_event(x, y));
                     }
                     use winit::event::MouseButton as B;
                     let btn = match button {
@@ -2320,21 +2545,24 @@ impl HybridGuiController {
                         B::Forward => MouseButton::Forward,
                         _ => break 'mouse,
                     };
-                    self.engine.send_input(InputEvent::MouseButton {
-                        button: btn,
-                        pressed,
-                    });
+                    self.engine.send_input(
+                        session_id,
+                        InputEvent::MouseButton {
+                            button: btn,
+                            pressed,
+                        },
+                    );
                     #[cfg(windows)]
                     if pressed
                         && btn == MouseButton::Left
                         && multiple_viewers
                         && remote_drag::has_mouse_capture(&sess.window)
                     {
-                        self.remote_drag_origin = Some(window_id);
+                        self.remote_drag_origin = Some((session_id, window_id));
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
-                    if !self.engine.can_send_input_fast()
+                    if !self.engine.can_send_input_for(session_id)
                         || !sess.ui_state.focused
                         || !sess.can_send_input()
                         || sess.ui_state.pan_mode
@@ -2352,17 +2580,20 @@ impl HybridGuiController {
                             sess.ui_state.scale_mode,
                             sess.ui_state.pan_origin,
                         ) {
-                            self.engine.send_input(sess.move_event(x, y));
+                            self.engine.send_input(session_id, sess.move_event(x, y));
                             let (dx, dy) = match delta {
                                 MouseScrollDelta::LineDelta(x, y) => {
                                     (x as f64 * 120.0, y as f64 * 120.0)
                                 }
                                 MouseScrollDelta::PixelDelta(p) => (p.x * 3.0, p.y * 3.0),
                             };
-                            self.engine.send_input(InputEvent::MouseWheel {
-                                dx: -dx.round() as i32,
-                                dy: dy.round() as i32,
-                            });
+                            self.engine.send_input(
+                                session_id,
+                                InputEvent::MouseWheel {
+                                    dx: -dx.round() as i32,
+                                    dy: dy.round() as i32,
+                                },
+                            );
                         }
                     }
                 }
@@ -2371,15 +2602,15 @@ impl HybridGuiController {
         }
 
         let closing_any =
-            request_close_session || request_disconnect_all || request_lock_and_disconnect_all;
+            request_close_session || request_disconnect_this || request_lock_and_disconnect_this;
         if !closing_any && (need_sync_hook || need_reinstall_hook || need_promote_hook) {
             if need_reinstall_hook {
                 tracing::warn!("检测到 Windows 低级键盘钩子未响应或被系统卸载，正在自动重建");
                 self.ensure_kbd_hook_started(true);
             }
-            if self.engine.is_connected_fast() {
-                let view_only = !self.engine.can_send_input_fast();
-                self.sync_session_focus_and_hook(window_id, view_only, false);
+            if self.engine.handles_for(session_id).is_some() {
+                let view_only = !self.engine.can_send_input_for(session_id);
+                self.sync_session_focus_and_hook(session_id, window_id, view_only, false);
                 if need_promote_hook && !need_reinstall_hook {
                     if let Some(hook) = &self.kbd_hook {
                         hook.promote_to_front();
@@ -2388,15 +2619,16 @@ impl HybridGuiController {
             }
         }
 
-        if request_lock_and_disconnect_all {
-            self.engine.send(EngineCommand::LockAndDisconnectRemote);
-            self.drop_session_windows(false);
-        } else if request_disconnect_all {
-            self.drop_session_windows(true);
+        if request_lock_and_disconnect_this {
+            self.engine
+                .send(EngineCommand::LockAndDisconnectRemote(session_id));
+            self.drop_one_session(session_id, false);
+        } else if request_disconnect_this {
+            self.drop_one_session(session_id, true);
         } else if request_close_session {
             self.close_session_window(window_id, false);
         } else if let Some(action) = tab_action {
-            self.apply_display_tab_action(action);
+            self.apply_display_tab_action(session_id, action);
         }
     }
 }
@@ -2477,16 +2709,8 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
     });
     let engine = spawn_engine(&rt, wake_fn.clone());
 
-    // Windows 低级键盘钩子回调：按远控会话生命周期按需安装与卸载；
-    // 通过双车道 `InputSender::send` 无阻塞投递按键（KeyUp/KeyDown 走无界可靠通道永不丢键）。
-    let hook_input_slot = engine.input_tx.clone();
-    let hook_send_input: Arc<dyn Fn(InputEvent) + Send + Sync> = Arc::new(move |ev| {
-        if let Ok(guard) = hook_input_slot.try_read() {
-            if let Some(tx) = guard.as_ref() {
-                tx.send(ev);
-            }
-        }
-    });
+    // Windows 低级键盘钩子回调：按当前聚焦的远控会话精准转发按键（KeyUp/KeyDown 走无界可靠通道永不丢键）。
+    let hook_send_input = engine.focused_input_callback();
     let hook_wake = wake_fn.clone();
     let hook_local_action: Arc<dyn Fn(HookLocalAction) + Send + Sync> = Arc::new(move |act| {
         let wake = match act {
@@ -2558,9 +2782,9 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
         hub_visible,
         hub_maximized,
         appearance,
-        file_window: None,
+        file_windows: HashMap::new(),
         wake: wake_fn.clone(),
-        sessions: SessionWindowSet::default(),
+        sessions: HashMap::new(),
         focused_session: None,
         #[cfg(windows)]
         remote_drag_origin: None,
@@ -2583,11 +2807,11 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
             return;
         }
 
-        let base_poll_ms = platform::hub_poll_interval_ms(app.hub_visible, !app.sessions.is_empty());
+        let base_poll_ms =
+            platform::hub_poll_interval_ms(app.hub_visible, app.has_any_session_windows());
         let idle_deadline = Instant::now() + Duration::from_millis(base_poll_ms);
         let wait_until = app
-            .sessions
-            .iter()
+            .all_windows()
             .filter_map(|s| s.next_repaint)
             .min()
             .map(|t| t.min(idle_deadline))
@@ -2603,17 +2827,20 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 app.webview_hub.push_desktop_previews(&updates);
             }
             Event::UserEvent(GuiWake::FileTransferUpdated) => {
-                if let Some(transfer) = &mut app.file_window {
+                for transfer in app.file_windows.values_mut() {
                     transfer.push_updates();
                 }
             }
-            Event::UserEvent(GuiWake::OpenFileTransfer) => {
-                app.open_file_transfer(target);
+            Event::UserEvent(GuiWake::OpenFileTransfer(session_id)) => {
+                app.open_file_transfer(target, session_id);
+            }
+            Event::UserEvent(GuiWake::FocusSessionWindow(session_id)) => {
+                app.focus_session_window(session_id);
             }
             #[cfg(windows)]
             Event::UserEvent(GuiWake::SyncHubDpi) => {
                 app.webview_hub.sync_window_metrics(&app.hub_window);
-                if let Some(transfer) = &app.file_window {
+                for transfer in app.file_windows.values() {
                     transfer.webview.sync_window_metrics(&transfer.window);
                 }
             }
@@ -2627,17 +2854,22 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 } else {
                     app.reconcile_session_lifecycle(target, &snap);
                     app.sync_hub_state(&snap, false);
-                    for sess in app.sessions.iter() {
+                    for sess in app.all_windows() {
                         sess.window.request_redraw();
                     }
                 }
             }
-            Event::UserEvent(GuiWake::VideoFrame(display_id)) => {
-                for sess in app.sessions.iter() {
-                    if sess.ui_state.remote_monitor_id == display_id
-                        || (display_id.is_none() && sess.detached_display_id.is_none())
-                    {
-                        sess.window.request_redraw();
+            Event::UserEvent(GuiWake::VideoFrame {
+                session_id,
+                display_id,
+            }) => {
+                if let Some(set) = app.sessions.get(&session_id) {
+                    for sess in set.iter() {
+                        if sess.ui_state.remote_monitor_id == display_id
+                            || (display_id.is_none() && sess.detached_display_id.is_none())
+                        {
+                            sess.window.request_redraw();
+                        }
                     }
                 }
             }
@@ -2656,9 +2888,14 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 app.shutdown_all();
             }
             Event::UserEvent(GuiWake::ToggleFullscreen) => {
-                if let Some(sess) = app.focused_window() {
+                let focused_sid = if let Some((sid, sess)) = app.focused_window() {
                     sess.toggle_fullscreen();
-                    app.engine.send_input(InputEvent::ReleaseAll);
+                    Some(sid)
+                } else {
+                    None
+                };
+                if let Some(sid) = focused_sid {
+                    app.engine.send_input(sid, InputEvent::ReleaseAll);
                 }
                 app.sync_focused_session_hook();
                 if let Some(hook) = &app.kbd_hook {
@@ -2666,7 +2903,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 }
             }
             Event::UserEvent(GuiWake::CycleScaleMode) => {
-                if let Some(sess) = app.focused_window() {
+                if let Some((_, sess)) = app.focused_window() {
                     sess.ui_state.scale_mode = match sess.ui_state.scale_mode {
                         ScaleMode::Fit => ScaleMode::OneToOne,
                         ScaleMode::OneToOne => ScaleMode::Stretch,
@@ -2694,11 +2931,16 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
             }
             Event::UserEvent(GuiWake::ToggleHotkeyCapture) => {
                 let mut turned_on = false;
-                if let Some(sess) = app.focused_window() {
+                let focused_sid = if let Some((sid, sess)) = app.focused_window() {
                     sess.ui_state.capture_hotkeys = !sess.ui_state.capture_hotkeys;
                     turned_on = sess.ui_state.capture_hotkeys;
                     sess.window.request_redraw();
-                    app.engine.send_input(InputEvent::ReleaseAll);
+                    Some(sid)
+                } else {
+                    None
+                };
+                if let Some(sid) = focused_sid {
+                    app.engine.send_input(sid, InputEvent::ReleaseAll);
                 }
                 app.sync_focused_session_hook();
                 if turned_on {
@@ -2708,7 +2950,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 }
             }
             Event::UserEvent(GuiWake::TogglePanMode) => {
-                if let Some(sess) = app.focused_window() {
+                let focused_sid = if let Some((sid, sess)) = app.focused_window() {
                     if renderer::can_pan_viewport(
                         remote_viewport_size(&sess.window),
                         sess.desktop_size(),
@@ -2716,8 +2958,15 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                     ) {
                         sess.ui_state.pan_mode = !sess.ui_state.pan_mode;
                         sess.window.request_redraw();
-                        app.engine.send_input(InputEvent::ReleaseAll);
+                        Some(sid)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(sid) = focused_sid {
+                    app.engine.send_input(sid, InputEvent::ReleaseAll);
                 }
                 app.sync_focused_session_hook();
             }
@@ -2777,9 +3026,9 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                         _ => {}
                     }
                 } else if let Some(transfer) = app
-                    .file_window
-                    .as_ref()
-                    .filter(|transfer| transfer.window.id() == window_id)
+                    .file_windows
+                    .values()
+                    .find(|transfer| transfer.window.id() == window_id)
                 {
                     match event {
                         WindowEvent::CloseRequested => transfer.hide(),
@@ -2809,7 +3058,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 {
                     app.reconcile_remote_drag_capture();
                     let mut cleared = false;
-                    for sess in app.sessions.iter_mut() {
+                    for sess in app.all_windows_mut() {
                         if sess.tab_drag.active() && !remote_drag::has_mouse_capture(&sess.window) {
                             if platform::is_primary_mouse_down() {
                                 sess.tab_drag.cancel();
@@ -2825,7 +3074,7 @@ pub fn run_gui(rt: tokio::runtime::Handle, start_minimized: bool) -> Result<()> 
                 }
                 platform::pump_events();
 
-                for sess in app.sessions.iter_mut() {
+                for sess in app.all_windows_mut() {
                     let due = sess
                         .next_repaint
                         .map(|t| Instant::now() >= t)

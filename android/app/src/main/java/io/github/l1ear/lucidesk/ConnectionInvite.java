@@ -6,7 +6,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.regex.Pattern;
 
-record ConnectionInvite(boolean relay, String address, String code) {
+record ConnectionInvite(boolean relay, boolean extendedDisplay, String address, String code) {
     private static final Pattern LAN_ADDRESS = Pattern.compile("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5}");
     private static final Pattern LAN_CODE = Pattern.compile("[0-9a-fA-F]{64}\\.[0-9a-fA-F]{32}");
 
@@ -25,7 +25,11 @@ record ConnectionInvite(boolean relay, String address, String code) {
         return switch (mode) {
             case "lan" -> {
                 if (!validLanAddress(address) || !LAN_CODE.matcher(code).matches()) throw invalid();
-                yield new ConnectionInvite(false, address, code);
+                yield new ConnectionInvite(false, false, address, code);
+            }
+            case "ext_display" -> {
+                if (!validLanAddress(address) || !LAN_CODE.matcher(code).matches()) throw invalid();
+                yield new ConnectionInvite(false, true, address, code);
             }
             case "assist" -> {
                 URI server = URI.create(address);
@@ -36,7 +40,7 @@ record ConnectionInvite(boolean relay, String address, String code) {
                         || !code.matches("[0-9]{8}")) {
                     throw invalid();
                 }
-                yield new ConnectionInvite(true, address, code);
+                yield new ConnectionInvite(true, false, address, code);
             }
             default -> throw invalid();
         };

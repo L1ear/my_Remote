@@ -10,11 +10,13 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -67,9 +69,14 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         new Shortcut("Win+D", "d", NativeSession.META),
     };
 
+    private static final int MODE_LAN = 0;
+    private static final int MODE_EXT_DISPLAY = 1;
+    private static final int MODE_RELAY = 2;
+
     private LinearLayout root;
     private ScrollView form;
     private RadioButton directChoice;
+    private RadioButton extDisplayChoice;
     private RadioButton relayChoice;
     private EditText address;
     private EditText credential;
@@ -82,6 +89,7 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
     private FrameLayout remoteStage;
     private LinearLayout toolbar;
     private Button tools;
+    private Button touchToggle;
     private Button fit;
     private TextView remoteStatus;
     private RemoteView desktop;
@@ -89,7 +97,8 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
     private SharedPreferences preferences;
     private SharedPreferences bindings;
     private LinearLayout boundDesktops;
-    private boolean showingRelay;
+    private int selectedMode;
+    private boolean activeExtendedDisplay;
     private boolean immersive;
     private final ActivityResultLauncher<ScanOptions> scanner =
         registerForActivityResult(new ScanContract(), result -> connectScanned(result.getContents()));
@@ -148,7 +157,7 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         scan.setText("扫码连接");
         scan.setOnClickListener(view -> scanConnection());
         fields.addView(scan);
-        fields.addView(text("用 App 扫描电脑「设备 → 手机远控」里的连接码。", 14, MUTED_TEXT));
+        fields.addView(text("用 App 扫描电脑「手机远控 / 副屏」里的连接码，支持远程控制或无线扩展副屏。", 14, MUTED_TEXT));
 
         boundDesktops = new LinearLayout(this);
         boundDesktops.setOrientation(LinearLayout.VERTICAL);
@@ -185,8 +194,12 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         modes.setOrientation(RadioGroup.HORIZONTAL);
         directChoice = new RadioButton(this);
         directChoice.setId(View.generateViewId());
-        directChoice.setText("局域网配对");
+        directChoice.setText("局域网远控");
         modes.addView(directChoice);
+        extDisplayChoice = new RadioButton(this);
+        extDisplayChoice.setId(View.generateViewId());
+        extDisplayChoice.setText("扩展副屏");
+        modes.addView(extDisplayChoice);
         relayChoice = new RadioButton(this);
         relayChoice.setId(View.generateViewId());
         relayChoice.setText("临时协助");
@@ -211,14 +224,24 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         connect = new Button(this);
         connect.setText("连接");
         connect.setOnClickListener(view -> startConnection(
-            showingRelay, address.getText().toString().trim(), credential.getText().toString().trim()
+            selectedMode == MODE_RELAY,
+            selectedMode == MODE_EXT_DISPLAY,
+            address.getText().toString().trim(),
+            credential.getText().toString().trim()
         ));
         manualFields.addView(connect);
 
-        boolean relay = preferences.getBoolean("relay", false);
-        modes.check(relay ? relayChoice.getId() : directChoice.getId());
-        changeMode(relay);
-        modes.setOnCheckedChangeListener((group, checkedId) -> changeMode(checkedId == relayChoice.getId()));
+        int savedMode = preferences.getInt("mode", preferences.getBoolean("relay", false) ? MODE_RELAY : MODE_LAN);
+        int checkedId = savedMode == MODE_RELAY
+            ? relayChoice.getId()
+            : (savedMode == MODE_EXT_DISPLAY ? extDisplayChoice.getId() : directChoice.getId());
+        modes.check(checkedId);
+        changeMode(savedMode);
+        modes.setOnCheckedChangeListener((group, id) -> {
+            if (id == relayChoice.getId()) changeMode(MODE_RELAY);
+            else if (id == extDisplayChoice.getId()) changeMode(MODE_EXT_DISPLAY);
+            else changeMode(MODE_LAN);
+        });
         form.addView(fields);
         root.addView(form, new LinearLayout.LayoutParams(-1, 0, 1));
     }
@@ -264,6 +287,12 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         });
         addControl("键盘", this::openKeyboard);
         addControl("快捷键", this::openShortcuts);
+        touchToggle = new Button(this);
+        touchToggle.setText("触控: 开");
+        toolbar.addView(touchToggle);
+        touchToggle.setOnClickListener(view ->
+            touchToggle.setText(desktop.toggleTouchInput() ? "触控: 开" : "仅显示")
+        );
         fit = new Button(this);
         fit.setText("完整画面");
         toolbar.addView(fit);
@@ -271,19 +300,23 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         addControl("断开", () -> disconnect("已断开连接"));
     }
 
-    private void changeMode(boolean relay) {
-        showingRelay = relay;
+    private void changeMode(int mode) {
+        selectedMode = mode;
+        boolean relay = mode == MODE_RELAY;
+        boolean ext = mode == MODE_EXT_DISPLAY;
         address.setHint(relay ? "协助服务器 HTTPS 地址" : "电脑 IPv4 地址或 IPv4:端口");
         address.setText(preferences.getString(relay ? "server" : "address", ""));
         credential.setText("");
-        credential.setHint(relay ? "8 位远控码" : "桌面配对码");
+        credential.setHint(relay ? "8 位远控码" : (ext ? "扩展副屏配对码" : "桌面配对码"));
         credential.setInputType(relay
             ? InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD
             : InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         credential.setFilters(new InputFilter[] {new InputFilter.LengthFilter(relay ? 8 : 256)});
         hint.setText(relay
             ? "电脑生成远控码后，请电脑端确认本次请求。两端使用同一台协助服务器。"
-            : "打开电脑「设备 → 手机远控」，生成连接码后展开「手动输入」。");
+            : (ext
+                ? "打开电脑「手机远控 / 副屏」，点击「开启手机扩展副屏」后扫码或展开「手动输入」。"
+                : "打开电脑「手机远控 / 副屏」，生成局域网连接码后扫码或展开「手动输入」。"));
     }
 
     private void scanConnection() {
@@ -344,12 +377,18 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         try {
             invitation = ConnectionInvite.parse(value);
         } catch (IllegalArgumentException error) {
-            setStatus("请扫描电脑「手机远控」里生成的连接二维码");
+            setStatus("请扫描电脑「手机远控 / 副屏」里生成的连接二维码");
             return;
         }
-        (invitation.relay() ? relayChoice : directChoice).setChecked(true);
+        if (invitation.relay()) {
+            relayChoice.setChecked(true);
+        } else if (invitation.extendedDisplay()) {
+            extDisplayChoice.setChecked(true);
+        } else {
+            directChoice.setChecked(true);
+        }
         address.setText(invitation.address());
-        startConnection(invitation.relay(), invitation.address(), invitation.code());
+        startConnection(invitation.relay(), invitation.extendedDisplay(), invitation.address(), invitation.code());
     }
 
     private void checkUpdates() {
@@ -409,28 +448,62 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
         }
     }
 
-    private void startConnection(boolean relay, String endpoint, String code) {
+    private int[] computeExtendedDisplayMetrics() {
+        int w;
+        int h;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Rect bounds = getWindowManager().getMaximumWindowMetrics().getBounds();
+            w = bounds.width();
+            h = bounds.height();
+        } else {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            w = dm.widthPixels;
+            h = dm.heightPixels;
+        }
+        int longSide = Math.max(w, h);
+        int shortSide = Math.min(w, h);
+        if (longSide <= 0 || shortSide <= 0) {
+            return new int[] {1920, 1080, 125};
+        }
+        double scale = Math.min(1.0, Math.min(2560.0 / longSide, 1600.0 / shortSide));
+        int targetW = Math.max(640, ((int) Math.round(longSide * scale)) & ~1);
+        int targetH = Math.max(480, ((int) Math.round(shortSide * scale)) & ~1);
+        int dpiScale = targetW >= 2000 ? 150 : (targetW >= 1600 ? 125 : 100);
+        return new int[] {targetW, targetH, dpiScale};
+    }
+
+    private void startConnection(boolean relay, boolean extendedDisplay, String endpoint, String code) {
         if (active != null) return;
         if (endpoint.isEmpty() || code.isEmpty()) {
             setStatus("请输入地址和配对凭据");
             return;
         }
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(credential.getWindowToken(), 0);
-        preferences.edit().putBoolean("relay", relay)
-            .putString(relay ? "server" : "address", endpoint).apply();
-        startSession(relay ? NativeSession.LEGACY_RELAY : NativeSession.DIRECT, endpoint, code);
+        int modeValue = relay ? MODE_RELAY : (extendedDisplay ? MODE_EXT_DISPLAY : MODE_LAN);
+        preferences.edit()
+            .putBoolean("relay", relay)
+            .putInt("mode", modeValue)
+            .putString(relay ? "server" : "address", endpoint)
+            .apply();
+        startSession(relay ? NativeSession.LEGACY_RELAY : NativeSession.DIRECT, endpoint, code, extendedDisplay && !relay);
         credential.setText("");
     }
 
     private void startSession(int mode, String endpoint, String code) {
+        startSession(mode, endpoint, code, false);
+    }
+
+    private void startSession(int mode, String endpoint, String code, boolean extendedDisplay) {
         if (active != null) return;
         try {
             NativeSession session = new NativeSession(this);
             active = session;
+            activeExtendedDisplay = extendedDisplay && mode == NativeSession.DIRECT;
             desktop.setSession(session);
             setConnecting(true);
-            setStatus("正在连接…");
-            session.start(mode, endpoint, code);
+            setStatus(activeExtendedDisplay ? "正在创建无线扩展副屏并连接…" : "正在连接…");
+            int[] metrics = activeExtendedDisplay ? computeExtendedDisplayMetrics() : new int[] {0, 0, 100};
+            session.start(mode, endpoint, code, activeExtendedDisplay, metrics[0], metrics[1], metrics[2]);
         } catch (RuntimeException | LinkageError error) {
             disconnect(error.getMessage() == null ? "无法启动远控连接" : error.getMessage());
         }
@@ -438,6 +511,7 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
 
     private void setConnecting(boolean connecting) {
         directChoice.setEnabled(!connecting);
+        extDisplayChoice.setEnabled(!connecting);
         relayChoice.setEnabled(!connecting);
         address.setEnabled(!connecting);
         credential.setEnabled(!connecting);
@@ -456,7 +530,14 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
                 case NativeSession.CONNECTED -> {
                     setStatus("");
                     form.setVisibility(View.GONE);
-                    remoteStatus.setText(message + " · 等待画面");
+                    if (activeExtendedDisplay) {
+                        desktop.setFill(false);
+                        fit.setText("铺满屏幕");
+                        remoteStatus.setText(message + " · 扩展副屏等待画面");
+                    } else {
+                        remoteStatus.setText(message + " · 等待画面");
+                    }
+                    touchToggle.setText("触控: 开");
                     remoteStatus.setVisibility(desktop.hasFrame() ? View.GONE : View.VISIBLE);
                     remoteStage.setVisibility(View.VISIBLE);
                     desktop.setKeepScreenOn(true);
@@ -528,12 +609,14 @@ public final class MainActivity extends FragmentActivity implements NativeSessio
     private void disconnect(String message) {
         NativeSession previous = active;
         active = null;
+        activeExtendedDisplay = false;
         if (previous != null) previous.close();
         desktop.setSession(null);
         desktop.setKeepScreenOn(false);
         remoteStage.setVisibility(View.GONE);
         toolbar.setVisibility(View.GONE);
         tools.setText("工具");
+        touchToggle.setText("触控: 开");
         fit.setText("完整画面");
         form.setVisibility(View.VISIBLE);
         setRemotePresentation(false);
