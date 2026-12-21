@@ -139,7 +139,8 @@ fn mesh_host_identity_key_path() -> std::path::PathBuf {
     }
 }
 
-/// GUI / 服务集成模式启动桌面被控端（支持优雅停止与状态回调）
+/// Windows 系统服务集成模式启动桌面被控端（支持优雅停止与状态回调）
+#[cfg(windows)]
 pub async fn run_host_server(
     bind: SocketAddr,
     auth: HostAuthPolicy,

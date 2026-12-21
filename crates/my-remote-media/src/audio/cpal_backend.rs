@@ -90,7 +90,7 @@ pub fn probe_host_audio_capabilities() -> HostAudioCapabilities {
     #[cfg(target_os = "linux")]
     {
         let has_pulse = has_command("pactl") && has_command("parec") && has_command("pacat");
-        return HostAudioCapabilities {
+        HostAudioCapabilities {
             speaker_loopback_supported: has_pulse,
             mute_host_supported: has_command("pactl"),
             virtual_mic_ready: has_pulse,
@@ -103,7 +103,7 @@ pub fn probe_host_audio_capabilities() -> HostAudioCapabilities {
             } else {
                 Some("请安装 pulseaudio-utils / pipewire-pulse 以启用 Linux 系统声音与虚拟麦克风".to_string())
             },
-        };
+        }
     }
 
     #[cfg(target_os = "macos")]

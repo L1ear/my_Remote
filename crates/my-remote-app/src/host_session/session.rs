@@ -22,6 +22,8 @@ use super::{lock_unpoisoned, read_unpoisoned, HostAuthPolicy, HostStatusEvent};
 use crate::config::local_hostname;
 use crate::privacy::SessionPrivacyController;
 use anyhow::{anyhow, Result};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
 use my_remote_media::cursor_capture::CursorMonitor;
 #[cfg(windows)]
 use my_remote_media::display_orchestrator::EnableExclusiveOutcome;
