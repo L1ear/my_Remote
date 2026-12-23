@@ -1,5 +1,7 @@
 """One authenticated desktop session. Private socket protocol with wayland.rs."""
 import os
+from pathlib import Path
+import tempfile
 import struct
 import sys
 import uuid
@@ -144,6 +146,46 @@ def stream(bus, session, controls, fd):
         pipeline.set_state(Gst.State.NULL)
 
 
+def restore_options(obj, scope):
+    if not scope:
+        return None, {}
+    try:
+        version = dbus.Interface(obj, "org.freedesktop.DBus.Properties").Get(
+            "org.freedesktop.portal.RemoteDesktop", "version")
+        if version < 2:
+            return None, {}
+        folder = Path.home() / ".config/my_Remote/wayland-grants"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink() or folder.stat().st_mode & 0o077:
+            return None, {}
+        path = folder / scope
+        options = {"persist_mode": dbus.UInt32(2)}
+        if path.exists():
+            # Consume once, even when the next permission request is rejected.
+            value = path.read_text(encoding="utf-8")
+            path.unlink()
+            options["restore_token"] = dbus.String(str(uuid.UUID(value)))
+        return path, options
+    except (OSError, ValueError, dbus.DBusException):
+        return None, {}
+
+
+def save_grant(path, value):
+    if not path or not value:
+        return
+    try:
+        value = str(uuid.UUID(str(value)))
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as f:
+            try:
+                f.write(value)
+                f.close()
+                os.replace(f.name, path)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        print("Could not persist Wayland grant", file=sys.stderr)
+
+
 def main():
     DBusGMainLoop(set_as_default=True)
     # Also close the portal if the parent dies during consent or an idle stream.
@@ -155,10 +197,12 @@ def main():
     cast = dbus.Interface(obj, "org.freedesktop.portal.ScreenCast")
     created = request(bus, desktop.CreateSession, session_handle_token=token())
     session = dbus.ObjectPath(created["session_handle"])
-    request(bus, desktop.SelectDevices, session, types=dbus.UInt32(3))
+    path, options = restore_options(obj, sys.argv[1] if len(sys.argv) == 2 else "")
+    request(bus, desktop.SelectDevices, session, types=dbus.UInt32(3), **options)
     request(bus, cast.SelectSources, session, types=dbus.UInt32(1),
             multiple=False, cursor_mode=dbus.UInt32(2))
     granted = request(bus, desktop.Start, session, "")
+    save_grant(path, granted.get("restore_token"))
     node, props = granted["streams"][0]
     controls = Controls(desktop, session, node, props.get("size"), granted.get("devices", 0))
     fd = cast.OpenPipeWireRemote(session, {}).take()

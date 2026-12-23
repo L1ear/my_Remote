@@ -16,9 +16,34 @@ use std::{
 type Desktop = (Box<dyn ScreenCapturer>, Box<dyn InputInjector>);
 
 #[cfg(target_os = "linux")]
-pub(super) fn open(profile: KeymapProfile, cancelled: impl Fn() -> bool) -> Result<Desktop> {
+pub(super) fn restore_scope(network: &str, peer: std::net::IpAddr) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let path = std::path::PathBuf::from(std::env::var_os("HOME")?)
+        .join(".config/my_Remote/wayland-restore-peer");
+    let allowed = std::fs::read_to_string(path).ok()?;
+    let peer = peer.to_canonical();
+    if network.is_empty() || allowed.trim().parse::<std::net::IpAddr>().ok()? != peer {
+        return None;
+    }
+    // Only a scoped digest crosses the helper boundary, never the mesh secret.
+    let digest = Sha256::new()
+        .chain_update(b"my-remote-wayland-v1\0")
+        .chain_update(peer.to_string())
+        .chain_update([0])
+        .chain_update(network.as_bytes())
+        .finalize();
+    Some(format!("{digest:x}"))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open(
+    profile: KeymapProfile,
+    restore_scope: Option<String>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Desktop> {
     let mut helper = Command::new("/usr/bin/python3");
     helper.args(["-I", "-c", include_str!("wayland_portal.py")]);
+    helper.arg(restore_scope.unwrap_or_default());
     start(helper, profile, cancelled)
 }
 

@@ -111,6 +111,13 @@ pub(super) async fn session_with_hello(
         };
 
         #[cfg(target_os = "linux")]
+        let restore_scope = match auth {
+            HostAuthPolicy::MeshTrusted { network_token, .. } if portal => {
+                super::wayland::restore_scope(network_token, conn.remote_address().ip())
+            }
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
         let setup_conn = conn.clone();
         #[cfg(target_os = "linux")]
         let setup_shutdown = session_shutdown.clone();
@@ -121,7 +128,7 @@ pub(super) async fn session_with_hello(
                     crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
                 let display_coord = Arc::new(HostDisplayCoordinator::new(auto_vdd));
                 if portal {
-                    let (cap, inj) = super::wayland::open(keymap, || {
+                    let (cap, inj) = super::wayland::open(keymap, restore_scope, || {
                         setup_conn.close_reason().is_some() || *setup_shutdown.borrow()
                     })?;
                     return Ok::<_, anyhow::Error>((cap, None, display_coord, inj));
