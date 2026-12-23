@@ -271,11 +271,35 @@ fn attach_parent_console_if_cli() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
+}
+
+// WebKitGTK's accelerated XWayland surface can leave a GLXBadWindow error
+// which winit consumes on focus loss. Set defaults before spawning threads.
+// Native X11 and explicit user overrides keep their original behaviour.
+#[cfg(target_os = "linux")]
+fn configure_wayland_webkit() {
+    if is_wayland() {
+        for name in ["WEBKIT_DISABLE_COMPOSITING_MODE", "WEBKIT_DISABLE_DMABUF_RENDERER"] {
+            if std::env::var_os(name).is_none() {
+                std::env::set_var(name, "1");
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     attach_parent_console_if_cli();
 
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if matches!(&cli.command, None | Some(Commands::Gui { .. })) {
+        configure_wayland_webkit();
+    }
     let log_target = match &cli.command {
         Some(
             Commands::ServiceDaemon

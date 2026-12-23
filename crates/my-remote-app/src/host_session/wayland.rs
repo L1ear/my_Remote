@@ -13,12 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-pub(super) fn is_wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
-}
-
 type Desktop = (Box<dyn ScreenCapturer>, Box<dyn InputInjector>);
 
 #[cfg(target_os = "linux")]

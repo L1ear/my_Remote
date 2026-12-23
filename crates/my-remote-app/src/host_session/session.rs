@@ -90,7 +90,7 @@ pub(super) async fn session_with_hello(
     let mut busy_by: Option<String> = None;
 
     #[cfg(target_os = "linux")]
-    let portal = !is_extended_display && super::wayland::is_wayland();
+    let portal = !is_extended_display && crate::is_wayland();
     #[cfg(not(target_os = "linux"))]
     let portal = false;
     let setup = async {
@@ -660,7 +660,7 @@ fn spawn_cursor_and_status_watcher(
             let run = (|| -> Result<()> {
                 let mut monitor = CursorMonitor::new();
                 #[cfg(target_os = "linux")]
-                let embedded_cursor = super::wayland::is_wayland();
+                let embedded_cursor = crate::is_wayland();
                 #[cfg(not(target_os = "linux"))]
                 let embedded_cursor = false;
                 let mut seen_display_epoch = ctx.display_epoch.load(Ordering::Relaxed);
