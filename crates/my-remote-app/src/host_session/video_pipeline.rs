@@ -30,6 +30,13 @@ const AMBIENT_IDLE_INPUT_QUIET_US: u64 = 600_000;
 const AMBIENT_IDLE_STREAK_TRIGGER: u32 = 6;
 /// 低动静态微动节流间隔（~15 FPS）
 const AMBIENT_IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(66);
+
+fn throttle_ambient_motion(mode: ColorMode, recent_input: bool, tiles: usize) -> bool {
+    // A small video or progress indicator can be the only moving region.
+    // Keep the configured FPS cap and the earlier unchanged-frame skip.
+    mode != ColorMode::Yuv420 && !recent_input && tiles <= AMBIENT_IDLE_TILE_THRESHOLD
+}
+
 /// 共享字典批量 Zstd 压缩等级
 const BATCH_ZSTD_LIVE_LEVEL: i32 = 1;
 const BATCH_ZSTD_REFINE_LEVEL: i32 = 3;
@@ -781,7 +788,7 @@ pub(super) async fn video(
                     }
 
                     if !force_full && !is_deferred_flush {
-                        if !input_recent_now && changed.len() <= AMBIENT_IDLE_TILE_THRESHOLD {
+                        if throttle_ambient_motion(cur_mode, input_recent_now, changed.len()) {
                             ambient_small_streak = ambient_small_streak.saturating_add(1);
                             if ambient_small_streak >= AMBIENT_IDLE_STREAK_TRIGGER
                                 && last_ambient_send_at.elapsed() < AMBIENT_IDLE_FRAME_INTERVAL
@@ -1189,6 +1196,18 @@ mod tests {
     use anyhow::Context;
     use my_remote_proto::read_framed_msg;
     use tokio::time::timeout;
+
+    #[test]
+    fn video_mode_keeps_small_animations_at_stream_rate() {
+        for tiles in [1, 48, AMBIENT_IDLE_TILE_THRESHOLD] {
+            assert!(!throttle_ambient_motion(ColorMode::Yuv420, false, tiles));
+            for mode in [ColorMode::Yuv444, ColorMode::BuildToLossless444] {
+                assert!(throttle_ambient_motion(mode, false, tiles));
+                assert!(!throttle_ambient_motion(mode, true, tiles));
+            }
+        }
+        assert!(!throttle_ambient_motion(ColorMode::Yuv444, false, 97));
+    }
 
     #[test]
     fn unsynced_grid_deduplicates_repeated_typing_and_detects_large_tab_switch() {

@@ -109,27 +109,30 @@ def stream(bus, session, controls, fd):
     pipeline = Gst.parse_launch(
         f"pipewiresrc fd={int(fd)} path={int(controls.node)} do-timestamp=true ! "
         "videoconvert ! video/x-raw,format=BGRA ! "
-        "appsink name=out max-buffers=1 drop=true sync=false emit-signals=true"
+        "fdsink name=out fd=1 sync=false async=false enable-last-sample=false"
     )
 
-    def sample_ready(sink):
-        sample = sink.emit("pull-sample")
-        caps = sample.get_caps().get_structure(0)
-        w, h = (caps.get_value(k) for k in ("width", "height"))
-        if not controls.size:
-            controls.size = (w, h)
-        buf = sample.get_buffer()
-        if buf.get_size() != w * h * 4:
-            return Gst.FlowReturn.ERROR
+    # Emit only the header in Python. The same streaming thread immediately
+    # writes the GstBuffer to the private socket, avoiding a 32 MiB Python
+    # bytes allocation and copy per UHD frame. Do not queue or drop after
+    # the probe: every header must be followed by exactly one BGRA payload.
+    def frame_header(pad, info):
         try:
-            sys.stdout.buffer.write(struct.pack("<II", w, h))
-            sys.stdout.buffer.write(buf.extract_dup(0, buf.get_size()))
-            sys.stdout.buffer.flush()
-        except OSError:
-            return Gst.FlowReturn.ERROR
-        return Gst.FlowReturn.OK
+            caps = pad.get_current_caps().get_structure(0)
+            w, h = (caps.get_value(k) for k in ("width", "height"))
+            if not controls.size:
+                controls.size = (w, h)
+            if info.get_buffer().get_size() != w * h * 4:
+                raise ValueError("Unexpected PipeWire stride")
+            if os.write(1, struct.pack("<II", w, h)) != 8:
+                raise OSError("Short frame header")
+        except Exception:
+            # A partial frame cannot be recovered on this stream.
+            os._exit(1)
+        return Gst.PadProbeReturn.OK
 
-    pipeline.get_by_name("out").connect("new-sample", sample_ready)
+    sink = pipeline.get_by_name("out")
+    sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, frame_header)
     messages = pipeline.get_bus()
     messages.add_signal_watch()
     def failed(_, message):
