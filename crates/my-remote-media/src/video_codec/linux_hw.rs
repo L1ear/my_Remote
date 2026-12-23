@@ -9,7 +9,7 @@
 //! 若系统未安装 `ffmpeg`，上层调度器会自动无缝降级到内置多核 4:4:4 无损瓦片引擎。
 
 use super::{
-    annex_b_contains_idr, bgra_to_nv12, compute_encode_dimensions, split_annex_b_nals,
+    annex_b_contains_idr, bgra_to_nv12, compute_encode_dimensions,
     EncodedH264Frame, Nv12Frame, VideoDecoder, VideoEncoder, VideoEncoderConfig,
 };
 use anyhow::{anyhow, ensure, Context, Result};
@@ -42,6 +42,8 @@ fn probe_ffmpeg_encoder(name: &str) -> bool {
 }
 
 pub struct LinuxH264Encoder {
+    cfg: VideoEncoderConfig,
+    emitted: bool,
     child: Child,
     stdin: ChildStdin,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -71,7 +73,7 @@ impl LinuxH264Encoder {
         let codec = chosen.ok_or_else(|| anyhow!("Linux 未检测到可用的 ffmpeg H.264 编码后端"))?;
 
         let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        cmd.args(["-hide_banner", "-loglevel", "quiet"]);
         if codec == "h264_vaapi" {
             cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
         }
@@ -147,49 +149,37 @@ impl LinuxH264Encoder {
             "nobuffer",
             "-flags",
             "low_delay",
-            "-flush_packets",
-            "1",
+            "-map",
+            "0:v:0",
             "-f",
-            "h264",
-            "pipe:1",
+            "tee",
+            "[f=framecrc:flush_packets=1]pipe:2|[f=h264:flush_packets=1]pipe:1",
         ]);
 
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("启动 Linux ffmpeg 编码器 ({codec}) 失败"))?;
 
         let stdin = child.stdin.take().context("无法获取 ffmpeg stdin")?;
-        let mut stdout = child.stdout.take().context("无法获取 ffmpeg stdout")?;
+        let stdout = child.stdout.take().context("无法获取 ffmpeg stdout")?;
+        let metadata = std::io::BufReader::new(child.stderr.take().context("ffmpeg framecrc")?);
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
-
-        // 后台拆包线程：按 Annex-B 访问单元边界实时切分每帧 H.264 码流
         std::thread::spawn(move || {
-            let mut buf = [0u8; 65536];
-            let mut pending = Vec::with_capacity(128 * 1024);
-            while let Ok(n) = stdout.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                pending.extend_from_slice(&buf[..n]);
-                // 只要包含 VCL 切片 (type 1 或 5) 即立刻交付给发送循环
-                let has_vcl = split_annex_b_nals(&pending)
-                    .iter()
-                    .any(|nal| !nal.is_empty() && matches!(nal[0] & 0x1F, 1 | 5));
-                if has_vcl {
-                    let frame = std::mem::take(&mut pending);
-                    if tx.send(frame).is_err() {
-                        break;
-                    }
-                }
+            if let Err(err) = super::ffmpeg_packets::read_packets(metadata, stdout, |packet| {
+                tx.send(packet).is_ok()
+            }) {
+                tracing::warn!("ffmpeg packet framing failed: {err}");
             }
         });
 
         let backend = format!("Linux {codec}");
         tracing::info!("已启用 Linux H.264 编码器: {backend} ({enc_w}×{enc_h})");
         Ok(Self {
+            cfg,
+            emitted: false,
             child,
             stdin,
             rx,
@@ -223,8 +213,13 @@ impl VideoEncoder for LinuxH264Encoder {
         src_w: u32,
         src_h: u32,
         _timestamp_us: u64,
-        _force_keyframe: bool,
+        force_keyframe: bool,
     ) -> Result<Option<EncodedH264Frame>> {
+        // Rawvideo stdin cannot signal an IDR. Start a new stream on resync,
+        // but allow a slow first frame to finish across timeout retries.
+        if force_keyframe && self.emitted {
+            *self = Self::new(self.cfg)?;
+        }
         bgra_to_nv12(
             bgra,
             src_w,
@@ -238,9 +233,7 @@ impl VideoEncoder for LinuxH264Encoder {
 
         match self.rx.recv_timeout(Duration::from_millis(80)) {
             Ok(mut annex_b) => {
-                while let Ok(more) = self.rx.try_recv() {
-                    annex_b.extend_from_slice(&more);
-                }
+                self.emitted = true;
                 if let Some(rewritten) = super::sps_vui::rewrite_annex_b_sps_zero_latency(&annex_b)
                 {
                     annex_b = rewritten;
