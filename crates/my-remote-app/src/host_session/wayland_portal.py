@@ -101,7 +101,7 @@ class Controls:
 def stream(bus, session, controls, fd):
     loop = GLib.MainLoop()
     bus.add_signal_receiver(
-        loop.quit, "Closed", "org.freedesktop.portal.Session", SERVICE, session
+        lambda *_: loop.quit(), "Closed", "org.freedesktop.portal.Session", SERVICE, session
     )
     GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, controls.read)
     pipeline = Gst.parse_launch(

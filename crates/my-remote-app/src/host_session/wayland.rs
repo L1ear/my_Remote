@@ -207,12 +207,14 @@ mod tests {
 
     #[test]
     fn first_frame_is_preserved_and_eof_ends_session() -> Result<()> {
-        let helper = stub(r"printf '\002\000\000\000\001\000\000\000abcdefgh'");
-        let (mut cap, _) = start(helper, KeymapProfile::Native, || false)?;
+        // Keep the writer alive until the first frame has been consumed.
+        let helper = stub(r"printf '\002\000\000\000\001\000\000\000abcdefgh'; read line");
+        let (mut cap, mut input) = start(helper, KeymapProfile::Native, || false)?;
         assert_eq!(cap.display_size(), (2, 1));
         assert!(cap.capture_in_place(0)?.is_some());
         assert_eq!(cap.latest_bgra(), b"abcdefgh");
-        assert!(cap.capture_in_place(100).is_err());
+        input.inject(InputEvent::ReleaseAll)?;
+        assert!(cap.capture_in_place(2000).is_err());
         Ok(())
     }
 
