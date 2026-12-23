@@ -18,6 +18,8 @@ mod preview;
 mod session;
 mod slot;
 mod video_pipeline;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod wayland;
 
 pub use slot::{HostServerControl, HostSessionSlot};
 

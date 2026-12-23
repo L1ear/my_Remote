@@ -101,7 +101,7 @@ pub fn probe_host_audio_capabilities() -> HostAudioCapabilities {
             hint: if has_pulse {
                 None
             } else {
-                Some("请安装 pulseaudio-utils / pipewire-pulse 以启用 Linux 系统声音与虚拟麦克风".to_string())
+                Some("请安装 pulseaudio-utils 以启用 Linux 系统声音与虚拟麦克风".to_string())
             },
         }
     }
@@ -459,7 +459,7 @@ impl PlatformAudioCapture {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("启动 parec 系统扬声器采集失败（需要 pulseaudio-utils / pipewire-pulse）")?;
+            .context("启动 parec 系统扬声器采集失败（需要 pulseaudio-utils）")?;
         let mut stdout = child
             .stdout
             .take()

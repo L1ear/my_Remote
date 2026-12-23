@@ -353,7 +353,13 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         force_takeover,
         session_mode: SessionMode::Desktop,
     };
-    let (mut ctrl_tx, mut ctrl_rx, welcome) = exchange_desktop_hello(&conn, &hello).await?;
+    let (mut ctrl_tx, mut ctrl_rx, welcome) = tokio::select! {
+        _ = cancel_rx.changed() => {
+            conn.close(0u32.into(), b"cancelled");
+            return Ok(SessionEnd::ClosedByUser);
+        }
+        result = exchange_desktop_hello(&conn, &hello) => result?,
+    };
     if !welcome.accepted {
         conn.close(0u32.into(), b"auth rejected");
         if let Some(occupied_by) = welcome.busy_by {
@@ -1093,7 +1099,8 @@ async fn exchange_desktop_hello(
     let (mut tx, mut rx) = conn.open_bi().await?;
     write_framed_msg(&mut tx, hello).await?;
     let welcome = timeout(
-        Duration::from_secs(15),
+        // Wayland hosts wait for local portal consent and the first frame.
+        Duration::from_secs(65),
         read_framed_msg_limited(&mut rx, 4096),
     )
     .await??;

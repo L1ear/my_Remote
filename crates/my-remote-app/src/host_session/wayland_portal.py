@@ -1,0 +1,169 @@
+"""One authenticated desktop session. Private socket protocol with wayland.rs."""
+import os
+import struct
+import sys
+import uuid
+
+import dbus
+import gi
+from dbus.mainloop.glib import DBusGMainLoop
+
+gi.require_version("Gst", "1.0")
+from gi.repository import GLib, Gst
+
+SERVICE = "org.freedesktop.portal.Desktop"
+ROOT = "/org/freedesktop/portal/desktop"
+
+
+def token():
+    return "lucidesk_" + uuid.uuid4().hex
+
+
+def request(bus, method, *args, **options):
+    # Subscribe before the call so even an immediate denial is delivered.
+    loop = GLib.MainLoop()
+    result = []
+
+    def response(code, values):
+        result.append((code, values))
+        loop.quit()
+
+    handle = token()
+    sender = bus.get_unique_name()[1:].replace(".", "_")
+    path = f"{ROOT}/request/{sender}/{handle}"
+    match = bus.add_signal_receiver(
+        response, "Response", "org.freedesktop.portal.Request", SERVICE, path
+    )
+    try:
+        if method(*args, dict(options, handle_token=handle)) != path:
+            raise RuntimeError("Unexpected portal request handle")
+        if not result:
+            loop.run()
+        code, values = result[0]
+        if code:
+            raise RuntimeError(f"Remote desktop request declined or failed ({code})")
+        return values
+    finally:
+        match.remove()
+
+
+class Controls:
+    def __init__(self, desktop, session, node, size, devices):
+        self.desktop = desktop
+        self.session = session
+        self.node = node
+        self.size = size
+        self.devices = devices
+        self.held = set()
+        self.pending = b""
+
+    def dispatch(self, line):
+        kind, *fields = line.split()
+        if kind == b"release":
+            for event, code in list(self.held):
+                self.button(event, code, False)
+        elif kind in (b"key", b"button"):
+            self.button(kind, int(fields[0]), int(fields[1]))
+        elif self.devices & 2:
+            x, y = map(float, fields)
+            if kind == b"move" and self.size:
+                w, h = self.size
+                self.desktop.NotifyPointerMotionAbsolute(
+                    self.session, {}, self.node, x * w, y * h
+                )
+            elif kind == b"wheel":
+                self.desktop.NotifyPointerAxis(self.session, {"finish": True}, x, y)
+
+    def button(self, kind, code, pressed):
+        if kind == b"key" and self.devices & 1:
+            notify = self.desktop.NotifyKeyboardKeysym
+        elif kind == b"button" and self.devices & 2:
+            notify = self.desktop.NotifyPointerButton
+        else:
+            return
+        notify(self.session, {}, code, int(pressed))
+        if pressed:
+            self.held.add((kind, code))
+        else:
+            self.held.discard((kind, code))
+
+    def read(self, fd, condition):
+        data = os.read(fd, 4096)
+        if not data:
+            return GLib.SOURCE_REMOVE
+        lines = (self.pending + data).split(b"\n")
+        self.pending = lines.pop()
+        for line in lines:
+            self.dispatch(line)
+        return GLib.SOURCE_CONTINUE
+
+
+def stream(bus, session, controls, fd):
+    loop = GLib.MainLoop()
+    bus.add_signal_receiver(
+        loop.quit, "Closed", "org.freedesktop.portal.Session", SERVICE, session
+    )
+    GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, controls.read)
+    pipeline = Gst.parse_launch(
+        f"pipewiresrc fd={int(fd)} path={int(controls.node)} do-timestamp=true ! "
+        "videoconvert ! video/x-raw,format=BGRA ! "
+        "appsink name=out max-buffers=1 drop=true sync=false emit-signals=true"
+    )
+
+    def sample_ready(sink):
+        sample = sink.emit("pull-sample")
+        caps = sample.get_caps().get_structure(0)
+        w, h = (caps.get_value(k) for k in ("width", "height"))
+        if not controls.size:
+            controls.size = (w, h)
+        buf = sample.get_buffer()
+        if buf.get_size() != w * h * 4:
+            return Gst.FlowReturn.ERROR
+        try:
+            sys.stdout.buffer.write(struct.pack("<II", w, h))
+            sys.stdout.buffer.write(buf.extract_dup(0, buf.get_size()))
+            sys.stdout.buffer.flush()
+        except OSError:
+            return Gst.FlowReturn.ERROR
+        return Gst.FlowReturn.OK
+
+    pipeline.get_by_name("out").connect("new-sample", sample_ready)
+    messages = pipeline.get_bus()
+    messages.add_signal_watch()
+    def failed(_, message):
+        print(message.parse_error()[0], file=sys.stderr)
+        loop.quit()
+
+    messages.connect("message::error", failed)
+    messages.connect("message::eos", lambda *_: loop.quit())
+    try:
+        if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise RuntimeError("PipeWire capture failed")
+        loop.run()
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+
+
+def main():
+    DBusGMainLoop(set_as_default=True)
+    # Also close the portal if the parent dies during consent or an idle stream.
+    GLib.io_add_watch(0, GLib.PRIORITY_HIGH, GLib.IO_HUP, lambda *_: os._exit(0))
+    Gst.init(None)
+    bus = dbus.SessionBus(private=True)
+    obj = bus.get_object(SERVICE, ROOT)
+    desktop = dbus.Interface(obj, "org.freedesktop.portal.RemoteDesktop")
+    cast = dbus.Interface(obj, "org.freedesktop.portal.ScreenCast")
+    created = request(bus, desktop.CreateSession, session_handle_token=token())
+    session = dbus.ObjectPath(created["session_handle"])
+    request(bus, desktop.SelectDevices, session, types=dbus.UInt32(3))
+    request(bus, cast.SelectSources, session, types=dbus.UInt32(1),
+            multiple=False, cursor_mode=dbus.UInt32(2))
+    granted = request(bus, desktop.Start, session, "")
+    node, props = granted["streams"][0]
+    controls = Controls(desktop, session, node, props.get("size"), granted.get("devices", 0))
+    fd = cast.OpenPipeWireRemote(session, {}).take()
+    stream(bus, session, controls, fd)
+
+
+if __name__ == "__main__":
+    main()

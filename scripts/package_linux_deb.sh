@@ -59,7 +59,8 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: amd64
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, libxkbcommon-x11-0, libxtst6, pulseaudio-utils,
+ python3, python3-dbus, python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base
 Maintainer: my_Remote Contributors <noreply@github.com>
 Description: Cross-platform 4:4:4 P2P remote desktop
  High-reliability P2P mesh remote desktop powered by hardened EasyTier

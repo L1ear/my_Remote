@@ -22,7 +22,7 @@ use my_remote_input::{win32::WindowsInjector, InputInjector};
 #[cfg(target_os = "macos")]
 use my_remote_input::{macos::MacOsInjector, InputInjector};
 #[cfg(target_os = "linux")]
-use my_remote_input::{linux::LinuxX11Injector, InputInjector};
+use my_remote_input::InputInjector;
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 use my_remote_input::{DryRunInjector, InputInjector};
 
@@ -38,7 +38,7 @@ pub(super) struct InputPipelineContext {
     pub primary_input_area: Option<monitors::InputArea>,
     pub cancel: CancellationToken,
     #[cfg(target_os = "linux")]
-    pub linux_injector: LinuxX11Injector,
+    pub linux_injector: Box<dyn InputInjector>,
 }
 
 pub(super) async fn run_input_pipeline(

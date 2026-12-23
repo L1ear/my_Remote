@@ -89,6 +89,10 @@ pub(super) async fn session_with_hello(
     let is_extended_display = matches!(session_mode, SessionMode::ExtendedDisplay { .. });
     let mut busy_by: Option<String> = None;
 
+    #[cfg(target_os = "linux")]
+    let portal = !is_extended_display && super::wayland::is_wayland();
+    #[cfg(not(target_os = "linux"))]
+    let portal = false;
     let setup = async {
         verify_auth(auth, &hello)?;
         let (slot_guard, kick_rx) = match slot
@@ -107,16 +111,27 @@ pub(super) async fn session_with_hello(
         };
 
         #[cfg(target_os = "linux")]
+        let setup_conn = conn.clone();
+        #[cfg(target_os = "linux")]
+        let setup_shutdown = session_shutdown.clone();
+        #[cfg(target_os = "linux")]
         let (capture, initial_area, display_coord, linux_injector) =
             tokio::task::spawn_blocking(move || {
                 let auto_vdd =
                     crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
                 let display_coord = Arc::new(HostDisplayCoordinator::new(auto_vdd));
+                if portal {
+                    let (cap, inj) = super::wayland::open(keymap, || {
+                        setup_conn.close_reason().is_some() || *setup_shutdown.borrow()
+                    })?;
+                    return Ok::<_, anyhow::Error>((cap, None, display_coord, inj));
+                }
                 let (cap, area) = create_capturer_for_mode(&display_coord, session_mode)?;
                 let inj = LinuxX11Injector::new(keymap, cap.display_size()).context(
                     "Linux X11 远程键鼠输入不可用（请确认 X11 已启用 XTest 扩展并安装 libxtst6）",
                 )?;
-                Ok::<_, anyhow::Error>((cap, area, display_coord, inj))
+                let inj: Box<dyn my_remote_input::InputInjector> = Box::new(inj);
+                Ok((cap, area, display_coord, inj))
             })
             .await??;
         #[cfg(not(target_os = "linux"))]
@@ -174,16 +189,16 @@ pub(super) async fn session_with_hello(
         && matches!(auth, HostAuthPolicy::MeshTrusted { .. })
         && host_cfg.allow_file_transfer;
     let capabilities = HostCapabilities {
-        multi_monitor: trusted_session,
+        multi_monitor: trusted_session && !portal,
         stream_quality: true,
         file_transfer: allow_file_transfer,
-        virtual_display: trusted_session,
-        secondary_resolution: trusted_session,
+        virtual_display: trusted_session && !portal,
+        secondary_resolution: trusted_session && !portal,
         clipboard_bulk: trusted_session,
         remote_audio: trusted_session,
         remote_mic: trusted_session,
         session_takeover: true,
-        extended_display_session: true,
+        extended_display_session: !portal,
     };
 
     let active_mode = hello.preferred_color_mode;
@@ -644,6 +659,10 @@ fn spawn_cursor_and_status_watcher(
         .spawn(move || {
             let run = (|| -> Result<()> {
                 let mut monitor = CursorMonitor::new();
+                #[cfg(target_os = "linux")]
+                let embedded_cursor = super::wayland::is_wayland();
+                #[cfg(not(target_os = "linux"))]
+                let embedded_cursor = false;
                 let mut seen_display_epoch = ctx.display_epoch.load(Ordering::Relaxed);
                 let mut suppressing_baked_cursor = false;
                 let mut last_priv_active =
@@ -665,7 +684,7 @@ fn spawn_cursor_and_status_watcher(
                         seen_display_epoch = cur_epoch;
                         monitor.invalidate_for_display_change();
                     }
-                    let baked_now = is_current_cursor_baked(&ctx.baked_cursors);
+                    let baked_now = embedded_cursor || is_current_cursor_baked(&ctx.baked_cursors);
                     if baked_now {
                         if !suppressing_baked_cursor {
                             suppressing_baked_cursor = true;
