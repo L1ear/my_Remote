@@ -102,7 +102,12 @@ impl LinuxH264Encoder {
         cmd.args(["-c:v", codec, "-g", &gop_str, "-bf", "0"]);
         match codec {
             "h264_nvenc" => {
-                cmd.args(["-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-rc", "vbr"]);
+                // NVENC otherwise queues three more frames, which may never
+                // arrive on a static desktop even with zerolatency enabled.
+                cmd.args([
+                    "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-rc",
+                    "vbr",
+                ]);
                 if !cfg.use_target_bitrate {
                     cmd.args([
                         "-cq", &qp_str, "-qmax", "30", "-b:v", "0", "-maxrate", &maxrate_str,
@@ -231,7 +236,9 @@ impl VideoEncoder for LinuxH264Encoder {
         self.stdin.write_all(&self.nv12_scratch)?;
         self.stdin.flush()?;
 
-        match self.rx.recv_timeout(Duration::from_millis(80)) {
+        // Allow the initial GPU context to start without queuing a duplicate frame.
+        let timeout_ms = if self.emitted { 80 } else { 750 };
+        match self.rx.recv_timeout(Duration::from_millis(timeout_ms)) {
             Ok(mut annex_b) => {
                 self.emitted = true;
                 if let Some(rewritten) = super::sps_vui::rewrite_annex_b_sps_zero_latency(&annex_b)
