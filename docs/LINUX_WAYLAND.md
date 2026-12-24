@@ -24,3 +24,18 @@ RemoteDesktop v2 门户决定是否允许复用。系统拒绝保存或撤销授
 GNOME Wayland 上曾在主窗口失焦时出现 `GLXBadWindow`，随后 winit 在 `Failed to unfocus input context` 处退出。Linux GUI 在 Wayland 会话默认设置 `WEBKIT_DISABLE_COMPOSITING_MODE=1` 和 `WEBKIT_DISABLE_DMABUF_RENDERER=1`。显式设置的环境变量优先。此兼容处理只针对 WebKitGTK 界面，不影响 FFmpeg 编码器选择。
 
 回归时反复切换到其他窗口，打开系统共享对话框再取消，确认 GUI 和 UDP 21180 监听仍在。再次连接后检查画面和键鼠。
+
+## 双击连接时解锁现有桌面
+
+Windows、macOS、Linux 主控可选用系统 OpenSSH。默认关闭。仅在受信任的主控上启用，**解锁也会让现场人员看到并操作原桌面**。不保存登录密码。仅适用于已登录的本地 Wayland 会话，不能用于重启后的首次登录。Windows 和 macOS 被控端保留系统登录验证。
+
+1. 按上文配置共享授权复用，将被控用户的 `~/.config/my_Remote/wayland-restore-peer` 设为主控的私人网络 IPv4。确保 SSH 看到同一来源地址，且该用户有权通过 logind 解锁自己的会话。
+2. 在主控上预先核实被控机 SSH 主机密钥，配置可非交互登录的个人密钥。在用户的 .ssh 目录创建仅本人可写的 `lucidesk-192.0.2.5.json`（替换为被控机实际虚拟 IP）。Windows 使用用户配置文件下的 .ssh 目录。示例配置如下。
+
+```json
+{"user":"alice","identity":"id_ed25519","known_hosts":"known_hosts","host_alias":"lab-linux"}
+```
+
+文件名均相对于 .ssh，host_alias 应匹配已核实的主机记录。程序忽略常规 SSH 配置。只读和协助连接不触发解锁。双击普通设备卡连接，若验证失败请检查 SSH 和会话状态。即使之后画面协商失败，实体屏幕也可能已经解锁。删除本地 JSON 可关闭自动解锁，撤销 SSH 授权还需在被控机移除相应公钥。
+
+在“私人网络”中保存本机设备名会重新组网，后台服务也需升级。设备卡上的备注仅保存在本地，清空可恢复显示对方名称。两种名称均不用于身份验证。

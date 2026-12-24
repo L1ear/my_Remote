@@ -325,6 +325,16 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
             .ok_or_else(|| last_err.unwrap_or_else(|| anyhow!("无法连接到 {}", target_addr)))?
     };
 
+    if super::linux_unlock::enabled(target_addr.ip(), assisted, view_only) {
+        set_stage("正在通过 SSH 验证 Linux 桌面并解锁…", ConnectStage::NegotiatingSession);
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
+            _ = conn.closed() => return Err(anyhow!("解锁期间远控连接已结束")),
+            result = super::linux_unlock::run(target_addr.ip()) => result?,
+        }
+    }
+
     set_stage("正在验证会话并协商画面参数…", ConnectStage::NegotiatingSession);
     let remembered_peer = if assisted {
         None

@@ -265,7 +265,8 @@ impl MeshSupervisor {
 #[cfg(any(feature = "embedded-easytier", test))]
 pub(crate) fn network_key(cfg: &AppConfig) -> String {
     format!(
-        "{}|{}|{}|{}|{}",
+        "{:?}|{}|{}|{}|{}|{}",
+        cfg.device_name,
         cfg.network_name.trim(),
         cfg.network_secret.trim(),
         cfg.virtual_ipv4.trim(),
@@ -316,6 +317,7 @@ async fn launch_embedded_mesh(cfg: AppConfig) -> Result<EmbeddedEasyTierMesh, St
             .collect();
     }
     let opts = MeshLaunchOptions {
+        hostname: crate::config::display_label(&cfg.device_name),
         instance_name: "my_remote_svc".to_string(),
         network_name: cfg.network_name.trim().to_string(),
         network_secret: cfg.network_secret.trim().to_string(),

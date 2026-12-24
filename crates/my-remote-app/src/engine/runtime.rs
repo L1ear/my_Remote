@@ -2174,6 +2174,21 @@ pub(super) async fn engine_loop(
                         lock_unpoisoned(&rt.state).toast = None;
                         rt.notify(GuiWake::StateChanged);
                     }
+                    EngineCommand::RenamePeer(ip, alias) => {
+                        let mut next = rt.config.clone();
+                        if let Some(peer) = next.find_saved_peer_mut(&ip) {
+                            peer.alias = crate::config::display_label(&alias);
+                            if let Err(e) = next.save() {
+                                rt.set_toast(format!("保存设备备注失败: {e:#}"), true);
+                            } else {
+                                rt.config = next;
+                                lock_unpoisoned(&rt.state).config = rt.config.clone();
+                                rt.notify(GuiWake::StateChanged);
+                            }
+                        } else {
+                            rt.set_toast("设备已移除，请刷新后重试", true);
+                        }
+                    }
                     EngineCommand::RemoveSavedPeer(ip) => {
                         peer_store::remove_saved_peer(&mut rt.config, &rt.state, &ip);
                         rt.notify(GuiWake::StateChanged);

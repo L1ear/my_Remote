@@ -626,6 +626,7 @@ async fn run_mesh_up(
 ) -> Result<()> {
     let report = run_network_doctor(&peers).await?;
     let opts = MeshLaunchOptions {
+        hostname: String::new(),
         instance_name: "my_remote".to_string(),
         network_name: network,
         network_secret: secret,
