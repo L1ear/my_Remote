@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import struct
 import sys
+import subprocess
 import uuid
 
 import dbus
@@ -105,12 +106,28 @@ class Controls:
         return GLib.SOURCE_CONTINUE
 
 
-def stream(bus, session, controls, fd):
+def stream(bus, session, controls, fd, native):
     loop = GLib.MainLoop()
     bus.add_signal_receiver(
         lambda *_: loop.quit(), "Closed", "org.freedesktop.portal.Session", SERVICE, session
     )
     GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, controls.read)
+    if native:
+        with subprocess.Popen([native, str(fd), str(controls.node)],
+                              pass_fds=(fd,), stdin=subprocess.DEVNULL) as child:
+            os.close(fd)
+            def finished():
+                if child.poll() is not None:
+                    loop.quit()
+                    return False
+                return True
+            GLib.timeout_add(250, finished)
+            try:
+                loop.run()
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+        return
     pipeline = Gst.parse_launch(
         f"pipewiresrc fd={int(fd)} path={int(controls.node)} do-timestamp=true ! "
         "videoconvert ! video/x-raw,format=BGRA ! "
@@ -205,10 +222,16 @@ def main():
     cast = dbus.Interface(obj, "org.freedesktop.portal.ScreenCast")
     created = request(bus, desktop.CreateSession, session_handle_token=token())
     session = dbus.ObjectPath(created["session_handle"])
-    path, options = restore_options(obj, sys.argv[1] if len(sys.argv) == 2 else "")
+    path, options = restore_options(obj, sys.argv[1] if len(sys.argv) >= 2 else "")
     request(bus, desktop.SelectDevices, session, types=dbus.UInt32(3), **options)
     # Opt in only when the viewer is also being sent a standard pointer.
     cursor_mode = 1 if os.environ.get("LUCIDESK_LOCAL_POINTER") == "1" else 2
+    native = None
+    if cursor_mode == 1 and len(sys.argv) >= 3 and os.access(sys.argv[2], os.X_OK):
+        modes = dbus.Interface(obj, "org.freedesktop.DBus.Properties").Get(
+            "org.freedesktop.portal.ScreenCast", "AvailableCursorModes")
+        if modes & 4 and os.environ.get("LUCIDESK_POINTER_METADATA") == "1":
+            native, cursor_mode = sys.argv[2], 4
     request(bus, cast.SelectSources, session, types=dbus.UInt32(1),
             multiple=False, cursor_mode=dbus.UInt32(cursor_mode))
     granted = request(bus, desktop.Start, session, "")
@@ -216,7 +239,7 @@ def main():
     node, props = granted["streams"][0]
     controls = Controls(desktop, session, node, props.get("size"), granted.get("devices", 0))
     fd = cast.OpenPipeWireRemote(session, {}).take()
-    stream(bus, session, controls, fd)
+    stream(bus, session, controls, fd, native)
 
 
 if __name__ == "__main__":

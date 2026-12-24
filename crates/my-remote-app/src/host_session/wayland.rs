@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+type Pointer = (u16, u16, u16, u16, Vec<u8>);
+pub(super) type PointerSlot = std::sync::Arc<std::sync::Mutex<Option<Pointer>>>;
+
 type Desktop = (Box<dyn ScreenCapturer>, Box<dyn InputInjector>);
 
 #[cfg(target_os = "linux")]
@@ -39,18 +42,28 @@ pub(super) fn restore_scope(network: &str, peer: std::net::IpAddr) -> Option<Str
 pub(super) fn open(
     profile: KeymapProfile,
     restore_scope: Option<String>,
+    pointer: PointerSlot,
     cancelled: impl Fn() -> bool,
 ) -> Result<Desktop> {
     let mut helper = Command::new("/usr/bin/python3");
     helper.args(["-I", "-c", include_str!("wayland_portal.py")]);
     helper.arg(restore_scope.unwrap_or_default());
-    start(helper, profile, cancelled)
+    if let Ok(exe) = std::env::current_exe() {
+        helper.arg(exe.with_file_name("lucidesk-pw"));
+    }
+    start_with_pointer(helper, profile, cancelled, pointer)
 }
 
-fn start(
+#[cfg(test)]
+fn start(helper: Command, profile: KeymapProfile, cancelled: impl FnMut() -> bool) -> Result<Desktop> {
+    start_with_pointer(helper, profile, cancelled, PointerSlot::default())
+}
+
+fn start_with_pointer(
     mut helper: Command,
     profile: KeymapProfile,
     mut cancelled: impl FnMut() -> bool,
+    pointer: PointerSlot,
 ) -> Result<Desktop> {
     let (frames, stdout) = UnixStream::pair()?;
     let (events, stdin) = UnixStream::pair()?;
@@ -67,6 +80,7 @@ fn start(
         size: (0, 0),
         pixels: Vec::new(),
         first: true,
+        pointer,
     };
     let deadline = Instant::now() + Duration::from_secs(55);
     loop {
@@ -92,6 +106,7 @@ struct Capture {
     size: (u32, u32),
     pixels: Vec<u8>,
     first: bool,
+    pointer: PointerSlot,
 }
 
 impl Drop for Capture {
@@ -120,6 +135,18 @@ impl Capture {
         }
         let w = u32::from_le_bytes(header[..4].try_into()?);
         let h = u32::from_le_bytes(header[4..].try_into()?);
+        // Zero-width records contain a cursor only and never count as frames.
+        if w == 0 {
+            ensure!(h == 1, "Unknown PipeWire record");
+            let mut fields = [0u8; 8];
+            self.frames.read_exact(&mut fields)?;
+            let [w,h,x,y] = [0,2,4,6].map(|i| u16::from_le_bytes([fields[i],fields[i+1]]));
+            ensure!(w <= 384 && h <= 384 && x < w && y < h, "Invalid pointer");
+            let mut rgba = vec![0; w as usize * h as usize * 4];
+            self.frames.read_exact(&mut rgba)?;
+            *super::lock_unpoisoned(&self.pointer) = Some((w,h,x,y,rgba));
+            return Ok(false);
+        }
         ensure!(
             w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 8192 * 8192,
             "Invalid PipeWire dimensions"

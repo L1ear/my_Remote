@@ -93,6 +93,8 @@ pub(super) async fn session_with_hello(
     let portal = !is_extended_display && crate::is_wayland();
     #[cfg(not(target_os = "linux"))]
     let portal = false;
+    #[cfg(target_os = "linux")]
+    let pointer = super::wayland::PointerSlot::default();
     let setup = async {
         verify_auth(auth, &hello)?;
         let (slot_guard, kick_rx) = match slot
@@ -118,6 +120,8 @@ pub(super) async fn session_with_hello(
             _ => None,
         };
         #[cfg(target_os = "linux")]
+        let setup_pointer = pointer.clone();
+        #[cfg(target_os = "linux")]
         let setup_conn = conn.clone();
         #[cfg(target_os = "linux")]
         let setup_shutdown = session_shutdown.clone();
@@ -128,7 +132,7 @@ pub(super) async fn session_with_hello(
                     crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
                 let display_coord = Arc::new(HostDisplayCoordinator::new(auto_vdd));
                 if portal {
-                    let (cap, inj) = super::wayland::open(keymap, restore_scope, || {
+                    let (cap, inj) = super::wayland::open(keymap, restore_scope, setup_pointer, || {
                         setup_conn.close_reason().is_some() || *setup_shutdown.borrow()
                     })?;
                     return Ok::<_, anyhow::Error>((cap, None, display_coord, inj));
@@ -423,6 +427,8 @@ pub(super) async fn session_with_hello(
     );
 
     let (cursor_thread, cursor_watcher) = spawn_cursor_and_status_watcher(WatcherContext {
+        #[cfg(target_os = "linux")]
+        pointer,
         trusted_session,
         cancel: cancel.clone(),
         ctrl_out_tx: ctrl_out_tx.clone(),
@@ -631,6 +637,8 @@ async fn run_host_telemetry(
 }
 
 struct WatcherContext {
+    #[cfg(target_os = "linux")]
+    pointer: super::wayland::PointerSlot,
     trusted_session: bool,
     cancel: CancellationToken,
     ctrl_out_tx: mpsc::Sender<ControlMsg>,
@@ -694,6 +702,19 @@ fn spawn_cursor_and_status_watcher(
                         monitor.invalidate_for_display_change();
                     }
                     let baked_now = portal_cursor || is_current_cursor_baked(&ctx.baked_cursors);
+                    #[cfg(target_os = "linux")]
+                    if local_pointer {
+                        let shape = lock_unpoisoned(&ctx.pointer).take();
+                        if let Some((w,h,x,y,rgba)) = shape {
+                            if let Some(update) = monitor.portal_bitmap(w,h,x,y,rgba) {
+                                tracing::debug!("Wayland pointer {w}x{h} hot={x},{y}");
+                                if ctx.ctrl_out_tx.blocking_send(ControlMsg::CursorShape(update)).is_err() {
+                                    break;
+                                }
+                                suppressing_baked_cursor = true;
+                            }
+                        }
+                    }
                     if baked_now {
                         if !suppressing_baked_cursor {
                             suppressing_baked_cursor = true;
