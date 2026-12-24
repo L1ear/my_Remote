@@ -12,6 +12,8 @@ struct Profile {
     identity: String,
     known_hosts: String,
     host_alias: String,
+    #[serde(default)]
+    workspace: bool,
 }
 
 fn safe_name(s: &str) -> bool {
@@ -40,13 +42,15 @@ pub(super) fn enabled(ip: IpAddr, assisted: bool, view_only: bool) -> bool {
 
 // Check the actual SSH peer against the Linux user's explicit opt-in. Never
 // switch users, start a login session, or operate on the greeter.
-const UNLOCK: &str = r#"set -eu
+const VERIFY: &str = r#"set -eu
 test "$(uname -s)" = Linux
 test "$(id -u)" != 0
 test "$(cat "$HOME/.config/my_Remote/wayland-restore-peer")" = "${SSH_CONNECTION%% *}"
 sid=$(loginctl show-seat seat0 -p ActiveSession --value)
 case "$sid" in ''|*[!a-zA-Z0-9]*) exit 1;; esac
 prop() { loginctl show-session "$sid" -p "$1" --value; }
+"#;
+const UNLOCK: &str = r#"
 test "$(prop Class)" = user
 test "$(prop User)" = "$(id -u)"
 test "$(prop Type)" = wayland
@@ -63,11 +67,30 @@ test "$(prop LockedHint)" = no
 test "$(loginctl show-seat seat0 -p ActiveSession --value)" = "$sid"
 "#;
 
-pub(super) async fn run(ip: IpAddr) -> Result<()> {
+// Before QUIC, only provision the separate workspace when the greeter is
+// active. Never unlock a physical desktop until transport is established.
+pub(super) async fn run(ip: IpAddr, prepare: bool) -> Result<()> {
     let path = profile(ip).context("无法定位 SSH 设备配置")?;
     let dir = path.parent().unwrap();
     let p: Profile =
         serde_json::from_slice(&std::fs::read(&path)?).context("Linux 解锁配置格式不正确")?;
+    if prepare && !p.workspace {
+        return Ok(());
+    }
+    let action = match (prepare, p.workspace) {
+        (true, _) => r#"if test "$(prop Class)" = greeter; then
+    exec "$HOME/.local/libexec/lucidesk-workspace" prepare
+fi
+test "$(prop Class)" = user"#
+            .to_string(),
+        (false, true) => format!(
+            r#"if test "$(prop Class)" = greeter; then
+    exec "$HOME/.local/libexec/lucidesk-workspace" check
+fi
+{UNLOCK}"#
+        ),
+        _ => UNLOCK.to_string(),
+    };
     ensure!(
         [&p.user, &p.identity, &p.known_hosts, &p.host_alias]
             .iter()
@@ -109,15 +132,18 @@ pub(super) async fn run(ip: IpAddr) -> Result<()> {
         .arg("-l")
         .arg(p.user)
         .arg(ip.to_string())
-        .arg(UNLOCK)
+        .arg(format!("{VERIFY}{action}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let status = tokio::time::timeout(Duration::from_secs(12), cmd.status())
-        .await
-        .context("Linux 解锁超时")?
-        .context("无法启动 OpenSSH 客户端")?;
+    let status = tokio::time::timeout(
+        Duration::from_secs(if prepare { 30 } else { 12 }),
+        cmd.status(),
+    )
+    .await
+    .context("Linux 解锁超时")?
+    .context("无法启动 OpenSSH 客户端")?;
     ensure!(
         status.success(),
         "Linux 解锁未完成，请核对 SSH 主机指纹、密钥、授权地址和登录状态"

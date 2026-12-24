@@ -240,6 +240,15 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
         (wake)(GuiWake::StateChanged);
     };
 
+    let unlock = super::linux_unlock::enabled(target_addr.ip(), assisted, view_only);
+    if unlock {
+        set_stage("正在检查 Linux 桌面…", ConnectStage::NegotiatingSession);
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
+            result = super::linux_unlock::run(target_addr.ip(), true) => result?,
+        }
+    }
     let conn = if assisted {
         set_stage("正在建立端到端加密协助会话…", ConnectStage::AssistanceConnecting);
         if *cancel_rx.borrow() {
@@ -325,13 +334,13 @@ pub(super) async fn run_viewer_session_task(params: ViewerSessionParams) -> Resu
             .ok_or_else(|| last_err.unwrap_or_else(|| anyhow!("无法连接到 {}", target_addr)))?
     };
 
-    if super::linux_unlock::enabled(target_addr.ip(), assisted, view_only) {
+    if unlock {
         set_stage("正在通过 SSH 验证 Linux 桌面并解锁…", ConnectStage::NegotiatingSession);
         tokio::select! {
             biased;
             _ = cancel_rx.changed() => return Ok(SessionEnd::ClosedByUser),
             _ = conn.closed() => return Err(anyhow!("解锁期间远控连接已结束")),
-            result = super::linux_unlock::run(target_addr.ip()) => result?,
+            result = super::linux_unlock::run(target_addr.ip(), false) => result?,
         }
     }
 
