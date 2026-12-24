@@ -258,6 +258,16 @@ mod tests {
     }
 
     #[test]
+    fn pointer_record_does_not_replace_first_frame() -> Result<()> {
+        let pointer = PointerSlot::default();
+        let helper = stub(r"printf '\000\000\000\000\001\000\000\000\002\000\001\000\001\000\000\000abcdefgh\001\000\000\000\001\000\000\000abcd'; read line");
+        let (cap, _) = start_with_pointer(helper, KeymapProfile::Native, || false, pointer.clone())?;
+        assert_eq!(cap.latest_bgra(), b"abcd");
+        assert_eq!(pointer.lock().unwrap().take(), Some((2,1,1,0,b"abcdefgh".to_vec())));
+        Ok(())
+    }
+
+    #[test]
     fn first_frame_is_preserved_and_eof_ends_session() -> Result<()> {
         // Keep the writer alive until the first frame has been consumed.
         let helper = stub(r"printf '\002\000\000\000\001\000\000\000abcdefgh'; read line");

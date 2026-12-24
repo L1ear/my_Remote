@@ -44,3 +44,9 @@ Windows、macOS、Linux 主控可选用系统 OpenSSH。默认关闭。仅在受
 
 * 在被控端启动 GUI 时设置 `LUCIDESK_LOCAL_POINTER=1` 可让 Wayland 共享画面不含光标，主控端直接绘制系统箭头。先确认 ScreenCast 的 AvailableCursorModes 包含 Hidden 位（1）。本选项不会加快应用响应，不能反映远端光标形状和现场鼠标位置。默认继续使用嵌入光标模式。
 * 主控端 SSH 配置的可选字段 `"workspace":true` 适用于已单独部署工作桌面助手的机器。仅当 seat0 处于 greeter 时，主控在建立 QUIC 之前通过 SSH 调用被控用户的 `~/.local/libexec/lucidesk-workspace prepare`，连接后调用同一程序的 `check`。助手必须自行验证座席、来源和用户，且仅在独立工作桌面就绪时返回成功。未配置助手时请省略此字段。需要系统组网和 SSH 在登录前可用。这个过程不会登录实体桌面。独立桌面使用同一账号的文件，切换到实体桌面前先保存工作。
+
+### PipeWire 光标形状同步（试验功能）
+
+构建 Debian 包时安装 libpipewire-0.3-dev、pkg-config 和 C 编译器。打包脚本将可选助手 lucidesk-pw 放在 my-remote-app 同一目录。被控 GUI 同时设置 LUCIDESK_LOCAL_POINTER=1 和 LUCIDESK_POINTER_METADATA=1，即可在门户支持 Metadata 时请求光标位图。主控沿用既有的 CursorShape 消息，以本地指针位置绘制远端位图和热点。未找到助手或门户不支持 Metadata 时沿用本地箭头。
+
+助手只通过本次授权产生的文件描述符和节点读取单屏共享，限定 MemFd 和 BGRx/BGRA。若合成器不支持该格式，取消 LUCIDESK_POINTER_METADATA，重启 GUI 即可恢复 GStreamer 路径。暂不跟踪现场人员的指针位置。

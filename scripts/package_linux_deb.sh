@@ -35,6 +35,12 @@ chmod 0755 "${PKG_DIR}/DEBIAN"
 cp "${BIN_PATH}" "${PKG_DIR}/usr/bin/my-remote-app"
 chmod 0755 "${PKG_DIR}/usr/bin/my-remote-app"
 
+if pkg-config --exists libpipewire-0.3; then
+  cc -O2 -Wall -Werror=implicit-function-declaration \
+    "${REPO_ROOT}/crates/my-remote-app/src/host_session/portal_pw.c" \
+    $(pkg-config --cflags --libs libpipewire-0.3) -o "${PKG_DIR}/usr/bin/lucidesk-pw"
+fi
+
 if [ -f "${ICON_PNG}" ]; then
   cp "${ICON_PNG}" "${PKG_DIR}/usr/share/icons/hicolor/512x512/apps/my-remote.png"
   chmod 0644 "${PKG_DIR}/usr/share/icons/hicolor/512x512/apps/my-remote.png"
