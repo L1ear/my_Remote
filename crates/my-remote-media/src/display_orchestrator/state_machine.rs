@@ -847,7 +847,7 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
         let _ = self.reconcile_live_state();
 
         if !self.backend.query_driver_status().is_ready() {
-            let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
+            let msg = "远端虚拟屏驱动未就绪，请检查设备是否被禁用或尚未安装";
             self.last_notice = Some(msg.to_string());
             bail!("{msg}");
         }
@@ -1064,7 +1064,7 @@ impl<B: DisplayBackend> DisplayOrchestrator<B> {
         }
         let _ = self.reconcile_live_state();
         if !self.backend.query_driver_status().is_ready() {
-            let msg = "远端尚未安装虚拟显示器驱动，请先点击一键安装";
+            let msg = "远端虚拟屏驱动未就绪，请检查设备是否被禁用或尚未安装";
             self.last_notice = Some(msg.to_string());
             bail!("{msg}");
         }

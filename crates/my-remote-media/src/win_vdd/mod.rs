@@ -12,6 +12,8 @@ pub mod driver_io;
 pub mod guard;
 pub mod modes;
 pub mod pnp_presence;
+#[cfg(any(windows, test))]
+mod reload;
 
 pub use ccd_topology::{
     activate_existing_parsec_primary, has_active_ccd_primary_path, has_active_parsec_primary_path,

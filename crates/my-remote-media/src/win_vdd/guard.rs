@@ -36,7 +36,7 @@ mod imp {
         /// 先预热排空 ParsecVDA mm.dll v0.45 100ms 内部看门狗，彻底杜绝 3.0 秒整 surprise-remove 竞态！
         pub fn plug_in(need_watchdog_warmup: bool) -> Result<Self> {
             let handle = open_device_handle()
-                .context("未检测到已安装的 Parsec 虚拟显示器驱动 (Root\\Parsec\\VDA)")?;
+                .context("无法打开 Parsec 虚拟显示器驱动接口 (Root\\Parsec\\VDA)")?;
 
             let _ = vdd_io_control(handle, VDD_IOCTL_UPDATE, &[]);
 

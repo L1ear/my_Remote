@@ -581,7 +581,7 @@ impl DxgiCaptureState {
             if self.monitor_off_unhandled {
                 if !win_vdd::query_driver_status().is_ready() {
                     return Some(
-                        "⚠ 检测到远端显示器已关闭或无画面输出，但尚未安装虚拟显示器驱动；请点击下方「在远端一键安装虚拟屏驱动」以自动防黑屏"
+                        "⚠ 远端无画面输出，Parsec 虚拟屏驱动未就绪。请先检查设备是否被禁用，未安装时再点击一键安装"
                             .to_string(),
                     );
                 }
@@ -597,7 +597,7 @@ impl DxgiCaptureState {
         if self.monitor_off_unhandled && self.output_name.is_none() {
             if !win_vdd::query_driver_status().is_ready() {
                 return Some(
-                    "⚠ 检测到远端显示器已关闭或无画面输出，但尚未安装虚拟显示器驱动；请点击下方「在远端一键安装虚拟屏驱动」以自动防黑屏"
+                    "⚠ 远端无画面输出，Parsec 虚拟屏驱动未就绪。请先检查设备是否被禁用，未安装时再点击一键安装"
                         .to_string(),
                 );
             }
