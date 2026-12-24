@@ -375,6 +375,38 @@ mod imp {
         detect_preferred_hardware_gpu_info().map(|(vid, _)| vid)
     }
 
+    fn wait_for_stable_vdd() -> bool {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if query_driver_status().is_ready() {
+                // IddCx 初始化期间接口可能短暂出现后又消失。
+                std::thread::sleep(Duration::from_millis(350));
+                if query_driver_status().is_ready() {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        false
+    }
+
+    /// 只恢复本次重载的设备。全局 Enable 返回成功后，设备仍可能处于 Code 22。
+    fn recover_disabled_node(dev_inst: u32) -> Result<bool> {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::{
+            CM_Enable_DevNode, CM_Get_DevNode_Status, CM_PROB_DISABLED, CR_SUCCESS,
+        };
+        let mut flags = Default::default();
+        let mut problem = Default::default();
+        let status = unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, dev_inst, 0) };
+        if status != CR_SUCCESS || problem != CM_PROB_DISABLED {
+            return Ok(false);
+        }
+        tracing::warn!("ParsecVDA 仍处于禁用状态 (Code 22)，尝试直接启用设备节点");
+        let rc = unsafe { CM_Enable_DevNode(dev_inst, 0) };
+        anyhow::ensure!(rc == CR_SUCCESS, "CM_Enable_DevNode 失败: {rc:?}");
+        Ok(true)
+    }
+
     pub(crate) fn restart_parsec_vda_device() -> Result<()> {
         unsafe {
             let dev_info = SetupDiGetClassDevsW(
@@ -385,7 +417,7 @@ mod imp {
             )
             .context("枚举显示适配器设备节点失败")?;
 
-            let mut restarted = false;
+            let mut result = Err(anyhow::anyhow!("未找到 ParsecVDA 设备节点"));
             let mut idx = 0u32;
             loop {
                 let mut dev_data = SP_DEVINFO_DATA {
@@ -446,32 +478,27 @@ mod imp {
                     };
 
                 // UMDF 2 驱动必须执行 Disable -> Enable 才会真正卸载 mm.dll 并重读注册表参数
-                if apply_state(DICS_DISABLE).is_ok() {
-                    std::thread::sleep(Duration::from_millis(500));
-                    if apply_state(DICS_ENABLE).is_ok() {
-                        restarted = true;
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(300));
-                    if apply_state(DICS_ENABLE).is_ok() {
-                        restarted = true;
-                        break;
-                    }
-                }
+                result = apply_state(DICS_DISABLE)
+                    .context("禁用 ParsecVDA 失败")
+                    .and_then(|()| {
+                        std::thread::sleep(Duration::from_millis(500));
+                        crate::win_vdd::reload::enable_and_verify(
+                            |retry| {
+                                if retry {
+                                    std::thread::sleep(Duration::from_millis(300));
+                                    if recover_disabled_node(dev_data.DevInst)? {
+                                        return Ok(());
+                                    }
+                                }
+                                apply_state(DICS_ENABLE)
+                            },
+                            wait_for_stable_vdd,
+                        )
+                    });
+                break;
             }
-
             let _ = SetupDiDestroyDeviceInfoList(dev_info);
-            anyhow::ensure!(restarted, "未找到或未能重启 ParsecVDA 设备节点");
-
-            let deadline = Instant::now() + Duration::from_millis(4000);
-            while Instant::now() < deadline {
-                if query_driver_status().is_ready() {
-                    std::thread::sleep(Duration::from_millis(350));
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            Ok(())
+            result
         }
     }
 }

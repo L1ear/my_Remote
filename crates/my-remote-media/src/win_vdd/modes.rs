@@ -97,7 +97,7 @@ mod imp {
         should_restart_parsec_vda_for_config, ParsecVddConfigStatus, LUCIDESK_VDD_CONFIG_REV,
     };
     use crate::win_vdd::driver_io::{
-        detect_preferred_hardware_gpu_info, query_driver_status, restart_parsec_vda_device,
+        detect_preferred_hardware_gpu_info, restart_parsec_vda_device,
     };
     use anyhow::{bail, Result};
     use windows::core::PCWSTR;
@@ -357,23 +357,13 @@ mod imp {
             presets
         );
 
-        let mut restarted = false;
-        if allow_restart && need_restart {
-            match restart_parsec_vda_device() {
-                Ok(()) => {
-                    tracing::info!("已通过 Disable/Enable 完整重载 ParsecVDA 虚拟显示适配器，高分预置与物理 GPU 绑定已立即生效");
-                    restarted = true;
-                }
-                Err(e) => {
-                    tracing::warn!("重载 ParsecVDA 设备节点未完成（请以管理员/系统服务运行或重启电脑后生效）: {e:#}");
-                    if force_restart {
-                        return Err(e);
-                    }
-                }
-            }
+        let restarted = allow_restart && need_restart;
+        if restarted {
+            restart_parsec_vda_device()?;
+            tracing::info!("ParsecVDA 重载完成，驱动已响应版本探测");
         }
 
-        if !status.config_rev_ok && (restarted || !query_driver_status().is_ready()) {
+        if !status.config_rev_ok && restarted {
             let root_w = to_wide_z(r"SOFTWARE\Parsec\vdd");
             let mut hkey = HKEY::default();
             let err = unsafe {
