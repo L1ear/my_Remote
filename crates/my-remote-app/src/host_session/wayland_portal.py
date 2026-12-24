@@ -95,7 +95,12 @@ class Controls:
             return GLib.SOURCE_REMOVE
         lines = (self.pending + data).split(b"\n")
         self.pending = lines.pop()
-        for line in lines:
+        # Keep the newest absolute position within each contiguous motion
+        # burst. Always flush before button, key, scroll and release events.
+        for i, line in enumerate(lines):
+            if (line.startswith(b"move ") and i + 1 < len(lines)
+                    and lines[i + 1].startswith(b"move ") and not self.held):
+                continue
             self.dispatch(line)
         return GLib.SOURCE_CONTINUE
 
@@ -202,8 +207,10 @@ def main():
     session = dbus.ObjectPath(created["session_handle"])
     path, options = restore_options(obj, sys.argv[1] if len(sys.argv) == 2 else "")
     request(bus, desktop.SelectDevices, session, types=dbus.UInt32(3), **options)
+    # Opt in only when the viewer is also being sent a standard pointer.
+    cursor_mode = 1 if os.environ.get("LUCIDESK_LOCAL_POINTER") == "1" else 2
     request(bus, cast.SelectSources, session, types=dbus.UInt32(1),
-            multiple=False, cursor_mode=dbus.UInt32(2))
+            multiple=False, cursor_mode=dbus.UInt32(cursor_mode))
     granted = request(bus, desktop.Start, session, "")
     save_grant(path, granted.get("restore_token"))
     node, props = granted["streams"][0]

@@ -667,9 +667,11 @@ fn spawn_cursor_and_status_watcher(
             let run = (|| -> Result<()> {
                 let mut monitor = CursorMonitor::new();
                 #[cfg(target_os = "linux")]
-                let embedded_cursor = crate::is_wayland();
+                let portal_cursor = crate::is_wayland();
                 #[cfg(not(target_os = "linux"))]
-                let embedded_cursor = false;
+                let portal_cursor = false;
+                let local_pointer = portal_cursor
+                    && std::env::var("LUCIDESK_LOCAL_POINTER").as_deref() == Ok("1");
                 let mut seen_display_epoch = ctx.display_epoch.load(Ordering::Relaxed);
                 let mut suppressing_baked_cursor = false;
                 let mut last_priv_active =
@@ -691,14 +693,20 @@ fn spawn_cursor_and_status_watcher(
                         seen_display_epoch = cur_epoch;
                         monitor.invalidate_for_display_change();
                     }
-                    let baked_now = embedded_cursor || is_current_cursor_baked(&ctx.baked_cursors);
+                    let baked_now = portal_cursor || is_current_cursor_baked(&ctx.baked_cursors);
                     if baked_now {
                         if !suppressing_baked_cursor {
                             suppressing_baked_cursor = true;
                             if ctx
                                 .ctrl_out_tx
                                 .blocking_send(ControlMsg::CursorShape(
-                                    my_remote_proto::CursorShapeUpdate::Hidden,
+                                    if local_pointer {
+                                        my_remote_proto::CursorShapeUpdate::Standard(
+                                            my_remote_proto::StandardCursor::Default,
+                                        )
+                                    } else {
+                                        my_remote_proto::CursorShapeUpdate::Hidden
+                                    },
                                 ))
                                 .is_err()
                             {
