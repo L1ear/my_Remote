@@ -6,6 +6,10 @@ pub(super) fn mapping_allowed(require_udp: bool, udp: &[IpAddr], mapped: IpAddr)
     !require_udp || udp.contains(&mapped)
 }
 
+pub(super) fn batch_allowed(require_udp: bool, udp: &[IpAddr], tcp: &[IpAddr]) -> bool {
+    tcp.iter().any(|&ip| mapping_allowed(require_udp, udp, ip))
+}
+
 #[derive(Default)]
 pub(super) struct Schedule {
     epoch: u64,
@@ -50,7 +54,7 @@ impl Schedule {
             "insufficient_tcp_samples"
         } else if require_udp && udp.is_empty() {
             "waiting_for_udp"
-        } else if !udp.is_empty() && !tcp.iter().any(|ip| udp.contains(ip)) {
+        } else if !batch_allowed(require_udp, udp, tcp) {
             "tcp_udp_exit_mismatch"
         } else {
             self.misses = 0;
@@ -85,6 +89,19 @@ mod tests {
         assert!(mapping_allowed(true, &[good], good));
         assert!(!mapping_allowed(true, &[], good));
         assert!(mapping_allowed(false, &[], good));
+    }
+
+    #[test]
+    fn disabled_udp_ignores_stale_exit_and_resets_backoff() {
+        let udp = ["192.0.2.1".parse().unwrap()];
+        let tcp = ["192.0.2.2".parse().unwrap()];
+        let mut s = Schedule::default();
+        assert_eq!(s.next(true, true, &udp, &tcp), ("tcp_udp_exit_mismatch", 30));
+        assert!(mapping_allowed(false, &udp, tcp[0]));
+        assert_eq!(s.next(true, false, &udp, &tcp), ("verified", 600));
+        assert_eq!(s.next(true, true, &[], &tcp), ("waiting_for_udp", 30));
+        assert!(!mapping_allowed(true, &[], tcp[0]));
+        assert_eq!(s.next(true, true, &tcp, &tcp), ("verified", 600));
     }
 
     #[test]

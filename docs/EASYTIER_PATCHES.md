@@ -33,7 +33,7 @@
 ### TCP STUN 复测与候选地址校验
 
 - `common/tcp_probe_policy.rs` 将配置的 TCP STUN 服务分成每次最多三个的轮换批次。已验证的批次继续使用，网络切换时重置。初次样本不足等 10 秒，出口不一致或等待 UDP 等 30 秒。连续第二次失败等 90 秒，此后等 600 秒。时间从该轮探测结束算起。
-- 开启 UDP STUN 后，只有与 UDP 出口一致的具体 TCP 映射才能交给对端。探测期间切换网络时丢弃旧结果。保留 Patch 12d 的公网地址保护。
+- 开启 UDP STUN 后，只有与 UDP 出口一致的具体 TCP 映射才能交给对端。关闭 IPv4 UDP STUN 时，TCP 复测、映射和状态汇报均忽略旧 UDP 出口。更换 UDP 服务器列表会清除旧 UDP 缓存并触发复测。重新启用后须等待新 UDP 出口确认。
 - 在 INFO 日志中查找 `TCP STUN probe decision`。字段 `raw` 是 TCP 单独探测的结果，`reason` 区分样本不足、等待 UDP、出口不匹配和校验通过，`retry_secs` 是下一次探测前的等待时间。`verified` 只表示通过出口检查，实际直连仍需核对双方链路。
 
 ## Patch 8：`easytier/src/connector/udp_hole_punch/{sym_to_cone,mod}.rs` — 企业/CGNAT 低端口对称 NAT 秒级精准打洞 + 消除等待毛刺
