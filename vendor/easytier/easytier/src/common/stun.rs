@@ -1016,6 +1016,9 @@ pub trait StunInfoCollectorTrait: Send + Sync {
     fn on_network_changed(&self) {}
 }
 
+#[path = "tcp_probe_policy.rs"]
+mod tcp_probe_policy;
+
 pub struct StunInfoCollector {
     stun_servers: Arc<RwLock<Vec<String>>>,
     tcp_stun_servers: Arc<RwLock<Vec<String>>>,
@@ -1184,6 +1187,7 @@ impl StunInfoCollectorTrait for StunInfoCollector {
     async fn get_tcp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error> {
         self.start_stun_routine();
 
+        let epoch = self.redetect_epoch.load(Ordering::SeqCst);
         let mut stun_servers = self
             .tcp_nat_test_result
             .read()
@@ -1214,6 +1218,18 @@ impl StunInfoCollectorTrait for StunInfoCollector {
             };
 
             if let Some(mapped_addr) = ret.mapped_socket_addr {
+                let udp = self.udp_nat_test_result.read().unwrap();
+                if self.redetect_epoch.load(Ordering::SeqCst) != epoch {
+                    return Err(Error::NotFound);
+                }
+                // The aggregate result can include several exits. Check this exact
+                // mapping again before returning it to the peer.
+                let require_udp = !self.stun_servers.read().unwrap().is_empty();
+                let ips = udp.as_ref().map(|r| r.public_ips()).unwrap_or_default();
+                if !tcp_probe_policy::mapping_allowed(require_udp, &ips, mapped_addr.ip()) {
+                    tracing::debug!("skipping unverified TCP STUN exit");
+                    continue;
+                }
                 return Ok(mapped_addr);
             }
         }
@@ -1384,11 +1400,9 @@ impl StunInfoCollector {
     }
 
     fn start_stun_routine(&self) {
-        if self.started.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.started.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.started
-            .store(true, std::sync::atomic::Ordering::Relaxed);
 
         let stun_servers = self.stun_servers.clone();
         let udp_nat_test_result = self.udp_nat_test_result.clone();
@@ -1439,21 +1453,20 @@ impl StunInfoCollector {
                     }
                 }
 
-                if redetect_epoch.load(Ordering::SeqCst) != epoch {
-                    tracing::debug!("discarding stale UDP STUN extra bind after network change");
-                    continue;
-                }
-
                 let mut sleep_sec = 10;
                 if let Ok(resp) = &udp_ret {
+                    let mut cache = udp_nat_test_result.write().unwrap();
+                    if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                        continue;
+                    }
                     nat_test_time.store(Local::now());
                     // Do not clobber a same-network valid NAT detection with a transient empty timeout;
                     // on real network switches `on_network_changed()` already cleared the cache to None.
                     let should_store = nat_type != NatType::Unknown
                         || !resp.stun_resps.is_empty()
-                        || udp_nat_test_result.read().unwrap().is_none();
+                        || cache.is_none();
                     if should_store {
-                        *udp_nat_test_result.write().unwrap() = Some(resp.clone());
+                        *cache = Some(resp.clone());
                     }
                     if nat_type != NatType::Unknown
                         && (nat_type != NatType::Symmetric || resp.extra_bind_test.is_some())
@@ -1475,38 +1488,44 @@ impl StunInfoCollector {
             }
         });
 
+        let udp_servers_for_tcp = self.stun_servers.clone();
+        let udp_cache_for_tcp = self.udp_nat_test_result.clone();
         let tcp_stun_servers = self.tcp_stun_servers.clone();
         let tcp_nat_test_result = self.tcp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
         let redetect_epoch = self.redetect_epoch.clone();
         self.tasks.lock().unwrap().spawn(async move {
+            let mut schedule = tcp_probe_policy::Schedule::default();
             loop {
                 let epoch = redetect_epoch.load(Ordering::SeqCst);
-                let tcp_servers = tcp_stun_servers.read().unwrap().clone();
-                let tcp_servers: Vec<String> = tcp_servers
-                    .iter()
-                    .take(2)
-                    .chain(tcp_servers.iter().skip(2).choose(&mut rand::thread_rng()))
-                    .map(|x| x.to_string())
-                    .collect();
+                let tcp_servers = schedule.batch(epoch, &tcp_stun_servers.read().unwrap());
 
                 let tcp_detector = TcpNatTypeDetector::new(tcp_servers, 1);
                 let tcp_ret = tcp_detector.detect_nat_type(0).await;
                 tracing::debug!(?tcp_ret, "finish tcp nat type detect");
 
-                if redetect_epoch.load(Ordering::SeqCst) != epoch {
-                    continue;
-                }
-
-                let mut sleep_sec = 10;
-                if let Ok(resp) = &tcp_ret {
-                    nat_test_time.store(Local::now());
-                    *tcp_nat_test_result.write().unwrap() = Some(resp.clone());
-                    if resp.nat_type() != NatType::Unknown {
-                        sleep_sec = 600;
+                let sleep_sec = {
+                    let udp = udp_cache_for_tcp.read().unwrap();
+                    let mut cache = tcp_nat_test_result.write().unwrap();
+                    if redetect_epoch.load(Ordering::SeqCst) != epoch {
+                        continue;
                     }
-                }
+                    let udp_ips = udp.as_ref().map(|r| r.public_ips()).unwrap_or_default();
+                    let tcp_ips = tcp_ret.as_ref().map(|r| r.public_ips()).unwrap_or_default();
+                    let raw = tcp_ret.as_ref().map(|r| r.nat_type()).unwrap_or(NatType::Unknown);
+                    let (reason, delay) = schedule.next(
+                        raw != NatType::Unknown,
+                        !udp_servers_for_tcp.read().unwrap().is_empty(),
+                        &udp_ips, &tcp_ips,
+                    );
+                    tracing::info!(?raw, reason, retry_secs = delay, "TCP STUN probe decision");
+                    if let Ok(resp) = tcp_ret {
+                        nat_test_time.store(Local::now());
+                        *cache = Some(resp);
+                    }
+                    delay
+                };
 
                 let notified = redetect_notify.notified();
                 tokio::pin!(notified);
