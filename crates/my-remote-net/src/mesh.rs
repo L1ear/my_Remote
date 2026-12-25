@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshLaunchOptions {
+    #[serde(default)]
+    pub hostname: String,
     pub instance_name: String,
     pub network_name: String,
     pub network_secret: String,
@@ -26,6 +28,7 @@ pub struct MeshLaunchOptions {
 impl Default for MeshLaunchOptions {
     fn default() -> Self {
         Self {
+            hostname: String::new(),
             instance_name: "my_remote".to_string(),
             network_name: "my_remote_lan".to_string(),
             network_secret: "CHANGE_ME".to_string(),
@@ -69,6 +72,8 @@ pub struct MeshRuntimeSnapshot {
 
 #[derive(Serialize)]
 struct EasyTierTomlConfig<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<&'a str>,
     instance_name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     ipv4: Option<&'a str>,
@@ -127,6 +132,7 @@ pub fn render_hardened_easytier_toml(
         .collect();
 
     let doc = EasyTierTomlConfig {
+        hostname: (!opts.hostname.trim().is_empty()).then_some(opts.hostname.trim()),
         instance_name: &opts.instance_name,
         ipv4: opts.ipv4_opt.as_deref(),
         dhcp: opts.ipv4_opt.is_none(),
@@ -389,6 +395,7 @@ pub mod embedded {
         #[test]
         fn hardened_toml_parses_cleanly_in_easytier_v2_6() {
             let opts = MeshLaunchOptions {
+                hostname: String::new(),
                 instance_name: "my_remote_test".to_string(),
                 network_name: "my_lan".to_string(),
                 network_secret: "test_secret".to_string(),
@@ -484,10 +491,20 @@ mod toml_tests {
     use super::*;
 
     #[test]
+    fn mesh_hostname_is_optional_and_escaped() {
+        let mut opts = MeshLaunchOptions::default();
+        let render = |o: &MeshLaunchOptions| toml::from_str::<toml::Value>(&render_hardened_easytier_toml(o, &[])).unwrap();
+        assert!(render(&opts).get("hostname").is_none());
+        opts.hostname = "Toony 的 \"Mac\"".into();
+        assert_eq!(render(&opts)["hostname"].as_str(), Some(opts.hostname.as_str()));
+    }
+
+    #[test]
     fn render_hardened_easytier_toml_escapes_injection_payloads() {
         let evil_name = "net\"\n[flags]\nprivate_mode = false\n#";
         let evil_secret = "sec\\with\"quotes\nand\tnewlines";
         let opts = MeshLaunchOptions {
+            hostname: String::new(),
             instance_name: "inst\"1".into(),
             network_name: evil_name.into(),
             network_secret: evil_secret.into(),

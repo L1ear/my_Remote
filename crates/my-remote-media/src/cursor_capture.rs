@@ -364,7 +364,22 @@ impl CursorMonitor {
 
     /// 轮询一次当前系统光标形态；若相对上次推送未发生变化则返回 `None`
     pub fn poll_change(&mut self) -> Option<CursorShapeUpdate> {
-        match self.backend.sample() {
+        let sample = self.backend.sample();
+        self.encode_sample(sample)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn portal_bitmap(&mut self, w: u16, h: u16, x: u16, y: u16, mut rgba: Vec<u8>) -> Option<CursorShapeUpdate> {
+        if w == 0 || h == 0 || w > 384 || h > 384 || x >= w || y >= h || rgba.len() != w as usize * h as usize * 4 {
+            return None;
+        }
+        unpremultiply_cursor_rgba_if_needed(&mut rgba);
+        let (width, height, hot_x, hot_y, rgba) = downsample_cursor_to_max_dim(w,h,x,y,rgba);
+        self.encode_sample(SampledCursor::CustomRgba {width,height,hot_x,hot_y,rgba})
+    }
+
+    fn encode_sample(&mut self, sample: SampledCursor) -> Option<CursorShapeUpdate> {
+        match sample {
             SampledCursor::Unchanged => None,
             SampledCursor::Hidden => {
                 if self.last_emitted == Some(LastEmitted::Hidden) {

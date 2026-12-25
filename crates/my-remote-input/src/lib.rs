@@ -3,7 +3,7 @@
 //! 后续通过 `vendor/rustdesk/libs/enigo` 与 `vendor/rustdesk/libs/clipboard` 接入原生实现。
 
 pub mod keymap;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(unix, test))]
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;

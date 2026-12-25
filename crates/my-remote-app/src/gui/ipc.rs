@@ -113,6 +113,7 @@ pub enum WebIpcCommand {
     /// 关闭底部 Toast 提示
     DismissToast,
     /// 从记忆列表中移除离线设备
+    RenamePeer { virtual_ipv4: String, alias: String },
     RemoveSavedPeer { virtual_ipv4: String },
     /// 拉取选中在线设备的桌面缩略图预览
     RequestDesktopPreview { target_ip: String },
@@ -151,6 +152,8 @@ pub enum WebIpcCommand {
 #[derive(Debug, Clone, Deserialize)]
 pub struct WebConfigDraft {
     #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
     pub assistance_server: String,
     pub network_name: String,
     pub network_secret: String,
@@ -183,6 +186,9 @@ fn default_true_ipc() -> bool {
 impl WebConfigDraft {
     pub fn apply_into(&self, base: &AppConfig) -> AppConfig {
         let mut out = base.clone();
+        if let Some(name) = &self.device_name {
+            out.device_name = crate::config::display_label(name);
+        }
         out.network_name = self.network_name.trim().to_string();
         out.network_secret = self.network_secret.trim().to_string();
         out.virtual_ipv4 = self.virtual_ipv4.trim().to_string();
@@ -374,6 +380,7 @@ pub struct ConfigDto {
     pub assistance_server: String,
     pub assistance_endpoint: String,
     pub has_credentials: bool,
+    pub device_name: String,
     pub network_name: String,
     pub network_secret: String,
     pub virtual_ipv4: String,
@@ -444,6 +451,7 @@ pub struct UpdateInfoDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerDto {
+    pub alias: String,
     pub hostname: String,
     pub virtual_ipv4: String,
     pub os_kind: &'static str,
@@ -939,7 +947,11 @@ pub fn build_hub_payload(
         .iter()
         .map(|p| {
             let connected_session_id = snap.session_by_ip(&p.virtual_ipv4).map(|s| s.session_id);
-            peer_to_dto(p, connected_session_id)
+            let mut dto = peer_to_dto(p, connected_session_id);
+            if let Some(saved) = snap.config.find_saved_peer(&p.virtual_ipv4) {
+                dto.alias.clone_from(&saved.alias);
+            }
+            dto
         })
         .collect();
 
@@ -1069,6 +1081,7 @@ pub fn build_hub_payload(
             assistance_server: snap.config.assistance_server.clone(),
             assistance_endpoint: snap.config.assistance_endpoint().to_owned(),
             has_credentials: snap.config.has_network_credentials(),
+            device_name: snap.config.device_name.clone(),
             network_name: snap.config.network_name.clone(),
             network_secret: snap.config.network_secret.clone(),
             virtual_ipv4: snap.config.virtual_ipv4.clone(),
@@ -1165,6 +1178,7 @@ fn peer_to_dto(peer: &PeerCardModel, connected_session_id: Option<u64>) -> PeerD
         "4:4:4 · QUIC".to_string()
     };
     PeerDto {
+        alias: String::new(),
         hostname: peer.hostname.clone(),
         virtual_ipv4: peer.virtual_ipv4.clone(),
         os_kind,

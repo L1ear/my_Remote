@@ -101,7 +101,7 @@ pub fn probe_host_audio_capabilities() -> HostAudioCapabilities {
             hint: if has_pulse {
                 None
             } else {
-                Some("请安装 pulseaudio-utils / pipewire-pulse 以启用 Linux 系统声音与虚拟麦克风".to_string())
+                Some("请安装 pulseaudio-utils 以启用 Linux 系统声音与虚拟麦克风".to_string())
             },
         }
     }
@@ -410,6 +410,8 @@ pub struct PlatformAudioCapture {
     rms_x1000: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(any(target_os = "linux", test))]
+    parec: Option<std::process::Child>,
 }
 
 impl PlatformAudioCapture {
@@ -448,7 +450,7 @@ impl PlatformAudioCapture {
         let rms_x1000 = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let mut child = Command::new("parec")
+        let child = Command::new("parec")
             .args([
                 "--device=@DEFAULT_MONITOR@",
                 "--rate=48000",
@@ -459,16 +461,23 @@ impl PlatformAudioCapture {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("启动 parec 系统扬声器采集失败（需要 pulseaudio-utils / pipewire-pulse）")?;
-        let mut stdout = child
-            .stdout
-            .take()
+            .context("启动 parec 系统扬声器采集失败（需要 pulseaudio-utils）")?;
+        // Keep the process in the owner even when reader initialization fails.
+        let mut capture = Self {
+            muted,
+            gain_pct,
+            rms_x1000,
+            stop,
+            thread: None,
+            parec: Some(child),
+        };
+        let mut stdout = capture.parec.as_mut().and_then(|child| child.stdout.take())
             .ok_or_else(|| anyhow!("无法获取 parec stdout"))?;
 
-        let muted_t = Arc::clone(&muted);
-        let gain_t = Arc::clone(&gain_pct);
-        let rms_t = Arc::clone(&rms_x1000);
-        let stop_t = Arc::clone(&stop);
+        let muted_t = Arc::clone(&capture.muted);
+        let gain_t = Arc::clone(&capture.gain_pct);
+        let rms_t = Arc::clone(&capture.rms_x1000);
+        let stop_t = Arc::clone(&capture.stop);
 
         let thread = std::thread::Builder::new()
             .name("lucidesk-parec-loopback".into())
@@ -497,18 +506,11 @@ impl PlatformAudioCapture {
                     }
                     on_frame(pcm);
                 }
-                let _ = child.kill();
-                let _ = child.wait();
             })
             .context("创建 parec 采集线程失败")?;
 
-        Ok(Self {
-            muted,
-            gain_pct,
-            rms_x1000,
-            stop,
-            thread: Some(thread),
-        })
+        capture.thread = Some(thread);
+        Ok(capture)
     }
 
     fn start_cpal_capture(
@@ -616,6 +618,8 @@ impl PlatformAudioCapture {
                 rms_x1000,
                 stop,
                 thread: Some(thread),
+                #[cfg(any(target_os = "linux", test))]
+                parec: None,
             }),
             Ok(Err(e)) => {
                 stop.store(true, Ordering::Relaxed);
@@ -651,6 +655,13 @@ impl PlatformAudioCapture {
 impl Drop for PlatformAudioCapture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // A suspended monitor may never write again. Close its pipe before
+        // joining the reader, which can be blocked inside read_exact.
+        #[cfg(any(target_os = "linux", test))]
+        if let Some(mut child) = self.parec.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -952,4 +963,33 @@ impl PlatformVirtualMic {
     pub fn device_name(&self) -> &str {
         &self.device_name
     }
+}
+
+#[cfg(test)]
+#[test]
+fn silent_loopback_does_not_block_session_shutdown() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut child = Command::new("sleep")
+        .arg("5")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let _ = pipe.read_exact(&mut [0u8; 1]);
+    });
+    let capture = PlatformAudioCapture {
+        muted: Arc::new(AtomicBool::new(false)),
+        gain_pct: Arc::new(AtomicU32::new(100)),
+        rms_x1000: Arc::new(AtomicU32::new(0)),
+        stop: Arc::new(AtomicBool::new(false)),
+        thread: Some(reader),
+        parec: Some(child),
+    };
+    let start = Instant::now();
+    drop(capture);
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

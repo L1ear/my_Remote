@@ -197,7 +197,7 @@ mod imp {
         }
         #[cfg(target_os = "linux")]
         {
-            bail!("Linux 请安装 `pulseaudio-utils`（或 `pipewire-pulse`）以自动启用原生虚拟麦克风")
+            bail!("Linux 请安装 `pulseaudio-utils`（提供 pactl、pacat 和 parec）以自动启用原生虚拟麦克风")
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {

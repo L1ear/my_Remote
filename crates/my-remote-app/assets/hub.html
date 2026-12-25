@@ -1067,6 +1067,10 @@ body.t-dark .dev-ic{background:#3A3A40}
         <p class="lead">填写相同网络名称与密钥的设备会自动发现彼此，并建立端到端加密的 P2P 虚拟局域网隧道。</p>
         <div class="list">
           <div class="row">
+            <div class="grow"><div class="t">本机设备名</div><div class="s">向私人网络广播，保存后会短暂重连。留空使用系统名称。</div></div>
+            <div class="field" style="width:300px"><span data-ic="monitor"></span><input id="cfgDeviceName" type="text" maxlength="32" placeholder="例如 办公室工作站" autocomplete="off"></div>
+          </div>
+          <div class="row">
             <div class="grow"><div class="t">网络名称</div></div>
             <div class="field" style="width:300px"><span data-ic="globe"></span><input id="cfgNetName" type="text" placeholder="例如 mayn_private_lan" autocomplete="off" spellcheck="false"></div>
           </div>
@@ -1396,6 +1400,18 @@ body.t-dark .dev-ic{background:#3A3A40}
 </div>
 
 <!-- ================= Sheet：固定短密码验证 ================= -->
+<div class="scrim hidden" id="modalAlias">
+  <form class="sheet" id="aliasForm" role="dialog" aria-modal="true" aria-labelledby="aliasTitle" style="width:370px">
+    <h3 id="aliasTitle">设备备注</h3>
+    <div class="sub" id="aliasSource"></div>
+    <div class="field" style="margin:16px 0 10px"><input id="aliasValue" aria-label="本地备注" maxlength="32" autocomplete="off" placeholder="例如 创芯台式机"></div>
+    <div class="sub">仅在本机显示。清空后恢复设备广播名。</div>
+    <div class="sheet-acts">
+      <button class="btn sec" type="button" id="aliasCancel">取消</button>
+      <button class="btn pri" type="submit">保存备注</button>
+    </div>
+  </form>
+</div>
 <div class="scrim hidden" id="modalPassword">
   <div class="sheet" id="pwSheet" role="dialog" aria-modal="true" style="width:360px">
     <div class="lock-em"><span data-ic="lock"></span></div>
@@ -1615,6 +1631,11 @@ body.t-dark .dev-ic{background:#3A3A40}
       inp.select();
       return;
     }
+    if (e.key === "Escape" && !$("modalAlias").classList.contains("hidden")) {
+      e.preventDefault();
+      $("modalAlias").classList.add("hidden");
+      return;
+    }
     if (e.key === "Escape") {
       const pend = ui.snap && ui.snap.pending_connect;
       if (pend && pend.kind === "connecting") {
@@ -1709,6 +1730,7 @@ body.t-dark .dev-ic{background:#3A3A40}
   // Draft management
   function initDraftFromConfig(cfg) {
     ui.draft = {
+      device_name: cfg.device_name || "",
       network_name: cfg.network_name || "",
       network_secret: cfg.network_secret || "",
       virtual_ipv4: cfg.virtual_ipv4 || "",
@@ -1741,6 +1763,7 @@ body.t-dark .dev-ic{background:#3A3A40}
   function buildDraftIpc() {
     const p = Number(ui.draft.desktop_port_text.trim());
     return {
+      device_name: ui.draft.device_name,
       network_name: ui.draft.network_name,
       network_secret: ui.draft.network_secret,
       virtual_ipv4: ui.draft.virtual_ipv4,
@@ -1775,6 +1798,7 @@ body.t-dark .dev-ic{background:#3A3A40}
       if (!el) return;
       if (forceAll || document.activeElement !== el) el.value = val;
     };
+    setVal("cfgDeviceName", ui.draft.device_name);
     setVal("cfgNetName", ui.draft.network_name);
     setVal("cfgNetSecret", ui.draft.network_secret);
     setVal("cfgVip", ui.draft.virtual_ipv4);
@@ -1844,6 +1868,7 @@ body.t-dark .dev-ic{background:#3A3A40}
       markDirty();
     });
   }
+  bindText("cfgDeviceName", "device_name");
   bindText("cfgNetName", "network_name");
   bindText("cfgNetSecret", "network_secret");
   bindText("cfgVip", "virtual_ipv4");
@@ -2503,7 +2528,7 @@ body.t-dark .dev-ic{background:#3A3A40}
     st.className = `spot-pill ${stTone}`;
     st.innerHTML = `<span class="dot"></span><span>${stTxt}</span>`;
 
-    $("spotName").textContent = p.hostname;
+    $("spotName").textContent = peerLabel(p);
     $("spotName").title = p.hostname;
     $("spotSub").textContent = `${ip} · ${p.os_label}`;
 
@@ -2652,6 +2677,17 @@ body.t-dark .dev-ic{background:#3A3A40}
     const act = el.getAttribute("data-peer-act");
     const ip = el.getAttribute("data-ip") || "";
     const nm = el.getAttribute("data-nm") || ip;
+    if (act === "alias") {
+      const peer = ui.snap.peers.find(x => x.virtual_ipv4 === ip);
+      if (!peer) return;
+      $("aliasForm").dataset.ip = ip;
+      $("aliasSource").textContent = peer.hostname + " · " + ip;
+      $("aliasValue").value = peer.alias || "";
+      $("modalAlias").classList.remove("hidden");
+      $("aliasValue").focus();
+      $("aliasValue").select();
+      return;
+    }
     if (act === "connect") sendIpc({ cmd: "connect_peer", target_name: nm, target_ip: ip, view_only: false, access_password: null });
     else if (act === "focus") {
       const sid = Number(el.getAttribute("data-sid")) || null;
@@ -2663,6 +2699,12 @@ body.t-dark .dev-ic{background:#3A3A40}
     else if (act === "cfg-net") switchPage("network");
     else if (act === "install-svc") sendIpc({ cmd: "install_service", draft: null });
   });
+  $("aliasCancel").onclick = () => $("modalAlias").classList.add("hidden");
+  $("aliasForm").onsubmit = e => {
+    e.preventDefault();
+    sendIpc({cmd: "rename_peer", virtual_ipv4: $("aliasForm").dataset.ip, alias: $("aliasValue").value.trim()});
+    $("modalAlias").classList.add("hidden");
+  };
   $("onlineGrid").addEventListener("dblclick", e => {
     if (e.target.closest("button")) return;
     const card = e.target.closest(".dcard[data-ip]");
@@ -2964,6 +3006,8 @@ body.t-dark .dev-ic{background:#3A3A40}
   }
 
   const signalBarsHtml = n => `<span class="sig">${[1,2,3,4].map(i => `<i class="${i > n ? "dim" : ""}"></i>`).join("")}</span>`;
+  const peerLabel = p => p.alias || p.hostname;
+  const aliasButton = p => `<button type="button" class="rm-btn" style="flex:none;color:var(--text2)" data-peer-act="alias" data-ip="${esc(p.virtual_ipv4)}" title="编辑设备备注" aria-label="编辑设备备注 ${esc(peerLabel(p))}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 16L16 4l4 4L8 20l-5 1zM13 7l4 4"/></svg></button>`;
   const peerAttrs = p => `data-ip="${esc(p.virtual_ipv4)}" data-nm="${esc(p.hostname)}"`;
 
   function renderPeers(snap) {
@@ -2995,7 +3039,7 @@ body.t-dark .dev-ic{background:#3A3A40}
     emptyBox.classList.add("hidden");
 
     const q = ui.search.trim().toLowerCase();
-    const match = p => !q || p.hostname.toLowerCase().includes(q) || p.virtual_ipv4.toLowerCase().includes(q) || p.os_label.toLowerCase().includes(q);
+    const match = p => !q || peerLabel(p).toLowerCase().includes(q) || p.hostname.toLowerCase().includes(q) || p.virtual_ipv4.toLowerCase().includes(q) || p.os_label.toLowerCase().includes(q);
     const online = snap.peers.filter(p => p.online && match(p));
     const offline = snap.peers.filter(p => !p.online && match(p));
 
@@ -3018,18 +3062,18 @@ body.t-dark .dev-ic{background:#3A3A40}
         $("onlineGrid").innerHTML = online.map(p => {
           const connected = p.connected_session_id != null;
           const goAct = connected ? `data-peer-act="focus" data-sid="${p.connected_session_id}"` : `data-peer-act="connect"`;
-          const goTitle = connected ? `切换到 ${esc(p.hostname)} 远控窗口` : `连接 ${esc(p.hostname)}（支持多设备同时远控）`;
+          const goTitle = connected ? `切换到 ${esc(peerLabel(p))} 远控窗口` : `连接 ${esc(peerLabel(p))}（支持多设备同时远控）`;
           return (
-            `<div class="dcard" ${peerAttrs(p)} title="单击切换壁纸预览 · 双击直接连接 ${esc(p.hostname)}">` +
+            `<div class="dcard" ${peerAttrs(p)} title="单击切换壁纸预览 · 双击直接连接 ${esc(peerLabel(p))}">` +
               `<div class="dc-av os-${p.os_kind}">${iconSvg(p.os_kind, 18)}<span class="st"></span></div>` +
               `<div class="dc-id">` +
-                `<div class="dc-nm" title="${esc(p.hostname)}">${esc(p.hostname)}</div>` +
+                `<div class="dc-nm" title="${esc(p.hostname)}">${esc(peerLabel(p))}</div>` +
                 `<div class="dc-sub">` +
                   (connected ? `<span class="link-pill tone-green">已连接</span>` : "") +
                   `<span class="link-pill tone-${esc(p.link_tone)}">${signalBarsHtml(p.signal_bars)}<span>${esc(p.link_label)}</span></span>` +
                 `</div>` +
               `</div>` +
-              `<button class="dc-go" type="button" ${goAct} ${peerAttrs(p)} title="${goTitle}">${iconSvg(connected ? "max" : "arrowRight", 15)}</button>` +
+              `${aliasButton(p)}<button class="dc-go" type="button" ${goAct} ${peerAttrs(p)} title="${goTitle}">${iconSvg(connected ? "max" : "arrowRight", 15)}</button>` +
             `</div>`
           );
         }).join("");
@@ -3050,8 +3094,8 @@ body.t-dark .dev-ic{background:#3A3A40}
         $("offlineGrid").innerHTML = offline.map(p =>
           `<div class="row">` +
             `<span class="osq os-${p.os_kind}">${iconSvg(p.os_kind, 15)}</span>` +
-            `<div class="grow"><div class="t">${esc(p.hostname)}</div><div class="s"><span class="mono">${esc(p.virtual_ipv4)}</span> · ${esc(p.os_label)}</div></div>` +
-            `<button class="btn tint sm" type="button" data-peer-act="connect" ${peerAttrs(p)} title="按需唤醒并连接">${iconSvg("zap", 13)}唤醒连接</button>` +
+            `<div class="grow"><div class="t">${esc(peerLabel(p))}</div><div class="s"><span class="mono">${esc(p.virtual_ipv4)}</span> · ${esc(p.os_label)}</div></div>` +
+            `${aliasButton(p)}<button class="btn tint sm" type="button" data-peer-act="connect" ${peerAttrs(p)} title="按需唤醒并连接">${iconSvg("zap", 13)}唤醒连接</button>` +
             `<button class="rm-btn" type="button" data-peer-act="remove" data-ip="${esc(p.virtual_ipv4)}" title="从记忆列表中移除">${iconSvg("x", 12)}</button>` +
           `</div>`
         ).join("");
@@ -3250,6 +3294,7 @@ body.t-dark .dev-ic{background:#3A3A40}
       if (!ui.draft) {
         initDraftFromConfig(snap.config);
       } else {
+        ui.draft.device_name = snap.config.device_name || "";
         ui.draft.network_name = snap.config.network_name || "";
         ui.draft.network_secret = snap.config.network_secret || "";
         ui.draft.virtual_ipv4 = snap.config.virtual_ipv4 || "";

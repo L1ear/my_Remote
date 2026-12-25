@@ -68,6 +68,8 @@ impl Default for ScaleMode {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SavedPeer {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alias: String,
     pub hostname: String,
     pub virtual_ipv4: String,
     pub os_hint: String,
@@ -117,8 +119,14 @@ fn default_true() -> bool {
     true
 }
 
+pub fn display_label(raw: &str) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(32).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub device_name: String,
     pub network_name: String,
     pub network_secret: String,
     /// 为空则由 EasyTier DHCP 自动分配；也可填固定网段如 "10.126.126.2/24"
@@ -174,6 +182,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            device_name: String::new(),
             network_name: String::new(),
             network_secret: String::new(),
             virtual_ipv4: String::new(),
@@ -533,16 +542,8 @@ impl AppConfig {
             let hostname_is_real = !hostname.is_empty() && hostname != virtual_ipv4;
             let existing_hostname_is_real =
                 !existing.hostname.is_empty() && existing.hostname != virtual_ipv4;
-            let hostname_changed = hostname_is_real
-                && existing_hostname_is_real
-                && existing.hostname != hostname;
-            let os_changed = hostname_is_real
-                && !existing.os_hint.is_empty()
-                && !os_hint.is_empty()
-                && existing.os_hint != os_hint;
-            if (hostname_changed || os_changed) && existing.cert_fingerprint.take().is_some() {
-                identity_changed = true;
-            }
+            // A mesh display name is editable and OS hints are inferred from it.
+            // Only the explicit certificate-change flow can replace a trusted pin.
             if (hostname_is_real || (!hostname.is_empty() && !existing_hostname_is_real))
                 && existing.hostname != hostname
             {
@@ -788,7 +789,24 @@ mod tests {
     }
 
     #[test]
-    fn upsert_saved_peer_clears_fingerprint_on_dhcp_ip_reassignment_and_preserves_on_raw_ip_connect()
+    fn aliases_survive_rediscovery_and_do_not_change_broadcast_name() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(display_label("  A\nB  "), "AB");
+        assert_eq!(display_label(&"设".repeat(40)).chars().count(), 32);
+        cfg.upsert_saved_peer("toony", "10.0.0.1", "", None);
+        cfg.upsert_saved_peer("toony", "10.0.0.2", "", None);
+        cfg.saved_peers[0].alias = "工作站".to_owned();
+        cfg.upsert_saved_peer("new", "10.0.0.1", "", None);
+        let s = serde_json::to_string(&cfg).unwrap();
+        let copy: AppConfig = serde_json::from_str(&s).unwrap();
+        assert_eq!(copy.saved_peers[0].alias, "工作站");
+        assert_eq!(copy.saved_peers[0].hostname, "new");
+        assert!(copy.saved_peers[1].alias.is_empty());
+        assert!(copy.device_name.is_empty());
+    }
+
+    #[test]
+    fn renames_and_raw_ip_connections_keep_the_peer_pin()
     {
         let mut cfg = AppConfig::default();
         assert!(cfg.upsert_saved_peer("qws-MacBook-Air.local", "10.126.126.1", "macOS", Some(2.0)));
@@ -816,11 +834,11 @@ mod tests {
             Some("aaaa".repeat(16).as_str())
         );
 
-        // EasyTier DHCP 将同一虚拟 IP 分配给另一台主机时，必须清空旧设备的证书指纹钉扎
+        // Unverified mesh metadata cannot clear a trusted fingerprint.
         assert!(cfg.upsert_saved_peer("CHINAMI-9UTFHL8", "10.126.126.1", "Windows", Some(1.5)));
         let swapped = cfg.find_saved_peer("10.126.126.1").unwrap();
         assert_eq!(swapped.hostname, "CHINAMI-9UTFHL8");
         assert_eq!(swapped.os_hint, "Windows");
-        assert!(swapped.cert_fingerprint.is_none());
+        assert_eq!(swapped.cert_fingerprint.as_deref(), Some("aaaa".repeat(16).as_str()));
     }
 }

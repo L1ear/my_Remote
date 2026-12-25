@@ -1652,6 +1652,9 @@ impl HybridGuiController {
                 WebIpcCommand::DismissToast => {
                     self.engine.send(EngineCommand::DismissToast);
                 }
+                WebIpcCommand::RenamePeer { virtual_ipv4, alias } => {
+                    self.engine.send(EngineCommand::RenamePeer(virtual_ipv4, alias));
+                }
                 WebIpcCommand::RemoveSavedPeer { virtual_ipv4 } => {
                     self.engine
                         .send(EngineCommand::RemoveSavedPeer(virtual_ipv4));

@@ -35,6 +35,12 @@ chmod 0755 "${PKG_DIR}/DEBIAN"
 cp "${BIN_PATH}" "${PKG_DIR}/usr/bin/my-remote-app"
 chmod 0755 "${PKG_DIR}/usr/bin/my-remote-app"
 
+if pkg-config --exists libpipewire-0.3; then
+  cc -O2 -Wall -Werror=implicit-function-declaration \
+    "${REPO_ROOT}/crates/my-remote-app/src/host_session/portal_pw.c" \
+    $(pkg-config --cflags --libs libpipewire-0.3) -o "${PKG_DIR}/usr/bin/lucidesk-pw"
+fi
+
 if [ -f "${ICON_PNG}" ]; then
   cp "${ICON_PNG}" "${PKG_DIR}/usr/share/icons/hicolor/512x512/apps/my-remote.png"
   chmod 0644 "${PKG_DIR}/usr/share/icons/hicolor/512x512/apps/my-remote.png"
@@ -59,7 +65,8 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: amd64
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, libxkbcommon-x11-0, libxtst6, pulseaudio-utils,
+ python3, python3-dbus, python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base
 Maintainer: my_Remote Contributors <noreply@github.com>
 Description: Cross-platform 4:4:4 P2P remote desktop
  High-reliability P2P mesh remote desktop powered by hardened EasyTier

@@ -89,6 +89,12 @@ pub(super) async fn session_with_hello(
     let is_extended_display = matches!(session_mode, SessionMode::ExtendedDisplay { .. });
     let mut busy_by: Option<String> = None;
 
+    #[cfg(target_os = "linux")]
+    let portal = !is_extended_display && crate::is_wayland();
+    #[cfg(not(target_os = "linux"))]
+    let portal = false;
+    #[cfg(target_os = "linux")]
+    let pointer = super::wayland::PointerSlot::default();
     let setup = async {
         verify_auth(auth, &hello)?;
         let (slot_guard, kick_rx) = match slot
@@ -107,16 +113,36 @@ pub(super) async fn session_with_hello(
         };
 
         #[cfg(target_os = "linux")]
+        let restore_scope = match auth {
+            HostAuthPolicy::MeshTrusted { network_token, .. } if portal => {
+                super::wayland::restore_scope(network_token, conn.remote_address().ip())
+            }
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let setup_pointer = pointer.clone();
+        #[cfg(target_os = "linux")]
+        let setup_conn = conn.clone();
+        #[cfg(target_os = "linux")]
+        let setup_shutdown = session_shutdown.clone();
+        #[cfg(target_os = "linux")]
         let (capture, initial_area, display_coord, linux_injector) =
             tokio::task::spawn_blocking(move || {
                 let auto_vdd =
                     crate::config::AppConfig::load_effective_for_host().auto_virtual_display;
                 let display_coord = Arc::new(HostDisplayCoordinator::new(auto_vdd));
+                if portal {
+                    let (cap, inj) = super::wayland::open(keymap, restore_scope, setup_pointer, || {
+                        setup_conn.close_reason().is_some() || *setup_shutdown.borrow()
+                    })?;
+                    return Ok::<_, anyhow::Error>((cap, None, display_coord, inj));
+                }
                 let (cap, area) = create_capturer_for_mode(&display_coord, session_mode)?;
                 let inj = LinuxX11Injector::new(keymap, cap.display_size()).context(
                     "Linux X11 远程键鼠输入不可用（请确认 X11 已启用 XTest 扩展并安装 libxtst6）",
                 )?;
-                Ok::<_, anyhow::Error>((cap, area, display_coord, inj))
+                let inj: Box<dyn my_remote_input::InputInjector> = Box::new(inj);
+                Ok((cap, area, display_coord, inj))
             })
             .await??;
         #[cfg(not(target_os = "linux"))]
@@ -174,16 +200,16 @@ pub(super) async fn session_with_hello(
         && matches!(auth, HostAuthPolicy::MeshTrusted { .. })
         && host_cfg.allow_file_transfer;
     let capabilities = HostCapabilities {
-        multi_monitor: trusted_session,
+        multi_monitor: trusted_session && !portal,
         stream_quality: true,
         file_transfer: allow_file_transfer,
-        virtual_display: trusted_session,
-        secondary_resolution: trusted_session,
+        virtual_display: trusted_session && !portal,
+        secondary_resolution: trusted_session && !portal,
         clipboard_bulk: trusted_session,
         remote_audio: trusted_session,
         remote_mic: trusted_session,
         session_takeover: true,
-        extended_display_session: true,
+        extended_display_session: !portal,
     };
 
     let active_mode = hello.preferred_color_mode;
@@ -401,6 +427,8 @@ pub(super) async fn session_with_hello(
     );
 
     let (cursor_thread, cursor_watcher) = spawn_cursor_and_status_watcher(WatcherContext {
+        #[cfg(target_os = "linux")]
+        pointer,
         trusted_session,
         cancel: cancel.clone(),
         ctrl_out_tx: ctrl_out_tx.clone(),
@@ -609,6 +637,8 @@ async fn run_host_telemetry(
 }
 
 struct WatcherContext {
+    #[cfg(target_os = "linux")]
+    pointer: super::wayland::PointerSlot,
     trusted_session: bool,
     cancel: CancellationToken,
     ctrl_out_tx: mpsc::Sender<ControlMsg>,
@@ -644,6 +674,12 @@ fn spawn_cursor_and_status_watcher(
         .spawn(move || {
             let run = (|| -> Result<()> {
                 let mut monitor = CursorMonitor::new();
+                #[cfg(target_os = "linux")]
+                let portal_cursor = crate::is_wayland();
+                #[cfg(not(target_os = "linux"))]
+                let portal_cursor = false;
+                let local_pointer = portal_cursor
+                    && std::env::var("LUCIDESK_LOCAL_POINTER").as_deref() == Ok("1");
                 let mut seen_display_epoch = ctx.display_epoch.load(Ordering::Relaxed);
                 let mut suppressing_baked_cursor = false;
                 let mut last_priv_active =
@@ -665,14 +701,33 @@ fn spawn_cursor_and_status_watcher(
                         seen_display_epoch = cur_epoch;
                         monitor.invalidate_for_display_change();
                     }
-                    let baked_now = is_current_cursor_baked(&ctx.baked_cursors);
+                    let baked_now = portal_cursor || is_current_cursor_baked(&ctx.baked_cursors);
+                    #[cfg(target_os = "linux")]
+                    if local_pointer {
+                        let shape = lock_unpoisoned(&ctx.pointer).take();
+                        if let Some((w,h,x,y,rgba)) = shape {
+                            if let Some(update) = monitor.portal_bitmap(w,h,x,y,rgba) {
+                                tracing::debug!("Wayland pointer {w}x{h} hot={x},{y}");
+                                if ctx.ctrl_out_tx.blocking_send(ControlMsg::CursorShape(update)).is_err() {
+                                    break;
+                                }
+                                suppressing_baked_cursor = true;
+                            }
+                        }
+                    }
                     if baked_now {
                         if !suppressing_baked_cursor {
                             suppressing_baked_cursor = true;
                             if ctx
                                 .ctrl_out_tx
                                 .blocking_send(ControlMsg::CursorShape(
-                                    my_remote_proto::CursorShapeUpdate::Hidden,
+                                    if local_pointer {
+                                        my_remote_proto::CursorShapeUpdate::Standard(
+                                            my_remote_proto::StandardCursor::Default,
+                                        )
+                                    } else {
+                                        my_remote_proto::CursorShapeUpdate::Hidden
+                                    },
                                 ))
                                 .is_err()
                             {
